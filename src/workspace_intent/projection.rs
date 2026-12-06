@@ -29,7 +29,7 @@ fn base_history(workspace: &Value) -> usize {
 pub(super) fn project(workspace: &Value, now: &str) -> Result<Value, CoreError> {
     let mut request = workspace.clone();
     request["now"] = json!(now);
-    crate::reconciliation::workspace::project_observed_value(request, None)
+    crate::reconciliation::workspace::project_observed_value(request, None, "workspace")
 }
 
 pub(super) fn before(

@@ -27,15 +27,19 @@ pub(crate) fn validate_profile(workspace: &Value, pwa: bool) -> Result<(), CoreE
     Ok(())
 }
 
-pub(crate) fn stored(workspace: &Value) -> Result<Option<Value>, CoreError> {
+/// `workspace_path` is the workspace's path in the operation input, so the
+/// record's messages name fields from the operation input root (R55-C13 VL1).
+/// The older presence message keeps its own text.
+pub(crate) fn stored(workspace: &Value, workspace_path: &str) -> Result<Option<Value>, CoreError> {
     let Some(raw) = workspace.get("displayContext") else {
         return Ok(None);
     };
-    let object = strict_json::object(raw, "displayContext")?;
+    let path = strict_json::shape::child(workspace_path, "displayContext");
+    let object = strict_json::object(raw, &path)?;
     if !object.contains_key("projectionPending") {
         return Err(invalid("missing displayContext.projectionPending"));
     }
-    strict_json::shape::validate(raw, &CONTEXT, "displayContext")?;
+    strict_json::shape::validate(raw, &CONTEXT, &path)?;
     Ok(Some(object["projectionPending"].clone()))
 }
 
@@ -167,7 +171,8 @@ pub(crate) fn trim(stored: &Value, retained: &Value) -> Value {
 }
 
 pub(crate) fn trim_workspace(workspace: &mut Value) -> Result<(), CoreError> {
-    if let Some(stored) = stored(workspace)? {
+    // Intent mutations trim the request's own workspace.
+    if let Some(stored) = stored(workspace, "workspace")? {
         workspace["displayContext"] = context(trim(&stored, &workspace["local"]));
     }
     Ok(())
@@ -178,7 +183,7 @@ pub(crate) fn persist_result(raw: String) -> Result<String, CoreError> {
     if result["workspace"].get("displayContext").is_none() {
         return Ok(raw);
     }
-    let stored = stored(&result["workspace"])?;
+    let stored = stored(&result["workspace"], "workspace")?;
     let selected = queues(&result["workspace"], stored.as_ref())?;
     result["workspace"]["displayContext"] = context(selected);
     Ok(result.to_string())

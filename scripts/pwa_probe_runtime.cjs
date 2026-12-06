@@ -25,6 +25,10 @@ function readInput() {
   return JSON.parse(fs.readFileSync(0, "utf8"));
 }
 
+// A Core error envelope. Probes that expect a rejection accept only this, so a
+// probe or adapter failure never passes as a Core decision.
+class CoreRejection extends Error {}
+
 function nativeCore(log) {
   const bridge = process.env.POMODOROUGH_CORE_BRIDGE;
   if (!bridge) throw new Error("POMODOROUGH_CORE_BRIDGE must name the native Core bridge");
@@ -32,7 +36,7 @@ function nativeCore(log) {
     const output = execFileSync(bridge, { input: `${JSON.stringify({ operation, input })}\n`, encoding: "utf8" });
     const value = JSON.parse(output);
     log.push({ operation, input });
-    if (value && Object.keys(value).length === 1 && typeof value.error === "string") throw new Error(value.error);
+    if (value && Object.keys(value).length === 1 && typeof value.error === "string") throw new CoreRejection(value.error);
     return value;
   };
   // The PWA reaches Core only through call(); setSharedCore also demands the
@@ -57,7 +61,10 @@ function probeHost(clock) {
     sessionStorage: { getItem: () => "tab-local", setItem: noop },
     localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
     setTimeout: () => 0, clearTimeout: noop, setInterval: () => 0, clearInterval: noop,
-    addEventListener: noop, navigator: {}, location: {}, document: undefined
+    addEventListener: noop, navigator: {}, location: {},
+    // The view reads which control holds focus before it hides the timer
+    // bank (app-view.js focusedTimerBankControl). No probe control is focused.
+    document: { activeElement: null }
   };
 }
 
@@ -180,4 +187,4 @@ function main(handlers) {
   runCases(handlers).catch((error) => { console.error(error); process.exitCode = 1; });
 }
 
-module.exports = { createPwa, setClock, seedWorkspace, readMeta, fixedEntropy, main, OWNER };
+module.exports = { createPwa, setClock, seedWorkspace, readMeta, fixedEntropy, main, nativeCore, CoreRejection, OWNER };

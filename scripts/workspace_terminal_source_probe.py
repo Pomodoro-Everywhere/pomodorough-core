@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import types
 
+from client_declarations import declaration_block
+
 ROOT = Path(__file__).resolve().parents[1]
 SUITE = ROOT.parent
 BRIDGE = ROOT / "target/debug/examples/read_model_probe"
@@ -118,7 +120,9 @@ def apple_program():
     mapper = SUITE / "apple/Sources/IrohRoomProjection.swift"
     # HistoryItem rounds its recorded minutes through TaskTimeText.
     time_text = (SUITE / "apple/Sources/TaskTimeText.swift").read_text().replace("import Foundation\n", "", 1)
-    return APPLE_MODELS + section(models, "struct TimerIntent:", "extension CanonicalTimer.Status") + \
+    # CanonicalTimer.Status aliases this enum; find it wherever Apple declares it.
+    status = declaration_block(SUITE / "apple/Sources", "enum CanonicalTimerStatus", "*.swift")
+    return APPLE_MODELS + status + section(models, "struct TimerIntent:", "extension CanonicalTimer.Status") + \
         section(history, "struct HistoryItem:", "struct FocusTask:") + time_text + \
         "enum SourceProbe {\n" + section(mapper, "    private static func restoreIntentDevice(",
                                          "    private static func projectedState(") + APPLE_RUNNER

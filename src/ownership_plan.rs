@@ -125,7 +125,7 @@ fn validate_owner(owner: Option<&Ownership>) -> Result<(), CoreError> {
 fn project(workspace: &Value, at: &str) -> Result<Value, CoreError> {
     let mut raw = workspace.clone();
     raw["now"] = json!(at);
-    let result = crate::reconciliation::workspace::project_json(&raw.to_string())?;
+    let result = crate::reconciliation::workspace::project_json(&raw.to_string(), "workspace")?;
     Ok(serde_json::from_str::<Value>(&result)?["workspace"].clone())
 }
 

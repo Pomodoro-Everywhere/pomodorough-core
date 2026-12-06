@@ -10,7 +10,7 @@ pub(super) fn project(workspace: &Value, device_id: &str) -> Result<Value, CoreE
         decorate(stored, device_id)?;
     }
     Ok(serde_json::from_str(
-        &crate::reconciliation::workspace::project_json(&wire.to_string())?,
+        &crate::reconciliation::workspace::project_json(&wire.to_string(), "workspace")?,
     )?)
 }
 

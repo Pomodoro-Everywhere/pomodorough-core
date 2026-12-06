@@ -38,17 +38,21 @@ fn empty_proof() -> Value {
     json!({})
 }
 
-pub(crate) fn project_json(input: &str) -> Result<String, CoreError> {
-    Ok(project_value(crate::strict_json::parse(input)?)?.to_string())
+/// `workspace_path` is where the projected workspace sits in the operation
+/// input (`""` for the input root); display-record messages name fields from
+/// the operation input root.
+pub(crate) fn project_json(input: &str, workspace_path: &str) -> Result<String, CoreError> {
+    Ok(project_value(crate::strict_json::parse(input)?, workspace_path)?.to_string())
 }
 
-pub(crate) fn project_value(input: Value) -> Result<Value, CoreError> {
-    project_observed_value(input, None)
+pub(crate) fn project_value(input: Value, workspace_path: &str) -> Result<Value, CoreError> {
+    project_observed_value(input, None, workspace_path)
 }
 
 pub(crate) fn project_observed_value(
     raw: Value,
     observed: Option<&crate::timer::workspace::retarget_observation::RunningTimer>,
+    workspace_path: &str,
 ) -> Result<Value, CoreError> {
     let mut raw = raw;
     validate_shape(&raw)?;
@@ -78,19 +82,21 @@ pub(crate) fn project_observed_value(
             never_sent: input.never_sent,
             head,
             safe,
+            workspace_path,
         },
         &input.now,
         observed,
     )
 }
 
-struct DisplayProjection {
+struct DisplayProjection<'a> {
     base: Value,
     local: Value,
     context: Option<Value>,
     never_sent: Value,
     head: Option<(i64, i64)>,
     safe: Value,
+    workspace_path: &'a str,
 }
 
 fn take_base_and_context(raw: &mut Value) -> Result<(Value, Option<Value>), CoreError> {
@@ -127,12 +133,13 @@ fn take_base_and_context(raw: &mut Value) -> Result<(Value, Option<Value>), Core
 }
 
 fn project_display_value(
-    request: DisplayProjection,
+    request: DisplayProjection<'_>,
     now: &str,
     observed: Option<&crate::timer::workspace::retarget_observation::RunningTimer>,
 ) -> Result<Value, CoreError> {
+    let workspace_path = request.workspace_path;
     let (base, root, safe) = display_workspace_root(request);
-    let (stored, selected) = select_display_queues(&root, &safe)?;
+    let (stored, selected) = select_display_queues(&root, &safe, workspace_path)?;
     let workspace = project_selected_queues(base, &root, selected.clone(), now, observed)?;
     let mut result_map = serde_json::Map::with_capacity(3);
     result_map.insert("projectionPending".into(), safe);
@@ -143,7 +150,7 @@ fn project_display_value(
     Ok(Value::Object(result_map))
 }
 
-fn display_workspace_root(request: DisplayProjection) -> (Value, Value, Value) {
+fn display_workspace_root(request: DisplayProjection<'_>) -> (Value, Value, Value) {
     // Small root for delivery/display lookups; the large base moves by
     // value into each projection request and is never cloned. Map inserts
     // move ownership; the json! macro would clone through serialization.
@@ -156,6 +163,7 @@ fn display_workspace_root(request: DisplayProjection) -> (Value, Value, Value) {
         never_sent,
         head,
         safe,
+        workspace_path: _,
     } = request;
     let mut root_map = serde_json::Map::with_capacity(4);
     root_map.insert("local".into(), local);
@@ -173,8 +181,12 @@ fn display_workspace_root(request: DisplayProjection) -> (Value, Value, Value) {
     (base, Value::Object(root_map), safe)
 }
 
-fn select_display_queues(root: &Value, safe: &Value) -> Result<(Option<Value>, Value), CoreError> {
-    let stored = display::stored(root)?;
+fn select_display_queues(
+    root: &Value,
+    safe: &Value,
+    workspace_path: &str,
+) -> Result<(Option<Value>, Value), CoreError> {
+    let stored = display::stored(root, workspace_path)?;
     let selected = if stored.is_some() {
         display::queues(root, stored.as_ref())?
     } else {

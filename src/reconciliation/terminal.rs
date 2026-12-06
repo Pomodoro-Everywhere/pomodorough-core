@@ -66,7 +66,7 @@ fn display_before(raw: &Value, base: &Value, head: &Value) -> Result<Option<Valu
         "timerDependencies": raw.get("timerDependencies").cloned().unwrap_or(json!([])),
         "now": raw["response"]["serverTime"], "displayContext": raw["displayContext"]});
     let projected: Value =
-        serde_json::from_str(&super::workspace::project_json(&request.to_string())?)?;
+        serde_json::from_str(&super::workspace::project_json(&request.to_string(), "")?)?;
     Ok(Some(
         projected["displayContext"]["projectionPending"].clone(),
     ))
@@ -93,7 +93,7 @@ fn display_after(
     let proof = never_sent_proof(raw, &local);
     let mut request = terminal_projection_request(base, local, proof, raw, output, &stored);
     request.insert("canonicalHead".into(), head.clone());
-    let mut projected = super::workspace::project_value(serde_json::Value::Object(request))?;
+    let mut projected = super::workspace::project_value(serde_json::Value::Object(request), "")?;
     output["displayContext"] = projected["displayContext"].take();
     Ok(projected["workspace"].take())
 }

@@ -1,0 +1,73 @@
+{
+ "rows": [
+  {
+   "name": "bootstrap.workspacePlan.v1-R4TRAP-0-1144k",
+   "operation": "bootstrap.workspacePlan.v1",
+   "at": [
+    "local",
+    "workspace",
+    "base",
+    "history"
+   ],
+   "count": 117064,
+   "bytes": 1054399,
+   "skeleton": "{\"profile\":\"appleWorkspace\",\"currentUserId\":\"incoming-owner\",\"local\":{\"zzUnknown\":0,\"ownerId\":null,\"knownTasks\":[],\"preferences\":{\"durationsMs\":{\"focus\":1500000,\"short_break\":300000,\"long_break\":900000},\"autoStartBreaks\":false,\"selectedTaskId\":null},\"workspace\":{\"base\":{\"canonicalTimer\":null,\"history\":[],\"tasks\":[],\"durationsMs\":{\"focus\":1500000,\"short_break\":300000,\"long_break\":900000},\"autoStartBreaks\":false,\"selectedTaskId\":null},\"local\":{\"commands\":[],\"taskOperations\":[],\"durationOperations\":[],\"autoStartOperations\":[],\"selectedTaskOperations\":[]},\"canonicalHead\":null,\"neverSent\":{},\"timerDependencies\":[],\"now\":\"2026-09-21T12:00:10Z\"}},\"remote\":{\"canonicalTimer\":null,\"history\":[],\"tasks\":[],\"durationsMs\":{\"focus\":1500000,\"short_break\":300000,\"long_break\":900000},\"autoStartBreaks\":false,\"selectedTaskId\":null}}"
+  },
+  {
+   "name": "workspace.completionMutation.v1-R4TRAP-62-768k",
+   "operation": "workspace.completionMutation.v1",
+   "at": [
+    "workspace",
+    "local",
+    "commands",
+    0,
+    "extension"
+   ],
+   "count": 78334,
+   "bytes": 708106,
+   "skeleton": "{\"allocation\":{\"zzUnknown\":0,\"deviceId\":\"device-local\",\"deviceSequence\":8,\"hlc\":{\"counter\":0,\"wallMs\":1784548810000},\"lastUuid\":\"019f7f65-dd10-7000-8000-000000000001\"},\"calendarIntervals\":[{\"end\":\"2026-07-21T00:00:00Z\",\"start\":\"2026-07-20T00:00:00Z\"}],\"centralizedSession\":{\"authenticated\":false,\"userId\":null},\"clock\":{\"observedAt\":\"2026-07-20T12:01:00.000Z\",\"occurredAt\":\"2026-07-20T12:01:00.000Z\",\"physicalNow\":\"2026-07-20T12:01:00.000Z\"},\"compatibility\":\"appleWorkspace\",\"event\":{\"kind\":\"opportunity\"},\"identities\":{\"commandUuids\":[\"019f7f66-a060-7000-8000-000000000010\"],\"timerUuid\":\"12345678-1234-4234-8234-123456789012\"},\"lifecycle\":{\"consumedCompletions\":[],\"pendingBreaks\":[{\"finishCommandId\":\"command-019f7f65-dd10-7000-8000-000000000001\",\"finishDeviceSequence\":8,\"reservedTimerUuid\":\"12345678-1234-4234-8234-123456789012\",\"timerId\":\"existing-timer\"}]},\"observation\":{\"canonicalAnchorAt\":null,\"commandTimes\":{\"command-019f7f65-dd10-7000-8000-000000000001\":\"2026-07-20T12:00:10Z\"}},\"ownership\":{\"deviceId\":\"device-local\",\"timerId\":\"existing-timer\"},\"previousObservation\":{\"canonicalAnchorAt\":null,\"commandTimes\":{\"command-019f7f65-dd10-7000-8000-000000000001\":\"2026-07-20T12:00:10Z\"}},\"previousWorkspace\":{\"base\":{\"autoStartBreaks\":true,\"canonicalTimer\":{\"anchorAt\":\"2026-07-20T12:00:00Z\",\"elapsedAtAnchorMs\":5000,\"id\":\"existing-timer\",\"phase\":\"focus\",\"plannedDurationMs\":60000,\"startedByDeviceId\":\"device-local\",\"status\":\"running\"},\"durationsMs\":{\"focus\":60000,\"long_break\":180000,\"short_break\":120000},\"history\":[],\"selectedTaskId\":null,\"tasks\":[]},\"canonicalHead\":{\"counter\":0,\"wallMs\":1784548800000},\"local\":{\"autoStartOperations\":[],\"commands\":[{\"deviceId\":\"device-local\",\"deviceSequence\":8,\"hlcCounter\":0,\"hlcWallMs\":1784548810000,\"id\":\"command-019f7f65-dd10-7000-8000-000000000001\",\"observedElapsedMs\":15000,\"occurredAt\":\"2026-07-20T12:00:10Z\",\"phase\":\"focus\",\"plannedDurationMs\":60000,\"timerId\":\"existing-timer\",\"type\":\"finish\"}],\"durationOperations\":[],\"selectedTaskOperations\":[],\"taskOperations\":[]},\"neverSent\":{\"commands\":[\"command-019f7f65-dd10-7000-8000-000000000001\"]},\"timerDependencies\":[]},\"replicationMode\":\"iroh\",\"selection\":{\"explicit\":false,\"generation\":\"6\",\"phase\":\"short_break\"},\"stage\":\"deferredBreakOpportunity\",\"workspace\":{\"base\":{\"autoStartBreaks\":true,\"canonicalTimer\":{\"anchorAt\":\"2026-07-20T12:00:00Z\",\"elapsedAtAnchorMs\":5000,\"id\":\"existing-timer\",\"phase\":\"focus\",\"plannedDurationMs\":60000,\"startedByDeviceId\":\"device-local\",\"status\":\"running\"},\"durationsMs\":{\"focus\":60000,\"long_break\":180000,\"short_break\":120000},\"history\":[],\"selectedTaskId\":null,\"tasks\":[]},\"canonicalHead\":null,\"local\":{\"autoStartOperations\":[],\"commands\":[{\"deviceId\":\"device-local\",\"deviceSequence\":8,\"extension\":[],\"hlcCounter\":0,\"hlcWallMs\":1784548810000,\"id\":\"command-019f7f65-dd10-7000-8000-000000000001\",\"observedElapsedMs\":15000,\"occurredAt\":\"2026-07-20T12:00:10Z\",\"phase\":\"focus\",\"plannedDurationMs\":60000,\"timerId\":\"existing-timer\",\"type\":\"finish\"}],\"durationOperations\":[],\"selectedTaskOperations\":[],\"taskOperations\":[]},\"neverSent\":{\"commands\":[]},\"timerDependencies\":[]}}"
+  },
+  {
+   "name": "workspace.intent.v1-R4TRAP-10-1024k",
+   "operation": "workspace.intent.v1",
+   "at": [
+    "workspace",
+    "local",
+    "commands",
+    0,
+    "extension"
+   ],
+   "count": 104596,
+   "bytes": 943991,
+   "skeleton": "{\"compatibility\":\"desktopStorage\",\"replicationMode\":\"centralized\",\"intent\":{\"kind\":\"upsertTask\",\"title\":\"Artifact task\"},\"workspace\":{\"base\":{\"canonicalTimer\":{\"id\":\"existing-timer\",\"phase\":\"focus\",\"status\":\"running\",\"plannedDurationMs\":60000,\"elapsedAtAnchorMs\":5000,\"anchorAt\":\"2026-07-20T12:00:00Z\",\"startedByDeviceId\":\"device-local\"},\"history\":[],\"tasks\":[{\"id\":\"aaf83054-24b2-8c0e-901f-a974147bfe82\",\"title\":\"Café\"}],\"durationsMs\":{\"focus\":60000,\"short_break\":120000,\"long_break\":180000},\"autoStartBreaks\":false,\"selectedTaskId\":null},\"local\":{\"commands\":[{\"id\":\"claimed-commands\",\"deviceId\":\"device-local\",\"deviceSequence\":7,\"timerId\":\"existing-timer\",\"type\":\"retarget\",\"phase\":\"focus\",\"plannedDurationMs\":60000,\"observedElapsedMs\":0,\"occurredAt\":\"2026-07-20T12:00:00Z\",\"hlcWallMs\":1784548800000,\"hlcCounter\":0,\"extension\":[],\"taskId\":null}],\"taskOperations\":[{\"id\":\"claimed-taskOperations\",\"deviceId\":\"device-local\",\"taskId\":\"aaf83054-24b2-8c0e-901f-a974147bfe82\",\"type\":\"upsert\",\"title\":\"Café\",\"occurredAt\":\"2026-07-20T12:00:00Z\",\"hlcWallMs\":1784548800000,\"hlcCounter\":0,\"extension\":{\"keep\":null}}],\"durationOperations\":[{\"id\":\"claimed-durationOperations\",\"deviceId\":\"device-local\",\"phase\":\"focus\",\"durationMs\":1800000,\"occurredAt\":\"2026-07-20T12:00:00Z\",\"hlcWallMs\":1784548800000,\"hlcCounter\":0,\"extension\":{\"keep\":null}}],\"autoStartOperations\":[{\"id\":\"claimed-autoStartOperations\",\"deviceId\":\"device-local\",\"enabled\":false,\"occurredAt\":\"2026-07-20T12:00:00Z\",\"hlcWallMs\":1784548800000,\"hlcCounter\":0,\"extension\":{\"keep\":null}}],\"selectedTaskOperations\":[{\"id\":\"claimed-selectedTaskOperations\",\"deviceId\":\"device-local\",\"taskId\":null,\"occurredAt\":\"2026-07-20T12:00:00Z\",\"hlcWallMs\":1784548800000,\"hlcCounter\":0,\"extension\":{\"keep\":null}}]},\"canonicalHead\":{\"wallMs\":1784548800000,\"counter\":0},\"neverSent\":{},\"timerDependencies\":[]},\"selection\":{\"zzUnknown\":0,\"phase\":\"focus\",\"generation\":\"5\",\"explicit\":true},\"allocation\":{\"deviceId\":\"device-local\",\"deviceSequence\":7,\"hlc\":{\"wallMs\":1784548800000,\"counter\":0},\"lastUuid\":null},\"observation\":{\"canonicalAnchorAt\":null,\"commandTimes\":{}},\"clock\":{\"occurredAt\":\"2026-07-20T12:00:10Z\",\"physicalNow\":\"2026-07-20T12:00:10Z\",\"observedAt\":\"2026-07-20T12:00:10Z\"},\"identities\":{\"commandUuids\":[\"019f7f65-dd10-7000-8000-000000000001\",\"019f7f65-dd10-7000-8000-000000000002\",\"019f7f65-dd10-7000-8000-000000000003\"],\"timerUuid\":\"12345678-1234-4234-8234-123456789012\"},\"calendarIntervals\":[{\"start\":\"2026-07-20T00:00:00Z\",\"end\":\"2026-07-21T00:00:00Z\"}],\"ownership\":{\"ownerId\":null,\"expectedOwnerId\":null},\"durability\":{\"outgoingDurationOperationIds\":[\"claimed-durationOperations\"]}}"
+  },
+  {
+   "name": "workspace.legacyDependencyPlan.v1-R4TRAP-1-1024k",
+   "operation": "workspace.legacyDependencyPlan.v1",
+   "at": [
+    "workspace",
+    "local",
+    "commands",
+    0,
+    "extension",
+    "flags"
+   ],
+   "count": 104623,
+   "bytes": 943961,
+   "skeleton": "{\"profile\":\"pwaStorage\",\"deviceId\":\"p222-device\",\"ownership\":{\"ownerId\":\"account:v1:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"expectedOwnerId\":\"account:v1:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"timerOwner\":{\"timerId\":\"22222222-2222-4222-8222-222222222222\",\"deviceId\":\"p222-device\",\"tabId\":\"p222-tab-0\",\"leaseExpiresAtMs\":1788177630000}},\"workspace\":{\"zzUnknown\":0,\"base\":{\"canonicalTimer\":{\"id\":\"legacy-focus\",\"phase\":\"focus\",\"status\":\"running\",\"plannedDurationMs\":1500000,\"elapsedAtAnchorMs\":0,\"anchorAt\":\"2026-08-30T12:00:00.000Z\",\"startedByDeviceId\":\"p222-device\"},\"history\":[],\"tasks\":[],\"durationsMs\":{\"focus\":1500000,\"short_break\":300000,\"long_break\":900000},\"autoStartBreaks\":true,\"selectedTaskId\":null},\"local\":{\"commands\":[{\"id\":\"legacy-break-pause\",\"deviceId\":\"p222-device\",\"deviceSequence\":10,\"timerId\":\"22222222-2222-4222-8222-222222222222\",\"type\":\"pause\",\"phase\":\"short_break\",\"plannedDurationMs\":300000,\"occurredAt\":\"2026-08-31T12:00:00.000Z\",\"hlcWallMs\":1788177600000,\"hlcCounter\":5,\"observedElapsedMs\":1234,\"dependsOnCommandId\":\"legacy-finish\",\"generatedBreak\":false,\"extension\":{\"number\":90.49999999999999,\"flags\":[]}},{\"id\":\"legacy-break-start\",\"deviceId\":\"p222-device\",\"deviceSequence\":9,\"timerId\":\"22222222-2222-4222-8222-222222222222\",\"type\":\"start\",\"phase\":\"short_break\",\"plannedDurationMs\":300000,\"occurredAt\":\"2026-08-31T12:00:00.000Z\",\"hlcWallMs\":1788177600000,\"hlcCounter\":4,\"observedElapsedMs\":0,\"dependsOnCommandId\":\"legacy-finish\",\"generatedBreak\":true},{\"id\":\"legacy-finish\",\"deviceId\":\"p222-device\",\"deviceSequence\":8,\"timerId\":\"legacy-focus\",\"type\":\"finish\",\"phase\":\"focus\",\"plannedDurationMs\":1500000,\"occurredAt\":\"2026-08-31T12:00:00.000Z\",\"hlcWallMs\":1788177600000,\"hlcCounter\":3,\"observedElapsedMs\":0}],\"taskOperations\":[],\"durationOperations\":[],\"autoStartOperations\":[],\"selectedTaskOperations\":[]},\"canonicalHead\":null,\"neverSent\":{\"commands\":[\"legacy-finish\",\"legacy-break-start\",\"legacy-break-pause\"],\"taskOperations\":[],\"durationOperations\":[],\"autoStartOperations\":[],\"selectedTaskOperations\":[]},\"timerDependencies\":null,\"displayContext\":{\"profile\":\"pwaStorage\",\"projectionPending\":null},\"now\":\"2026-08-31T12:00:00.000Z\"},\"outgoing\":null,\"calendarIntervals\":[{\"start\":\"2026-08-30T19:00:00.000Z\",\"end\":\"2026-08-31T19:00:00.000Z\"}],\"sourceAcknowledgements\":[]}"
+  },
+  {
+   "name": "workspace.project.v1-R4TRAP-0-1200k",
+   "operation": "workspace.project.v1",
+   "at": [
+    "local",
+    "commands",
+    0,
+    "extension"
+   ],
+   "count": 122728,
+   "bytes": 1106081,
+   "skeleton": "{\"base\":{\"zzUnknown\":0,\"canonicalTimer\":null,\"history\":[],\"tasks\":[{\"id\":\"33f9d32c-a7ee-8aa9-897a-13e19bc4e5d4\",\"title\":\"Ship release\"}],\"durationsMs\":{\"focus\":1500000,\"short_break\":300000,\"long_break\":900000},\"autoStartBreaks\":false,\"selectedTaskId\":\"33f9d32c-a7ee-8aa9-897a-13e19bc4e5d4\"},\"local\":{\"commands\":[{\"id\":\"start\",\"deviceId\":\"device-a\",\"deviceSequence\":1,\"timerId\":\"timer-a\",\"type\":\"start\",\"phase\":\"focus\",\"plannedDurationMs\":60000,\"observedElapsedMs\":0,\"occurredAt\":\"2026-07-20T12:00:00Z\",\"hlcWallMs\":1784548800000,\"hlcCounter\":11,\"extension\":[]}],\"taskOperations\":[{\"id\":\"delete\",\"deviceId\":\"device-a\",\"taskId\":\"33f9d32c-a7ee-8aa9-897a-13e19bc4e5d4\",\"type\":\"delete\",\"title\":\"\",\"occurredAt\":\"2026-07-20T12:00:00Z\",\"hlcWallMs\":1784548800000,\"hlcCounter\":11}],\"durationOperations\":[{\"id\":\"duration\",\"deviceId\":\"device-a\",\"phase\":\"focus\",\"durationMs\":1800000,\"occurredAt\":\"2026-07-20T12:00:00Z\",\"hlcWallMs\":1784548800000,\"hlcCounter\":11}],\"autoStartOperations\":[{\"id\":\"auto\",\"deviceId\":\"device-a\",\"enabled\":true,\"occurredAt\":\"2026-07-20T12:00:00Z\",\"hlcWallMs\":1784548800000,\"hlcCounter\":11}],\"selectedTaskOperations\":[{\"id\":\"select\",\"deviceId\":\"device-a\",\"taskId\":null,\"occurredAt\":\"2026-07-20T12:00:00Z\",\"hlcWallMs\":1784548800000,\"hlcCounter\":11}]},\"canonicalHead\":{\"wallMs\":1784548800000,\"counter\":10},\"neverSent\":{\"commands\":[\"start\"],\"taskOperations\":[\"delete\"],\"durationOperations\":[\"duration\"],\"autoStartOperations\":[\"auto\"],\"selectedTaskOperations\":[\"select\"]},\"timerDependencies\":[],\"now\":\"2026-07-20T12:00:00Z\"}"
+  }
+ ]
+}

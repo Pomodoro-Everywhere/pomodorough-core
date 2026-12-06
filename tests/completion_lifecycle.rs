@@ -349,7 +349,11 @@ fn checker_missing_session_user_id_is_rejected_before_optimistic_start() {
             "missing userId admitted Start: {:?}",
             result.as_ref().map(|output| &output["atomicCommandIds"])
         );
-        assert!(result.unwrap_err().contains("missing field `userId`"));
+        assert!(
+            result
+                .unwrap_err()
+                .contains("missing required JSON field centralizedSession.userId")
+        );
     }
 }
 

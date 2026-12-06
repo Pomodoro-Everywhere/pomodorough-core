@@ -11,6 +11,9 @@ use crate::sync_projection::{
 };
 use crate::timer::{CanonicalTimer, HistoryItem, Outcome, WireCommand, replay_public};
 
+pub(crate) mod checkpoint;
+pub(crate) mod delta;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProjectionApplyInput {
@@ -19,7 +22,7 @@ struct ProjectionApplyInput {
     now: String,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProjectionBase {
     #[serde(default)]

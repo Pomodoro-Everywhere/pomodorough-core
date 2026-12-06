@@ -12,8 +12,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from client_declarations import declaration_block
+
 ROOT = Path(__file__).resolve().parents[1]
 ANDROID = ROOT.parent / "android/app/src/main/java/me/egigoka/pomodorough/data/CentralizedSyncCoordinator.kt"
+ANDROID_MAIN = ROOT.parent / "android/app/src/main/java"
 PWA = ROOT.parent / "server/web/app-actions.js"
 BRIDGE = ROOT / "target/debug/examples/completion_policy_probe"
 
@@ -91,9 +94,12 @@ def kotlin_call(request):
     commands = "listOf(" + ",".join(model("TimerCommand", c, fields) for c in context["commands"]) + ")"
     acks = "listOf(" + ",".join(model("Acknowledgement", a, ["commandId", "outcome"])
                                 for a in request["acknowledgements"]) + ")"
-    ack_response = f"SyncResponse({timer(context['acknowledgementTimer'])},{history(context['acknowledgementHistory'])},{acks})"
-    canonical = f"SyncResponse({timer(request['canonicalTimer'])},{history(request['afterHistory'])},emptyList())"
-    args = [f"CentralizedSyncSnapshot({selected['generation']}L)", literal(selected["phase"]),
+    server_time = literal(request["referenceTime"])
+    ack_response = (f"SyncResponse({timer(context['acknowledgementTimer'])},{history(context['acknowledgementHistory'])},"
+                    f"{acks},{server_time})")
+    canonical = f"SyncResponse({timer(request['canonicalTimer'])},{history(request['afterHistory'])},emptyList(),{server_time})"
+    snapshot = f"CentralizedSyncSnapshot({selected['generation']}L,canonicalHistory={history(request['beforeHistory'])})"
+    args = [snapshot, literal(selected["phase"]),
             literal(captured["phase"] if captured else None),
             captured["generation"] + "L" if captured else "null", commands,
             ack_response, canonical, f"TimerProjection({timer(context['nextProjectionTimer'])})"]
@@ -106,6 +112,8 @@ def android_probe(cases, temporary):
     end = source.index("    private fun timerDependencies(", start)
     methods = source[start:end].replace("private fun reconciledSelectedPhase(", "fun run(", 1)
     models = (ROOT / "scripts/completion_probe_models.kt").read_text()
+    # The remote-completion filter reads the production phase list.
+    models += declaration_block(ANDROID_MAIN, "object TimerPhase", "*.kt")
     wrapper = "\nclass Probe(val completionDispatcher: Dispatcher, val zoneId: ZoneId = ZoneId.of(\"UTC\")) {\n"
     main = "\nfun main(args: Array<String>) { val probe = Probe(Dispatcher(args[0]))\n"
     program = models + wrapper + methods + "}\n" + main
@@ -129,7 +137,8 @@ def pwa_probe(cases, temporary):
     wrapper = (ROOT / "scripts/completion_probe_pwa.cjs").read_text()
     path = temporary / "probe.cjs"
     path.write_text(methods + wrapper)
-    result = subprocess.run(["node", str(path), str(BRIDGE)], env=dict(os.environ, TZ="UTC"),
+    arguments = [str(BRIDGE), str(PWA.parent / "sync-storage.js"), str(ROOT / "scripts/pwa_probe_runtime.cjs")]
+    result = subprocess.run(["node", str(path), *arguments], env=dict(os.environ, TZ="UTC"),
                             input=json.dumps([request for _, request in cases]),
                             text=True, capture_output=True, check=True)
     return json.loads(result.stdout)
@@ -153,7 +162,7 @@ def main():
                     mismatches.append((case["name"], phase, actual_core))
             print(f"{profile}: {len(cases)} production-source cases executed")
     assert not mismatches, mismatches
-    for path in (ANDROID, PWA):
+    for path in (ANDROID, PWA, PWA.parent / "sync-storage.js"):
         print(f"{path.relative_to(ROOT.parent)} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}")
 
 

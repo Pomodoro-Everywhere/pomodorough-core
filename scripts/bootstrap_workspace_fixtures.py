@@ -42,6 +42,10 @@ def cases():
     value = copy.deepcopy(fixture["request"])
     value["local"]["preferences"].update(durationsMs=None, focusMinutes=30)
     yield "android_minute_fallback", value
+    # Only the canonical base turns auto-start on; preferences keep the default.
+    value = copy.deepcopy(fixture["request"])
+    value["local"]["workspace"]["base"]["autoStartBreaks"] = True
+    yield "local_base_auto_start", value
 
 
 def history_state_cases(fixture):
@@ -135,6 +139,24 @@ def pwa_delivery_cases():
             yield f"runtime_pwa/{name}/stored={stored}/fresh={fresh}", value
 
 
+# PWA rows stored before deviceId was recorded. The PWA fills its own device
+# id into every queue it emits, so only its emitted request can reach Core.
+PWA_DEVICE_FILL_PREFIX = "runtime_pwa_device/"
+PWA_DEVICE_ID = "device-a"
+
+
+def pwa_device_fill_cases():
+    for name, original in runtime_cases():
+        if not name.startswith("runtime_queue/"): continue
+        queue = name.removeprefix("runtime_queue/")
+        for stored in (False, True):
+            value = copy.deepcopy(original)
+            local = value["local"]["workspace"]["local"]
+            for item in local[queue]: item.pop("deviceId", None)
+            if stored: value["local"]["projectionPending"] = copy.deepcopy(local)
+            yield f"{PWA_DEVICE_FILL_PREFIX}{queue}/projectionPending={stored}", value
+
+
 def expected_legacy_rejections(profile):
     if profile == "appleWorkspace": return set()
     common = {"local_tasks", "local_cancelled_history", "local_superseded_history",
@@ -147,4 +169,25 @@ def expected_legacy_rejections(profile):
     else:
         common.add("local_base_selection")
         masks = [mask for mask in range(16) if mask & 5]
+    if profile == "pwaStorage":
+        # A stored projection lineage command without deviceId: the legacy
+        # dependency plan refuses it before the PWA fills its device id.
+        common.add(f"{PWA_DEVICE_FILL_PREFIX}commands/projectionPending=True")
     return common | {f"history_state/{mask}" for mask in masks}
+
+
+# Android rejections its wire models raise while decoding a legacy history row,
+# before any Core call: every legacy history shape, and the history_state rows with
+# local history (bit 1), or with remote history (bit 2) and no local task (bit 4),
+# whose Core rejection comes first. Every other expected rejection is a Core error envelope.
+ANDROID_DECODE_REJECTIONS = frozenset({
+    "local_cancelled_history", "local_completed_history", "local_duplicate_history",
+    "local_history_identity_namespaces", "local_legacy_unclassified_history",
+    "local_null_empty_and_identityless_history", "local_superseded_history",
+    "remote_cancelled_history", "remote_completed_history", "remote_legacy_identityless_history",
+} | {f"history_state/{mask}" for mask in (1, 2, 3, 5, 7, 9, 10, 11, 13, 15)})
+
+
+def expected_rejection_source(profile, name):
+    """Which production layer must refuse the expected legacy rejection `name`: "core" or "decode"."""
+    return "decode" if profile == "androidRepository" and name in ANDROID_DECODE_REJECTIONS else "core"

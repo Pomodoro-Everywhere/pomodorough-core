@@ -8,7 +8,10 @@ import kotlinx.serialization.json.*
 import me.egigoka.pomodorough.data.local.*
 import kotlin.coroutines.*
 
-// INSERT_PENDING_MODEL
+// A Core error envelope. Every probed case must plan, so a rejection is
+// reported back for the comparison to fail on; any other exception ends the run.
+internal class CoreRejection(message: String) : Exception(message)
+
 private val json = Json { ignoreUnknownKeys=true; explicitNulls=false }
 private val complete = Json { encodeDefaults=true; explicitNulls=true }
 
@@ -18,7 +21,7 @@ private fun dispatch(bridge: String, operation: String, raw: String): JsonElemen
     val output = process.inputStream.bufferedReader().readText()
     check(process.waitFor() == 0) { process.errorStream.bufferedReader().readText() }
     val value = json.parseToJsonElement(output).jsonObject
-    value["error"]?.let { error(it.jsonPrimitive.content) }
+    value["error"]?.let { throw CoreRejection(it.jsonPrimitive.content) }
     return value
 }
 
@@ -74,8 +77,16 @@ private class Claim(val queues: PendingSyncQueues) {
         autoStarts.map { it.toModel() }, selections.map { it.toModel() })
 }
 
-private fun claim(pending: PendingSyncQueues): JsonObject {
-    val store = Claim(pending)
+// The outgoing payload a sync claims: every pending row except the ones the
+// case queued after the claim, which keep their never-sent proof.
+private fun outgoing(pending: PendingSyncQueues, unclaimed: Set<String>) = PendingSyncQueues(
+    pending.commands.filterNot { it.id in unclaimed }, pending.taskOperations.filterNot { it.id in unclaimed },
+    pending.durationOperations.filterNot { it.id in unclaimed }, pending.autoStartOperations.filterNot { it.id in unclaimed },
+    pending.selectedTaskOperations.filterNot { it.id in unclaimed })
+
+private fun claim(all: PendingSyncQueues, unclaimed: Set<String>): JsonObject {
+    val store = Claim(all)
+    val pending = outgoing(all, unclaimed)
     val before = store.rows()
     var failure: Throwable? = null
     val action: suspend () -> Unit = { store.retireNeverSent(pending.commands.map { it.id }, pending.taskOperations.map { it.id },
@@ -95,6 +106,17 @@ private fun claim(pending: PendingSyncQueues): JsonObject {
         put("queuesAfter", encodeQueues(store.decoded())); put("savedRaw", saved.toString()); put("restored", restored) }
 }
 
+// The never-sent proof the claimed rows still carry, as the repository keeps it.
+private fun proof(raw: JsonObject): CoreNeverSentProof {
+    fun ids(domain: String) = raw.getValue(domain).jsonArray.map { it.jsonPrimitive.content }
+    return CoreNeverSentProof(ids("commands"), ids("taskOperations"), ids("durationOperations"),
+        ids("autoStartOperations"), ids("selectedTaskOperations"))
+}
+
+// Mirrors TimerRepository.reserveMutation, which needs a live repository's
+// trusted clock and UUID entropy: the production Core HLC reservation and
+// SyncWireBounds stamps run unchanged, the clock is the case's occurredAt and
+// the UUIDs are the fixture's. The Python probe pins reserveMutation by hash.
 private fun reserve(value: JsonObject, state: TimerMutationState, bridge: String, count: Int, commands: Boolean): TimerMutationReservation {
     val now = Instant.parse(value.getValue("clock").jsonObject.getValue("occurredAt").jsonPrimitive.content).toEpochMilli()
     val clocks = CoreHlcDispatcher { operation, raw -> dispatch(bridge, operation, raw) }.reserve(
@@ -105,10 +127,22 @@ private fun reserve(value: JsonObject, state: TimerMutationState, bridge: String
     return TimerMutationReservation(stamps, ids, ids.last().toString())
 }
 
+// The canonical head the last successful sync stored: the production response
+// model decodes the server body, the production validation accepts it, and the
+// row keeps `canonicalHead()` as CentralizedSyncCoordinator does. A case
+// without a response keeps the legacy null head.
+private fun syncedHead(value: JsonObject): Pair<Long, Long>? {
+    val body = value["syncResponse"] ?: return null
+    val response = json.decodeFromString<SyncResponse>(body.toString())
+    TimerSyncValidation.validateCanonicalResponse(response, "probe sync")
+    return response.canonicalHead()
+}
+
 private fun run(value: JsonObject, bridge: String): JsonObject {
     val workspace = value.getValue("workspace").jsonObject
     val baseRaw = workspace.getValue("base").jsonObject
-    val claimed = claim(queues(workspace.getValue("local").jsonObject))
+    val unclaimed = value["unclaimed"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty().toSet()
+    val claimed = claim(queues(workspace.getValue("local").jsonObject), unclaimed)
     val pending = queues(claimed.getValue("queuesAfter").jsonObject)
     val base = CoreProjectionBase(json.decodeFromJsonElement(baseRaw.getValue("canonicalTimer")),
         json.decodeFromJsonElement(baseRaw.getValue("history")), json.decodeFromJsonElement(baseRaw.getValue("tasks")),
@@ -123,6 +157,7 @@ private fun run(value: JsonObject, bridge: String): JsonObject {
     val settings = json.decodeFromJsonElement<TimerSettings>(value.getValue("nativeSettings"))
     val allocation = value.getValue("allocation").jsonObject
     val clock = allocation.getValue("hlc").jsonObject
+    val head = syncedHead(value)
     val local = LocalStateEntity(deviceId=device, settingsJson=complete.encodeToString(settings),
         canonicalTimerJson=base.canonicalTimer?.let { complete.encodeToString(it) },
         historyJson=complete.encodeToString(base.history), tasksJson=complete.encodeToString(base.tasks),
@@ -130,9 +165,12 @@ private fun run(value: JsonObject, bridge: String): JsonObject {
         deviceSequence=allocation.getValue("deviceSequence").jsonPrimitive.long,
         hlcWallMs=clock.getValue("wallMs").jsonPrimitive.long, hlcCounter=clock.getValue("counter").jsonPrimitive.long,
         selectedTaskId=before.selectedTaskId, ownedTimerId=before.canonicalTimer?.id,
-        lastUuidV7=allocation["lastUuid"]?.jsonPrimitive?.contentOrNull)
-    val state = TimerMutationState(local, settings, TimerProjection(before.canonicalTimer, before.history), base, pending,
-        emptyMap(), before.tasks.associateBy { it.id }, before.tasks, before.selectedTaskId)
+        lastUuidV7=allocation["lastUuid"]?.jsonPrimitive?.contentOrNull,
+        safeCanonicalHeadWallMs=head?.first, safeCanonicalHeadCounter=head?.second)
+    val state = TimerMutationState(local = local, settings = settings, projection = TimerProjection(before.canonicalTimer, before.history),
+        projectionBase = base, queues = pending, neverSentProof = proof(claimed.getValue("proofAfter").jsonObject),
+        dependencies = emptyMap(), knownTasks = before.tasks.associateBy { it.id }, visibleTasks = before.tasks,
+        selectedTaskId = before.selectedTaskId)
     val coordinator = TimerMutationCoordinator(json, projection, CoreCompletionDispatcher { operation, raw -> dispatch(bridge, operation, raw) },
         ZoneId.of("UTC"), timerId={value.getValue("identities").jsonObject.getValue("timerUuid").jsonPrimitive.content})
     return JsonObject(transition(value, state, coordinator, bridge, now.toEpochMilli()) + ("claim" to claimed))
@@ -153,10 +191,21 @@ private fun transition(value: JsonObject, state: TimerMutationState, coordinator
         "changeDuration" -> coordinator.duration(DurationMutationInput(state, intent.getValue("phase").jsonPrimitive.content, intent.getValue("delta").jsonPrimitive.int, reserve(value, state, bridge, 1, false)))
         "cancelAndClear" -> coordinator.cancel(TimerCancelMutationInput(state, state.projection.timer!!,
             coordinator.cancelAndClearTypes(state.projection.timer!!), reserve(value, state, bridge, 2, true), now))
-        "finish" -> coordinator.finish(TimerFinishMutationInput(state, state.projection.timer!!, CoreCommandRequestDecision(true, false), reserve(value, state, bridge, 1, true), now))
+        "finish" -> finish(value, state, coordinator, bridge, now)
         else -> coordinator.command(TimerCommandMutationInput(state, kind, null, reserve(value, state, bridge, 1, true), now))
     }
     return encode(next, state)
+}
+
+// A manual finish as TimerRepository plans it: Core's command request decides
+// whether a generated break is reserved, and the reservation covers it.
+private fun finish(value: JsonObject, state: TimerMutationState, coordinator: TimerMutationCoordinator, bridge: String, now: Long): TimerMutationTransition<*> {
+    val current = state.projection.timer!!
+    val decision = CoreCompletionDispatcher { operation, raw -> dispatch(bridge, operation, raw) }.commandRequest(
+        CoreCommandRequestInput(CommandType.Finish, current, current, automatic=false, generateAutoBreak=true,
+            autoStartBreaks=state.settings.autoStartBreaks, localDeviceId=state.local.deviceId, ownedTimerId=state.local.ownedTimerId))
+    val reservation = reserve(value, state, bridge, if (decision.reserveGeneratedBreak) 2 else 1, true)
+    return coordinator.finish(TimerFinishMutationInput(state, current, decision, reservation, now))
 }
 
 private fun encode(next: TimerMutationTransition<*>, state: TimerMutationState): JsonObject = buildJsonObject {
@@ -205,6 +254,6 @@ private fun encode(next: TimerMutationTransition<*>, state: TimerMutationState):
 fun main(args: Array<String>) {
     generateSequence(::readLine).forEach { line ->
         try { println(run(json.parseToJsonElement(line).jsonObject, args[0])) }
-        catch (error: Exception) { println(buildJsonObject { put("productionError", error.message ?: error.toString()) }) }
+        catch (error: CoreRejection) { println(buildJsonObject { put("productionError", error.message) }) }
     }
 }

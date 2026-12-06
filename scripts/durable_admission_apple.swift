@@ -3,10 +3,35 @@ import OSLog
 
 enum AppError: Error { case invalidLocalClock }
 enum ReplicationMode: String, Codable, Sendable { case centralized, iroh }
+protocol CarriesCanonicalHeadPair: Decodable {}
 enum SentryCapture { static func captureOnce(key: String, error: Error) {} }
-enum SharedCoreError: Error { case invalidResponse(String) }
+enum DiagnosticPrivacy { static func publicSummary(_ error: Error) -> String { String(describing: type(of: error)) } }
 struct IrohAutoStartOperation { let id: String; let enabled: Bool; let occurredAt: Date; let hlcWallMs: Int64; let hlcCounter: Int64 }
 struct IrohSelectedTaskOperation { let id: String; let taskId: String?; let occurredAt: Date; let hlcWallMs: Int64; let hlcCounter: Int64 }
+struct IrohOperationRecord: Codable, Equatable, Sendable {}
+struct CanonicalSelectedTask: Codable, Equatable, Sendable { let taskID: UUID? }
+struct User: Codable, Equatable, Sendable { let id: String }
+enum IrohProtocolError: Error { case invalidInvite(String), invalidMessage(String) }
+
+struct SharedCore: Sendable {
+    static func bundled() throws -> SharedCore { SharedCore() }
+    func dispatch<Input: Encodable, Output: Decodable>(_ operation: String, input: Input, as type: Output.Type) throws -> Output {
+        try decode(type, PomodoroughProbeBridge.dispatch(operation, encoded(input)))
+    }
+    func tickHLC(_ input: CoreHLCTickInput) throws -> CoreHLCTickOutput {
+        try dispatch("hlc.tick.v1", input: input, as: CoreHLCTickOutput.self)
+    }
+}
+
+enum PomodoroughProbeBridge {
+    static func dispatch(_ operation: String, _ input: Any) throws -> [String: Any] {
+        try _root_dispatch(operation, input)
+    }
+}
+
+func _root_dispatch(_ operation: String, _ input: Any) throws -> [String: Any] {
+    try dispatch(operation, input)
+}
 
 let bridge = CommandLine.arguments[1]
 func dispatch(_ operation: String, _ input: Any) throws -> [String: Any] {
@@ -42,6 +67,8 @@ struct PersistedTimerState: Codable, Equatable, Sendable {
     var selectedPhaseGeneration: Int64 = 5
     var hasExplicitPhaseSelection = true
     var selectedTaskID: UUID?
+    var canonicalSelectedTask: CanonicalSelectedTask?
+    var hasCorruptPendingOperations = false
     var deviceId = "device-local"
     var nextSequence: Int64 = 8
     var sequenceExhausted = false
@@ -54,6 +81,11 @@ struct PersistedTimerState: Codable, Equatable, Sendable {
     var tasks: [FocusTask] = []
     var knownTasks: [FocusTask] = []
     var baseAutoStart = false
+    var autoStartBreaks: Bool {
+        get { baseAutoStart }
+        set { baseAutoStart = newValue }
+    }
+    var cachedUser: User?
     var baseSelection: String?
     var canonicalHeadWallMs: Int64?
     var canonicalHeadCounter: Int64?
@@ -69,6 +101,11 @@ struct PersistedTimerState: Codable, Equatable, Sendable {
     var neverSentSelectedTaskOperationIDs = Set<String>()
     var localCommandDates: [String: Date] = [:]
     var localTimerOwners: [String: String] = [:]
+    var provisionalBreaks: [ProvisionalBreak] = []
+    var canonicalDurationsMs: DurationValues?
+    var pendingTimerDependencies: [CoreTimerDependency] = []
+    var syncBatchCursor: String = "commands"
+    var outgoingSyncClaim: SyncRequest?
     var trustedClockState = TrustedClock()
     var hasValidGeneratorState: Bool { WireBounds.isValidClock(wallMs: hlcWallMs, counter: hlcCounter) }
     var hasValidPendingWireOperations: Bool {
@@ -78,9 +115,13 @@ struct PersistedTimerState: Codable, Equatable, Sendable {
     }
     func trustedOccurrenceDate(for date: Date, uptime: TimeInterval) throws -> Date { date }
     mutating func mergeKnownTasks(_ tasks: [FocusTask]) { knownTasks = tasks }
+    mutating func pruneLocalCommandDates() {
+        let ids = Set(pendingCommands.map(\.id))
+        localCommandDates = localCommandDates.filter { ids.contains($0.key) }
+    }
     mutating func advanceClock(at date: Date) throws { try advanceClock(at: date) { try ProbeClock().tickHLC($0) } }
-    mutating func reserveUuidV7() throws -> [UUID] {
-        let ids = try UUIDv7.reserve(timestampMs: hlcWallMs, previous: lastUuidV7,
+    mutating func reserveUuidV7(count: Int = 1) throws -> [UUID] {
+        let ids = try UUIDv7.reserve(timestampMs: hlcWallMs, count: count, previous: lastUuidV7,
             entropy: { Array(repeating: 0, count: 9) + [1] })
         lastUuidV7 = ids.last; return ids
     }
@@ -104,8 +145,10 @@ struct ProbeClock {
         case cancel(timerID: String)
     }
     struct AlarmPlan: Equatable, Sendable { let actions: [AlarmAction] }
+    // INSERT_FINISH_TYPES
     func loadCore() throws -> ProbeClock { ProbeClock() }
     // INSERT_COMMAND_METHODS
+    // INSERT_FINISH_METHODS
     // INSERT_GENERATION_METHOD
     func alarmPlan(for action: AlarmAction) -> AlarmPlan { AlarmPlan(actions: [action]) }
     func project(_ state: PersistedTimerState, replicationMode: ReplicationMode, physicalNow: Date) throws -> CoreProjectionOutput {
@@ -121,13 +164,32 @@ struct ProbeClock {
 }
 
 @MainActor struct AccountSynchronization {
-    struct SyncBatch: Codable { let commands: [TimerCommand]; let taskOperations: [TaskOperation]; let durationOperations: [DurationOperation]
-        let autoStartOperations: [AutoStartOperation]; let selectedTaskOperations: [SelectedTaskOperation] }
-    struct SyncRequest: Codable { let deviceId: String; let lastRevision: Int64; let commands: [TimerCommand]; let taskOperations: [TaskOperation]
-        let durationOperations: [DurationOperation]; let autoStartOperations: [AutoStartOperation]; let selectedTaskOperations: [SelectedTaskOperation] }
-    struct SyncPlan: Codable { let batch: SyncBatch; let request: SyncRequest; let legacyDependencyReviewRequired: Bool }
+    struct SyncBatch: Codable, Sendable {
+        let commands: [TimerCommand]; let taskOperations: [TaskOperation]; let durationOperations: [DurationOperation]
+        let autoStartOperations: [AutoStartOperation]; let selectedTaskOperations: [SelectedTaskOperation]
+        var isEmpty: Bool {
+            commands.isEmpty && taskOperations.isEmpty && durationOperations.isEmpty
+                && autoStartOperations.isEmpty && selectedTaskOperations.isEmpty
+        }
+    }
+    struct SyncPlan: Codable, Sendable {
+        let batch: SyncBatch; let request: SyncRequest; let legacyDependencyReviewRequired: Bool
+        let isSavedReplay: Bool; let coreStatus: String; let nextCursor: String; let heldTimerOperationId: String?
+        init(
+            batch: SyncBatch, request: SyncRequest, legacyDependencyReviewRequired: Bool,
+            isSavedReplay: Bool = false, coreStatus: String = "planned",
+            nextCursor: String = "commands", heldTimerOperationId: String? = nil
+        ) {
+            self.batch = batch; self.request = request
+            self.legacyDependencyReviewRequired = legacyDependencyReviewRequired
+            self.isSavedReplay = isSavedReplay; self.coreStatus = coreStatus
+            self.nextCursor = nextCursor; self.heldTimerOperationId = heldTimerOperationId
+        }
+    }
+    func loadCore() throws -> SharedCore { try SharedCore.bundled() }
     func uploadableCommands(in state: PersistedTimerState, limit: Int) -> [TimerCommand] { Array(state.pendingCommands.prefix(limit)) }
     // INSERT_SYNC_METHODS
+    // INSERT_SYNC_DEPS
 }
 enum LegacyBreakDependencyRecovery { static func requiresReview(_ state: PersistedTimerState) -> Bool { false } }
 
@@ -202,27 +264,63 @@ func wireQueues(_ state: PersistedTimerState) throws -> Any {
     }
 }
 
-@MainActor func run(_ raw: [String: Any], directory: URL) throws -> [String: Any] {
+/// The manual finish of the owned focus timer with auto-start on, through the
+/// extracted finish command and centralized generated-break methods. The next
+/// phase is Core's finishApplied decision, supplied by the row and checked
+/// against the Core plan by the Python side.
+@MainActor func finish(_ raw: [String: Any], state: PersistedTimerState) throws -> [String: Any] {
+    let controller = TimerSessionController()
+    let now = Date(timeIntervalSince1970: 1784548810)
+    let timer = state.canonicalTimer!
+    let command = try controller.makeFinishCommand(timer: timer, completionDate: now, occurredAt: now, localDate: now, state: state)
+    let transition = TimerSessionController.FinishTransition(state: command.state, command: command.command,
+        nextPhase: TimerPhase(rawValue: raw["nextPhase"] as! String)!, queueAutoBreak: true,
+        occurredAt: command.command.occurredAt, localDate: command.state.localCommandDates[command.command.id] ?? now)
+    let automaticBreak = controller.makeAutomaticBreak(phase: transition.nextPhase, state: transition.state)
+    let next = try controller.prepareCentralizedAutomaticBreak(automaticBreak, after: timer, finish: transition)
+    return ["state": try encoded(next.state), "commands": [try encoded(command.command), try encoded(next.command)],
+        "automaticBreak": ["timerId": next.automaticBreak.timerID, "phase": next.automaticBreak.phase.rawValue,
+            "durationMs": next.automaticBreak.duration * 1000], "wireQueuesAfter": try wireQueues(next.state)]
+}
+
+/// Seeds, claims, loses the response and reopens; an optional after-claim intent
+/// is queued (unclaimed) once the canonical head covers every claimed row.
+@MainActor func reopened(_ raw: [String: Any], task: FocusTask, controller: SynchronizedWorkspaceMutationController,
+                         directory: URL) throws -> (PersistedTimerState, [String: Any], AccountSynchronization.SyncPlan) {
     var state = try decode(PersistedTimerState.self, raw["state"]!)
-    let task = try decode(FocusTask.self, raw["task"]!)
-    let controller = SynchronizedWorkspaceMutationController(timerSessionController: TimerSessionController(),
-        timerIDProvider: { "timer-12345678-1234-4234-8234-123456789012" })
     let initial = try controller.plan(intent(raw["seedIntent"] as! [String: Any], task: task), from: snapshot(state))!
     state = initial.state
-    let claim = AccountSynchronization().prepareSyncPlan(state: state)
+    let claim = try AccountSynchronization().prepareSyncPlan(state: state)
     state = claim.retired
     if raw["nullHead"] as! Bool { state.canonicalHeadWallMs = nil; state.canonicalHeadCounter = nil }
+    if let after = raw["afterClaimIntent"] as? [String: Any] {
+        state.canonicalHeadWallMs = state.hlcWallMs; state.canonicalHeadCounter = state.hlcCounter
+        state = try controller.plan(intent(after, task: task), from: snapshot(state))!.state
+    }
+    let expected = state
     let outgoing = try encoder.encode(claim.plan)
     let saved = try encoder.encode(state)
     let file = directory.appendingPathComponent("state.json")
     try saved.write(to: file, options: .atomic)
     state = try decoder.decode(PersistedTimerState.self, from: Data(contentsOf: file))
-    precondition(state == claim.retired || raw["nullHead"] as! Bool)
-    var result: [String: Any] = ["rawStateBefore": try encoded(state), "outgoing": try JSONSerialization.jsonObject(with: outgoing),
+    precondition(state == expected)
+    return (state, ["rawStateBefore": try encoded(state), "outgoing": try JSONSerialization.jsonObject(with: outgoing),
         "rawSavedBytes": String(data: saved, encoding: .utf8)!, "rawDates": state.localCommandDates.mapValues(\.timeIntervalSince1970),
-        "wireQueuesBefore": try wireQueues(state)]
+        "wireQueuesBefore": try wireQueues(state)], claim.plan)
+}
+
+@MainActor func run(_ raw: [String: Any], directory: URL) throws -> [String: Any] {
+    let task = try decode(FocusTask.self, raw["task"]!)
+    let controller = SynchronizedWorkspaceMutationController(timerSessionController: TimerSessionController(),
+        timerIDProvider: { "timer-12345678-1234-4234-8234-123456789012" })
+    let (state, opened, plan) = try reopened(raw, task: task, controller: controller, directory: directory)
+    var result = opened
+    let outgoing = try encoder.encode(plan)
+    let file = directory.appendingPathComponent("state.json")
     do {
-        if let next = try controller.plan(intent(raw["intent"] as! [String: Any], task: task), from: snapshot(state)) {
+        if (raw["intent"] as! [String: Any])["kind"] as! String == "finish" {
+            result.merge(try finish(raw, state: state)) { $1 }
+        } else if let next = try controller.plan(intent(raw["intent"] as! [String: Any], task: task), from: snapshot(state)) {
             result["state"] = try encoded(next.state); result["requirements"] = reflected(next.requirements)
             result["effects"] = try effects(next.effects)
             result["projection"] = try next.projection.map { try encoded($0) } ?? NSNull()
@@ -230,7 +328,7 @@ func wireQueues(_ state: PersistedTimerState) throws -> Any {
         } else { result["returned"] = "nil" }
     } catch { result["error"] = String(describing: error) }
     result["savedStateAfter"] = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
-    let outgoingAfter = try encoder.encode(claim.plan)
+    let outgoingAfter = try encoder.encode(plan)
     precondition(outgoingAfter == outgoing)
     return result
 }

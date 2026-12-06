@@ -527,9 +527,9 @@ Adoption steps:
    Do not infer commit eligibility from safe display winners or replace an
    existing outgoing claim. Write nothing on `noop` or error.
 4. After commit, reload and render, then execute `launchSync`. Preserve the
-   returned queue order and every `atomicOperationIds` member. Current Qt Delete
-   uses two Store transactions when it deselects; adoption intentionally upgrades
-   that path to one commit for delete, deselect, and retarget.
+   returned queue order and every `atomicOperationIds` member. Qt Delete of the
+   selected task already queues the delete, the deselection, and any retarget
+   in one Store transaction; a refused retarget rolls all three back.
 
 `fixtures/workspace-intent-desktop-known-tasks-v1.json` supplies 12 original
 cases and three queued vectors shared by native tests and the source probe.
@@ -542,12 +542,19 @@ The completed implementation passes all 14 tests. A separate admission unit
 test rejects ignored and malformed members even when other members apply.
 `scripts/desktop_known_task_source_probe.py` imports the actual Desktop Store
 and Qt controller and uses real SQLite transactions. Only wall time and UUID
-entropy are controlled. Its native dispatcher calls production Rust for every
+entropy are controlled. The controller's ports come from the real
+`TimerInteractionPorts` fields: the probe models only `context` and
+`mutation_blocked`, keeps production defaults, and makes every other required
+port raise, so a new port on the delete path fails the probe instead of passing
+as a no-op. Store returns are recorded per method, including the combined
+`queue_task_operation_with_selection` return. Its native dispatcher calls production Rust for every
 identity, clock, and projection decision. Twenty cases compare complete Store
 returns, all durable queue fields, retained payloads, allocation, proof, physical
 observations, projection, and the full controller outcome with effect types.
 Unknown requests compare unchanged SQLite dumps. Corrupt identity rejection
-also proves rollback and the actual notice outcome. Restart reopens the real DB.
+also proves rollback and the actual task-failure outcome with its exact Store
+error. When a claimed Cancel makes Core refuse the retarget, Desktop rolls back
+the whole selected delete, so both sides write nothing. Restart reopens the real DB.
 The probe reads the actual raw canonical head, persisted dependency rows,
 delivery proof, and outgoing claim under the Store transaction. It asserts the
 native decoding and retains the raw metadata in its evidence. SQLite rows and
@@ -594,7 +601,8 @@ results. The queued baseline executable is under `queued/baseline/`.
 Run the source comparison with Desktop's installed Python dependencies:
 
 ```sh
-uv run --frozen --project ../desktop python scripts/desktop_known_task_source_probe.py
+QT_QPA_PLATFORM=offscreen PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
+  uv run --frozen --project ../desktop python scripts/desktop_known_task_source_probe.py
 ```
 
 Pinned Rust 1.97.1 native format, warning-denying Clippy, and all-target,
@@ -627,8 +635,14 @@ frozen queues, and Skip cycle for 0 through 12 completed focuses.
 methods from Swift, Kotlin, Python, and JavaScript with native Core dispatch
 as the comparator. The probes test those extracted methods, not a duplicated
 reference algorithm. The checker probe executes Desktop's actual
-`_terminal_action_context`, `_retained_terminal_context`, timer fingerprint,
-and `_apply_timer_command_side_effects` against those seven cases. The full
+`_terminal_action_context`, `_is_action_timer`, `_retained_terminal_context`,
+timer fingerprint, and `_apply_timer_command_side_effects` against those seven
+cases. They run as methods of Desktop's `Store` class, compiled from
+`storage.py` with only those methods, `_ends_timer`, and the status and phase
+constants from Desktop's `core.py`. Only the stale-timer error the caller
+passes counts as a rejection; any other exception fails the probe. Apple and
+Android methods are found by declaration (`scripts/client_declarations.py`),
+so a moved file does not stop the probe. The full
 probe passes 14 Apple, 36 Android, 40 Desktop, and 41 PWA source cases.
 The additional PWA cases execute `app-state.js`'s `elapsedFor` and
 `app-storage.js`'s command builder through forward and reverse wall jumps,
@@ -663,6 +677,7 @@ cargo test --all-targets --all-features --locked -- \
   --skip wasm_abi_handles_malformed_ranges_and_cleanup_in_a_real_host \
   --skip c4_release_wasm_rejects_oversized_allocations_without_trapping
 cargo build --locked --example completion_policy_probe
+python3 -m unittest discover -s scripts -p test_client_declarations.py
 python3 scripts/workspace_intent_source_probe.py
 ```
 

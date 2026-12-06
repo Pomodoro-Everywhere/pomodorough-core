@@ -1,12 +1,12 @@
 package me.egigoka.pomodorough.data
 
 import java.time.Instant
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.*
 
 internal data class Local(val selectedTaskId: String?)
-// INSERT_PENDING_MODEL
 internal class Probe(val projection: TimerProjection, val tasks: List<FocusTask>,
     val pending: List<TimerCommand>, val pendingTaskOperations: List<TaskOperation>,
     val pendingDurationOperations: List<DurationOperation>, val pendingAutoStartOperations: List<AutoStartOperation>,
@@ -28,6 +28,10 @@ internal class Probe(val projection: TimerProjection, val tasks: List<FocusTask>
     }
 }
 
+// A Core error envelope. With a production model refusing a legacy row, it is
+// the only failure a case may report as a rejection.
+internal class CoreRejection(message: String) : Exception(message)
+
 private val json = Json { ignoreUnknownKeys=true; explicitNulls=false }
 private val completeJson = Json { encodeDefaults=true; explicitNulls=true }
 private fun dispatch(bridge: String, operation: String, raw: String): JsonObject {
@@ -38,7 +42,7 @@ private fun dispatch(bridge: String, operation: String, raw: String): JsonObject
     val envelope = json.parseToJsonElement(output).jsonObject
     check(json.parseToJsonElement(envelope.getValue("inputRaw").jsonPrimitive.content) == envelope["inputDecoded"])
     check(envelope["inputDecoded"] == json.parseToJsonElement(raw))
-    if (envelope.containsKey("error")) error(envelope.getValue("error").jsonPrimitive.content)
+    if (envelope.containsKey("error")) throw CoreRejection(envelope.getValue("error").jsonPrimitive.content)
     check(json.parseToJsonElement(envelope.getValue("raw").jsonPrimitive.content) == envelope["decoded"])
     return envelope
 }
@@ -91,9 +95,16 @@ private fun run(value: JsonObject, bridge: String): JsonObject {
     }
 }
 
+// Which production layer refused the row: a Core error envelope or a wire model decode.
+private fun rejection(source: String, message: String?) = buildJsonObject {
+    put("productionError", message); put("productionErrorSource", source)
+}
+
 fun main(args: Array<String>) {
     generateSequence(::readLine).forEach { line ->
         try { println(run(json.parseToJsonElement(line).jsonObject, args[0])) }
-        catch (error: Exception) { println(buildJsonObject { put("productionError", error.message ?: error.toString()) }) }
+        catch (error: CoreRejection) { println(rejection("core", error.message)) }
+        // Production wire models refuse legacy rows while decoding them.
+        catch (error: SerializationException) { println(rejection("decode", error.message)) }
     }
 }

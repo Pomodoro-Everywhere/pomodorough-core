@@ -63,7 +63,8 @@ def main():
     fixed = ROOT / "target/debug/examples/completion_policy_probe"
     probes = {"desktop": [str(ROOT.parent / "desktop/.venv/bin/python"), "scripts/durable_admission_desktop_probe.py", "--evidence", str(args.output / "desktop-green.json")],
         "pwa": ["node", "scripts/durable_admission_pwa_probe.cjs"], "android": [sys.executable, "scripts/durable_admission_android_probe.py"],
-        "apple": [sys.executable, "scripts/durable_admission_apple_probe.py"]}
+        "apple": [sys.executable, "scripts/durable_admission_apple_probe.py"],
+        "pwa-survivor": ["node", "scripts/durable_admission_pwa_survivor_probe.cjs"]}
     for profile, command in probes.items():
         run(profile + "-green", command, env | {"CORE_PROBE": str(fixed), "PROBE_EVIDENCE": str(args.output / (profile + "-green.json"))}, args.output)
     run("desktop-source-red", [*probes["desktop"][:2], "--case", "selectTask"], env | {"CORE_PROBE": str(args.baseline)}, args.output, False)

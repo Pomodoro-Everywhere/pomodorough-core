@@ -243,6 +243,7 @@ fn workspace(input: &Input) -> Result<Value, CoreError> {
             let mut output = crate::reconciliation::workspace::project_observed_value(
                 request,
                 observed.as_ref(),
+                "source.value",
             )?;
             crate::take_projection_workspace(&mut output, "workspace.readModel.v1", history, queued)
         }
@@ -256,8 +257,11 @@ fn projection_time(value: &Value, input: &Input) -> Result<Option<String>, CoreE
     let mut request = value.clone();
     request["now"] = json!("1970-01-01T00:00:00Z");
     let observed = clock::running_timer(input.monotonic.as_ref())?;
-    let unexpired =
-        crate::reconciliation::workspace::project_observed_value(request, observed.as_ref())?;
+    let unexpired = crate::reconciliation::workspace::project_observed_value(
+        request,
+        observed.as_ref(),
+        "source.value",
+    )?;
     let timer = &unexpired["workspace"]["canonicalTimer"];
     if timer.is_null() {
         return Ok(None);

@@ -1,6 +1,7 @@
 /target/
 /scratch/
 /.claude/
+/.opencode/
 dist/
 /graphify-out/
 .DS_Store

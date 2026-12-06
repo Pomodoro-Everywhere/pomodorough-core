@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Compare genuine production projections and classifiers with raw Core requests.
 
-Android compiles the full production factory, dispatcher, and wire models.
+Android compiles every production file its probe program reaches: the factory,
+dispatcher, wire models, and what they use.
 Desktop executes production projection methods and its actual typed adapter.
-PWA executes projectOwnerState, projectState, and bootstrap caller methods.
+PWA executes projectOwnerState and buildBootstrapPlan over records stored in
+IndexedDB, reaching Core only through sync-storage's call().
 Legacy admission vectors that production projection rejects remain explicit.
 """
 import argparse
@@ -14,8 +16,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from bootstrap_workspace_fixtures import cases, horizon_cases, runtime_cases, pwa_delivery_cases, expected_legacy_rejections
-from bootstrap_workspace_android_probe import android as android_runtime
+from client_declarations import declaring_file
+from bootstrap_workspace_fixtures import (cases, horizon_cases, runtime_cases, pwa_delivery_cases, pwa_device_fill_cases,
+                                         expected_legacy_rejections, expected_rejection_source, PWA_DEVICE_FILL_PREFIX,
+                                         PWA_DEVICE_ID)
+from bootstrap_workspace_android_probe import android as android_runtime, production_sources as android_sources
 from bootstrap_workspace_desktop_probe import desktop as desktop_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,17 +75,43 @@ def pwa(rows, temporary):
     return json.loads(result.stdout)
 
 
+def assert_stored_rows_refused(value):
+    """Core refuses rows stored without deviceId as they are stored."""
+    try:
+        refused = dispatch("bootstrap.workspacePlan.v1", value)
+    except ValueError as error:
+        refused = str(error)
+    assert "missing field `deviceId`" in str(refused), f"Core accepted rows without deviceId: {refused}"
+
+
+def assert_device_fill(value, observed):
+    """Rows stored without deviceId: only the request the PWA emits, naming its own device, reaches a plan."""
+    assert_stored_rows_refused(value)
+    emitted = observed["emittedWorkspaceRequest"]
+    stored = value["local"].get("projectionPending")
+    records = [emitted["local"]["workspace"]["local"]] + ([emitted["local"]["projectionPending"]] if stored else [])
+    devices = [item["deviceId"] for queues in records for items in queues.values() for item in items]
+    assert devices and devices == [PWA_DEVICE_ID] * len(devices), f"emitted deviceIds={devices}"
+    assert observed["plan"] == dispatch("bootstrap.workspacePlan.v1", emitted)["plan"], "Core plan of the emitted request"
+
+
 def assert_result(profile, name, value, observed, calls):
+    if name.startswith(PWA_DEVICE_FILL_PREFIX): return assert_device_fill(value, observed)
     native = dispatch("bootstrap.workspacePlan.v1", value, calls)
     classification = native["classification"]
     assert observed["hasLocalState"] == classification["local"]["hasState"], "local presence"
     assert observed["hasRemoteState"] == classification["remote"]["hasState"], "remote presence"
     history = observed.get("localHistory", value["local"]["workspace"]["base"]["history"])
-    plan_input = dict(localOwnerId=value["local"]["ownerId"], currentUserId=value["currentUserId"],
-        localHistory=history, remoteHistory=value["remote"]["history"],
-        hasLocalState=observed["hasLocalState"], hasRemoteState=observed["hasRemoteState"])
-    actual_plan = dispatch("bootstrap.plan.v1", plan_input)
-    assert native["plan"] == actual_plan, f"Core plan={native['plan']}; production plan={actual_plan}"
+    if "emittedWorkspaceRequest" in observed:
+        # The PWA hands its stored records to Core whole, so its own request must get the fixture's answer.
+        emitted = dispatch("bootstrap.workspacePlan.v1", observed["emittedWorkspaceRequest"])
+        assert emitted == native, f"Core answer={native}; answer to the PWA request={emitted}"
+    else:
+        plan_input = dict(localOwnerId=value["local"]["ownerId"], currentUserId=value["currentUserId"],
+            localHistory=history, remoteHistory=value["remote"]["history"],
+            hasLocalState=observed["hasLocalState"], hasRemoteState=observed["hasRemoteState"])
+        actual_plan = dispatch("bootstrap.plan.v1", plan_input)
+        assert native["plan"] == actual_plan, f"Core plan={native['plan']}; production plan={actual_plan}"
     for side in ("local", "remote"):
         if side + "DisplayHistoryCount" in observed:
             assert classification[side]["displayHistoryCount"] == observed[side + "DisplayHistoryCount"], f"{side} display count"
@@ -121,9 +152,10 @@ def assert_projection_receipt(profile, value, observed):
             assert complete == call["decoded"], "complete typed Desktop projection decode"
         else:
             state = observed["projectionDecoded"]
+            projection = call["decoded"]["workspace"]
             for key in ("history", "tasks", "durationsMs", "autoStartBreaks", "selectedTaskId"):
-                assert state[key] == call["decoded"][key], "complete PWA installed projection"
-            timer = call["decoded"]["canonicalTimer"]
+                assert state[key] == projection[key], "complete PWA installed projection"
+            timer = projection["canonicalTimer"]
             if timer is None: assert state["timer"]["status"] == "idle" and state["timer"]["id"] is None
             else: assert all(state["timer"][key] == field for key, field in timer.items()), "PWA installed timer"
         assert_observation(profile, value, observed)
@@ -161,7 +193,7 @@ def run_profile(profile, probe, vectors, temporary):
     rows = [(name, copy.deepcopy(value)) for name, value in vectors if
             name != "android_minute_fallback" or profile == "androidRepository"]
     if profile != "appleWorkspace": rows.extend(list(horizon_cases()) + list(runtime_cases()))
-    if profile == "pwaStorage": rows.extend(list(pwa_delivery_cases()))
+    if profile == "pwaStorage": rows.extend(list(pwa_delivery_cases()) + list(pwa_device_fill_cases()))
     for _, value in rows: value["profile"] = profile
     observed = probe(rows, temporary)
     assert len(observed) == len(rows), (profile, len(observed), len(rows))
@@ -170,9 +202,12 @@ def run_profile(profile, probe, vectors, temporary):
     for (name, value), result in zip(rows, observed):
         if "productionError" in result:
             assert name in expected_rejections, (profile, name, result)
-            legacy_rejections.append(dict(name=name, error=result["productionError"]))
+            source = result.get("productionErrorSource", "core")
+            assert source == expected_rejection_source(profile, name), (profile, name, source, result)
+            legacy_rejections.append(dict(name=name, source=source, error=result["productionError"]))
             # Keep the legacy endpoint admission assertion, without claiming projection parity.
-            dispatch("bootstrap.workspacePlan.v1", value)
+            if name.startswith(PWA_DEVICE_FILL_PREFIX): assert_stored_rows_refused(value)
+            else: dispatch("bootstrap.workspacePlan.v1", value)
             continue
         assert name not in expected_rejections, (profile, name, "legacy projection unexpectedly accepted")
         calls = []
@@ -210,10 +245,9 @@ def main():
 
 def source_paths():
     return [SUITE / ("apple/Sources/" + name) for name in ("AppModel.swift", "AccountSynchronization.swift", "TimerDomainModels.swift")] + \
-        [ANDROID / name for name in ("TimerRepository.kt", "Models.kt", "SynchronizedProjectionRequest.kt", "CoreProjectionDispatcher.kt", "SyncWireBounds.kt", "TimerSyncConstruction.kt")] + \
+        [declaring_file(ANDROID, "class TimerRepository", "*.kt"), *android_sources()] + \
         [SUITE / ("desktop/src/pomodorough/" + name) for name in ("storage.py", "storage_sync.py", "shared_core.py", "core.py")] + \
-        [SUITE / ("server/web/" + name) for name in ("sync-core.js", "sync-storage.js", "app-state.js", "app-bootstrap.js")]
-
+        [SUITE / ("server/web/" + name) for name in ("sync-core.js", "sync-storage.js", "workspace-core.js", "app-state.js", "app-storage.js", "app-bootstrap.js")]
 
 if __name__ == "__main__":
     try: main()

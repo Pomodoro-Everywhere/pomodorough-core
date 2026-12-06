@@ -53,7 +53,7 @@ pub(super) fn request(input: &Input) -> Result<BTreeSet<String>, CoreError> {
             "legacy migration requires raw display context and delivery proof",
         ));
     }
-    let stored = crate::reconciliation::workspace::display::stored(&input.workspace)?;
+    let stored = crate::reconciliation::workspace::display::stored(&input.workspace, "workspace")?;
     crate::reconciliation::workspace::display::queues(&input.workspace, stored.as_ref())?;
     let mut occupied = BTreeSet::new();
     for domain in DOMAINS {

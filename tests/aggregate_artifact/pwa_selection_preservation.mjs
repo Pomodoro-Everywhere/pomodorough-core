@@ -65,6 +65,24 @@ export function assertSelectionPreservation(cases, expected) {
   // displayContext.eligible") of workspace.project.v1, workspace.readModel.v1,
   // workspace.intent.v1 and workspace.completionMutation.v1. Every other
   // envelope is byte-identical.
-  assert.equal(JSON.stringify(preservationMetadata(cases, expected)), JSON.stringify(fixture("pwa-selection-preservation-v6")),
+  //
+  // v7 supersedes v6 for R55-C13. The v6 file stays immutable. Inputs and
+  // count are identical. Exactly 15 error envelopes change. Four nested
+  // missing fields now name their path instead of raw Serde text:
+  // clock.observe.v1 desktop-corrupt-live-rejects
+  // ("state.sample.uncertaintyMs"), the canonicalTimer enum-object cases of
+  // workspace.ownershipPlan.v1 pwa-owner-shape and pwa-release-shape
+  // ("workspace.base.canonicalTimer.id") and workspace.legacyPreferences.v1
+  // legacy-reject-no-timestamp-repair
+  // ("workspace.local.durationOperations[].occurredAt"). Eleven stored display
+  // context messages now name the field from the operation input root
+  // ("workspace.displayContext..." or "source.value.displayContext...")
+  // instead of "displayContext...": pwa-display-null-wrapper,
+  // pwa-display-wrong-profile and pwa-display-eligibility of
+  // workspace.readModel.v1, workspace.intent.v1 and
+  // workspace.completionMutation.v1, plus pwa-display-boolean and
+  // pwa-display-false-wrapper of workspace.intent.v1. Every other envelope is
+  // byte-identical.
+  assert.equal(JSON.stringify(preservationMetadata(cases, expected)), JSON.stringify(fixture("pwa-selection-preservation-v7")),
     "The complete 2151 prior inputs and envelopes must remain preserved.");
 }

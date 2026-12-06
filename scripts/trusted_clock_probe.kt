@@ -6,7 +6,7 @@ data class ServerClockSample(val offsetMs:Long, val uncertaintyMs:Long, val serv
         "midpointPhysicalMs" to midpointPhysicalMs, "midpointElapsedRealtimeMs" to midpointElapsedRealtimeMs)
 }
 data class SyncResponse(val serverTime:String, val serverHlcWallMs:Long)
-class SyncProtocolException(message:String): RuntimeException(message)
+open class SyncProtocolException(message:String): RuntimeException(message)
 data class LocalStateEntity(val serverClockOffsetMs:Long?, val serverClockUncertaintyMs:Long?,
     val serverClockSamplePhysicalMs:Long?, val serverClockSampleElapsedRealtimeMs:Long?, val serverClockBootId:String?,
     val hlcWallMs:Long) {

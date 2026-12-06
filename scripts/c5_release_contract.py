@@ -239,6 +239,11 @@ CI_STEPS = (
         ("python3 -m unittest scripts/test_wasm_test_suite.py -v",),
     ),
     (
+        "Test client declaration locator",
+        "run",
+        ("python3 -m unittest discover -s scripts -p test_client_declarations.py -v",),
+    ),
+    (
         "Build portable WebAssembly core",
         "run",
         (
@@ -332,6 +337,7 @@ RELEASE_STEPS = {
                 "python3 -m unittest scripts/test_c5_release_contract.py -v",
                 "python3 -m unittest scripts/test_aggregate_artifact_workflow.py -v",
                 "python3 -m unittest scripts/test_wasm_test_suite.py -v",
+                "python3 -m unittest discover -s scripts -p test_client_declarations.py -v",
                 "node --experimental-vm-modules --test scripts/test_aggregate_artifact_gate.mjs",
             ),
         ),

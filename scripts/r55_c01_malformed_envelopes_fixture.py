@@ -12,7 +12,10 @@ tests/workspace_terminal_checker.rs. Every other row is derived from those
 seeds and from fixtures/completion-lifecycle-request-v1.json and
 fixtures/legacy-dependencies-v1.json. The native oracle supplies `expected`.
 A malformed row must return its site message. A control row was captured from
-the build before R55-C01, and the fix kept it byte-identical.
+the build before R55-C01, and the fix kept it byte-identical. R55-C13 later
+reshaped two controls, preferences-command-id-missing and
+preferences-command-id-empty-string-before-undecodable-command, from raw Serde
+text to "missing required JSON field workspace.local.commands[].id".
 
 Usage, from pomodorough-core:
     cargo build --example artifact_parity_oracle

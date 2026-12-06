@@ -14,11 +14,14 @@ data class HistoryItem(val id: String, val timerId: String, val commandId: Strin
     val completedAt: String? = null, val endedAt: String? = null, val taskId: String? = null)
 data class Acknowledgement(val commandId: String, val outcome: String)
 data class SyncResponse(val canonicalTimer: CanonicalTimer?, val history: List<HistoryItem>,
-    val acknowledgements: List<Acknowledgement>)
+    val acknowledgements: List<Acknowledgement>, val serverTime: String)
 data class TimerProjection(val timer: CanonicalTimer?)
 data class Settings(val autoStartBreaks: Boolean = false)
 data class Local(val deviceId: String = "probe", val ownedTimerId: String? = null)
+// canonicalTimer and canonicalHistory are the state before the send; Core's
+// beforeHistory is that history and Core has no earlier canonical timer.
 data class CentralizedSyncSnapshot(val selectedPhaseGeneration: Long,
+    val canonicalHistory: List<HistoryItem> = emptyList(), val canonicalTimer: CanonicalTimer? = null,
     val settings: Settings = Settings(), val local: Local = Local())
 object CommandType { const val Finish = "finish" }
 object TimerStatus { const val Completed = "completed" }

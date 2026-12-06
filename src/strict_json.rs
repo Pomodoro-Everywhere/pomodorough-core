@@ -5,6 +5,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::CoreError;
 
+pub(crate) mod locate;
 pub(crate) mod shape;
 
 pub(crate) fn parse(input: &str) -> Result<Value, CoreError> {

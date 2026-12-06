@@ -65,10 +65,10 @@ def action(store, intent):
         return {"outcome": source.asdict(outcome), "calls": calls, "commits": commits,
                 "effects": [type(effect).__name__ for effect in outcome.effects]}
     if kind == "addAndSelectTask":
-        instance, _ = source.controller(store, state)
+        instance, _ = source.controller(store, state, inert=("clear_task_input",))
         calls = []
         with ExitStack() as stack:
-            for method in ("queue_task_operation", "set_selected_task_id", "_insert_retarget_command"):
+            for method in source.RECORDED:
                 stack.enter_context(patch.object(store, method, source.record_call(getattr(store, method), calls, method)))
             outcome = instance.add_task(intent["title"])
         return {"outcome": source.asdict(outcome), "calls": calls,
@@ -85,12 +85,34 @@ def action(store, intent):
     if kind in ("restart", "cancelAndClear"):
         method = store.queue_restart if kind == "restart" else store.queue_cancel_and_clear
         return method(projected.canonical_timer, settings["selectedPhase"], settings["durationsMs"], now_ms=source.NOW)
-    return store.queue_command(kind, projected.canonical_timer, settings["selectedPhase"], settings["durationsMs"], now_ms=source.NOW)
+    # A manual finish asks for the generated break, as the terminal action does.
+    return store.queue_command(kind, projected.canonical_timer, settings["selectedPhase"], settings["durationsMs"], now_ms=source.NOW,
+                               generate_auto_break=kind == "finish")
 
 
-def prepare(path, native, intent, null_head, pending_source=None):
+def seed_variant(store, variant):
+    """Stored state a follow-up case adds to the seeded fixture (R55-C19 follow-up)."""
+    if variant == "autoStart":
+        # Auto-start on, and this device owns the running timer it started.
+        store.set_meta("snapshot", store.get_meta("snapshot") | {"autoStartBreaks": True})
+        store.set_meta("centralizedTimerOwnership", {"timerId": source.FIXTURE["timer"]["id"],
+                                                     "deviceId": "device-local", "startCommandId": "existing-start"})
+
+
+def queue_after_head(store, variant):
+    """A head-boundary case: the server's head covers the claimed rows, and a selection follows it by one tick."""
+    if variant != "headBoundary":
+        return
+    store.set_meta("canonicalHead", store.get_meta("hlc"))
+    with controlled():
+        action(store, {"kind": "selectTask", "taskId": source.CASES["knownTasks"][0]["id"]})
+
+
+def prepare(path, native, intent, null_head, pending_source=None, variant=None):
     store = source.Store(path, shared_core=native)
     case = deepcopy(source.CASES["cases"][3])
+    # The boundary Start must take its task from the selection queued after the head.
+    case["selected"] = case["selected"] and variant != "headBoundary"
     if intent["kind"] == "resume":
         case["status"] = "paused"
     elif intent["kind"] in ("clear", "restart"):
@@ -100,12 +122,13 @@ def prepare(path, native, intent, null_head, pending_source=None):
     if pending_source == "task":
         case["current"] = case["selected"] = False
     source.seed(store, case)
+    seed_variant(store, variant)
     with controlled():
         if pending_source == "task":
             action(store, {"kind": "upsertTask", "title": source.CASES["knownTasks"][0]["title"]})
         elif pending_source == "start":
             action(store, {"kind": "start"})
-        elif intent["kind"] in ("clear", "restart"):
+        elif intent["kind"] in ("clear", "restart") or variant == "headBoundary":
             action(store, {"kind": "setAutoStart", "enabled": True})
         elif intent["kind"] in ("pause", "resume", "cancel", "finish", "start", "cancelAndClear", "selectTask", "addAndSelectTask"):
             action(store, {"kind": "selectTask", "taskId": None})
@@ -115,6 +138,7 @@ def prepare(path, native, intent, null_head, pending_source=None):
     assert any(claimed[domain] for domain in source.QUEUES)
     if null_head:
         store.set_meta("canonicalHead", None)
+    queue_after_head(store, variant)
     rows = source.durable_rows(store)
     store.close()
     store = source.Store(path, shared_core=native)
@@ -124,9 +148,11 @@ def prepare(path, native, intent, null_head, pending_source=None):
 
 def core_request(value, store, intent):
     if intent["kind"] == "finish":
+        owner = store.get_meta("centralizedTimerOwnership")
         value.pop("intent")
         value.update(stage="finishCommit", requestedTimer=store.projected_state(now_ms=source.NOW).canonical_timer,
-                     ownership=None)
+                     ownership={"timerId": owner["timerId"], "deviceId": owner["deviceId"]} if owner else None)
+        # desktopStorage gets no Core-generated break, so Core plans the finish only.
         value["identities"]["commandUuids"] = value["identities"]["commandUuids"][:1]
         return "workspace.completionMutation.v1"
     if intent["kind"] in ("restart", "cancelAndClear"):
@@ -139,10 +165,7 @@ def compare_return(store, intent, returned, calls, planned):
     if kind in ("deleteTask", "addAndSelectTask"):
         assert returned["outcome"] == {"value": None, "effects": ({}, {}, {})}
         assert returned["effects"] == ["LoadState", "Render", "Synchronize"]
-        methods = {call["method"]: call["returned"] for call in returned["calls"]}
-        for method, domain in [("queue_task_operation", "taskOperations"),
-            ("set_selected_task_id", "selectedTaskOperations"), ("_insert_retarget_command", "commands")]:
-            assert planned["durableOperations"][domain] == ([methods[method]] if method in methods else [])
+        assert source.returned_domains(returned["calls"]) == planned["durableOperations"], (returned, planned)
         return planned["durableOperations"]
     if kind in ("upsertTask", "deleteTask", "selectTask", "setDuration", "setAutoStart"):
         domain = {"upsertTask": "taskOperations", "deleteTask": "taskOperations", "selectTask": "selectedTaskOperations",
@@ -152,9 +175,11 @@ def compare_return(store, intent, returned, calls, planned):
             assert planned["durableOperations"]["commands"] == calls
         return planned["durableOperations"]
     commands = returned if isinstance(returned, list) else [returned]
-    assert commands == planned.get("durableCommands", [{key: item for key, item in command.items() if key != "deviceId"}
-                                                        for command in planned["commands"]]), (kind, commands, planned)
-    return {domain: commands if domain == "commands" else [] for domain in source.QUEUES}
+    expected = planned.get("durableCommands", [{key: item for key, item in command.items() if key != "deviceId"}
+                                               for command in planned["commands"]])
+    # A finish returns its own command; the generated break it queued is checked in the queue.
+    assert commands == (expected[:1] if kind == "finish" else expected), (kind, commands, planned)
+    return {domain: expected if domain == "commands" else [] for domain in source.QUEUES}
 
 
 def verify_metadata(store, before, input_value, planned, created):
@@ -171,18 +196,64 @@ def verify_metadata(store, before, input_value, planned, created):
         else:
             assert actual == expected, (domain, actual, expected)
     assert source.allocation(store) == planned["allocation"]
-    assert store.get_meta("commandPhysicalTimes") == {
-        key: source.parse_timestamp_ms(at) for key, at in planned["observation"]["commandTimes"].items()}
+    physical = {key: source.parse_timestamp_ms(at) for key, at in planned["observation"]["commandTimes"].items()}
+    assert store.get_meta("commandPhysicalTimes") == physical, (store.get_meta("commandPhysicalTimes"), physical)
     assert source.durable_rows(store)["outgoing"] == before["outgoing"]
     assert store.canonical_head() == (None if input_value["workspace"]["canonicalHead"] is None else
         tuple(input_value["workspace"]["canonicalHead"][key] for key in ("wallMs", "counter")))
     assert store.delivery_proof() == {key: planned["workspace"]["neverSent"].get(key, []) for key in source.QUEUES}
+    queues = {domain: [store._with_device_id(item) for item in after[field]] for domain, field in source.QUEUES.items()}
+    dependencies = store._canonical_storage._core_timer_dependencies(queues)
+    assert dependencies == planned["workspace"]["timerDependencies"], (dependencies, planned["workspace"]["timerDependencies"])
     return compatibility
 
 
-def run_case(directory, native, intent, null_head, pending_source=None):
-    name = intent["kind"] + ("NullHead" if null_head else "Claimed") + ("Pending" + pending_source.title() if pending_source else "")
-    store, rows, claimed = prepare(directory / (name + ".sqlite3"), native, intent, null_head, pending_source)
+def with_generated_break(store, planned):
+    """Desktop queues the auto-start break itself after Core's finishCommit plan.
+
+    Core plans the finish only for desktopStorage. The probe checks the one
+    extra Start the Store queued, then extends the plan with it so the rest of
+    the queue and metadata comparison stays exact.
+    """
+    commands = [store._with_device_id(item) for item in store.load()[source.QUEUES["commands"]]]
+    local = planned["workspace"]["local"]["commands"]
+    assert commands[:-1] == local and len(commands) == len(local) + 1, (commands, local)
+    finish, start = local[-1], commands[-1]
+    wall, random = source.uuid7.uuid7_parts(finish["id"])
+    assert finish["type"] == "finish" and start["type"] == "start", commands
+    assert start["id"] == source.uuid7.uuid7_from_parts(wall, random + 1), (finish, start)
+    assert start["phase"] == planned["selection"]["phase"] == "short_break", (start, planned["selection"])
+    assert start["observedElapsedMs"] == 0 and start.get("taskId") is None, start
+    assert start["deviceSequence"] == finish["deviceSequence"] + 1, (finish, start)
+    assert (start["hlcWallMs"], start["hlcCounter"]) > (finish["hlcWallMs"], finish["hlcCounter"]), (finish, start)
+    extended = deepcopy(planned)
+    extended["workspace"]["local"]["commands"] = commands
+    extended["workspace"]["neverSent"]["commands"] = planned["workspace"]["neverSent"]["commands"] + [start["id"]]
+    # The break Start keeps the finish's physical time and records its local-day bounds.
+    times = planned["observation"]["commandTimes"]
+    day_start, day_end = store._canonical_storage._generated_break_day_bounds(source.parse_timestamp_ms(times[finish["id"]]))
+    assert day_start <= times[finish["id"]] < day_end, (day_start, times[finish["id"]], day_end)
+    extended["workspace"]["timerDependencies"] = planned["workspace"]["timerDependencies"] + [
+        {"operationId": start["id"], "dependsOnOperationId": finish["id"],
+         "generatedBreak": True, "sourceDayStart": day_start, "sourceDayEnd": day_end}]
+    extended["observation"]["commandTimes"] = times | {start["id"]: times[finish["id"]]}
+    extended["allocation"] = {"deviceId": start["deviceId"], "deviceSequence": start["deviceSequence"],
+                              "hlc": {"counter": start["hlcCounter"], "wallMs": start["hlcWallMs"]}, "lastUuid": start["id"]}
+    return extended
+
+
+def assert_reached(name, variant, planned):
+    """Each follow-up case must reach the path it is for."""
+    if variant == "autoStart":
+        assert [command["type"] for command in planned["commands"]] == ["finish"], (name, planned["commands"])
+    if variant == "headBoundary":
+        assert planned["commands"][0]["taskId"] == source.CASES["knownTasks"][0]["id"], (name, planned["commands"])
+
+
+def run_case(directory, native, intent, null_head, pending_source=None, variant=None):
+    name = (intent["kind"] + ("NullHead" if null_head else "Claimed") + ("Pending" + pending_source.title() if pending_source else "")
+            + (variant[0].upper() + variant[1:] if variant else ""))
+    store, rows, claimed = prepare(directory / (name + ".sqlite3"), native, intent, null_head, pending_source, variant)
     try:
         value, state, metadata, raw_times = request(store, intent)
         operation = core_request(value, store, intent)
@@ -193,8 +264,10 @@ def run_case(directory, native, intent, null_head, pending_source=None):
             returned = action(store, intent)
         planned = native.dispatch(operation, value)
         assert planned["outcome"] == "planned", (name, planned)
+        assert_reached(name, variant, planned)
         created = compare_return(store, intent, returned, calls, planned)
-        compatibility = verify_metadata(store, rows, value, planned, created)
+        stored = with_generated_break(store, planned) if variant == "autoStart" else planned
+        compatibility = verify_metadata(store, rows, value, stored, created)
         assert store.sync_payload() == claimed
         assert planned == native.dispatch(operation, json.loads(json.dumps(value))), "complete restored output"
         outcomes = planned.get("commandOutcomes", planned.get("groupOutcomes"))
@@ -230,6 +303,13 @@ def main():
             results.append(run_case(Path(directory), native, {"kind": "pause"}, True, "start"))
         if args.case is None or args.case == "pendingTask":
             results.append(run_case(Path(directory), native, {"kind": "selectTask", "taskId": source.CASES["knownTasks"][0]["id"]}, False, "task"))
+        if args.case is None or args.case == "autoStartFinish":
+            for null_head in (False, True):
+                results.append(run_case(Path(directory), native, {"kind": "finish"}, null_head, variant="autoStart"))
+        if args.case is None or args.case == "headBoundary":
+            results.append(run_case(Path(directory), native, {"kind": "start"}, False, variant="headBoundary"))
+    if args.case is None:
+        assert len(results) == 33, len(results)
     if args.evidence:
         args.evidence.write_text(json.dumps(results, indent=2) + "\n")
     print(f"{len(results)} real SQLite claim/lost-response/reopen complete queue-return cases passed")

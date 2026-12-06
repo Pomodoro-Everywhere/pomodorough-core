@@ -71,7 +71,10 @@ fn source_projection(workspace: &Value, input: &Input) -> Result<Value, CoreErro
 }
 
 pub(super) fn project(workspace: &Value, input: &Input) -> Result<(), CoreError> {
-    crate::reconciliation::workspace::project_json(&decorated(workspace, input)?.to_string())?;
+    crate::reconciliation::workspace::project_json(
+        &decorated(workspace, input)?.to_string(),
+        "workspace",
+    )?;
     Ok(())
 }
 

@@ -1,32 +1,33 @@
-// Transport shim for the existing shared finishApplied operation; no phase policy.
-const {spawnSync} = require("node:child_process");
+// Runs the production policy with the production sync-storage adapter. The
+// adapter builds the Core request itself; the native bridge answers it.
 const fs = require("node:fs");
+const syncStorage = require(process.argv[3]);
+const { nativeCore, CoreRejection } = require(process.argv[4]);
+process.env.POMODOROUGH_CORE_BRIDGE = process.argv[2];
+syncStorage.setSharedCore(nativeCore([]));
 const requests = JSON.parse(fs.readFileSync(0, "utf8"));
-function finishAppliedPlan(input) {
-  const reference = new Date(input.referenceMs);
-  const start = new Date(reference.getFullYear(), reference.getMonth(), reference.getDate());
-  const end = new Date(reference.getFullYear(), reference.getMonth(), reference.getDate() + 1);
-  const request = {operation: "timer.completionPlan.v1", input: {
-    kind: "finishApplied", source: {commandId: input.commandId, timerId: input.timerId,
-      phase: input.phase, occurredAt: input.occurredAt}, history: input.history,
-    autoStartBreaks: input.autoStartBreaks, localDeviceId: input.localDeviceId,
-    ownership: null, dayStart: start.toISOString(), dayEnd: end.toISOString()
-  }};
-  const result = spawnSync(process.argv[2], [], {input: JSON.stringify(request) + "\n", encoding: "utf8"});
-  if (result.status !== 0) throw new Error(result.stderr);
-  const output = JSON.parse(result.stdout);
-  if (output.error) throw new Error("error:" + output.error);
-  return output;
+// The adapter stamps the selection with the current time; pin it to the
+// fixture's reference time so the calendar day matches the Core request.
+const SystemDate = Date;
+function pinClock(iso) {
+  const pinned = SystemDate.parse(iso);
+  globalThis.Date = class extends SystemDate {
+    constructor(...args) { super(...(args.length ? args : [pinned])); }
+    static now() { return pinned; }
+  };
 }
 const phases = requests.map((input) => {
+  pinClock(input.referenceTime);
   const policy = new CompletionPlanPolicy({history: input.sentContext.rollbackHistory, deviceId: "probe"},
-    {phaseConfig: () => ({focus: {}, short_break: {}, long_break: {}})}, {finishAppliedPlan});
+    {phaseConfig: () => ({focus: {}, short_break: {}, long_break: {}})}, syncStorage);
   try {
     return policy.selectedPhaseAfterCommandAcknowledgements(input.selection.phase,
       input.sentContext.commands, input.acknowledgements, input.sentContext.rollbackHistory);
   } catch (error) {
-    if (error.message !== "error:invalid timer history") throw error;
-    return error.message;
+    if (!(error instanceof CoreRejection)) throw error;
+    return "error:" + error.message;
+  } finally {
+    globalThis.Date = SystemDate;
   }
 });
 process.stdout.write(JSON.stringify(phases));

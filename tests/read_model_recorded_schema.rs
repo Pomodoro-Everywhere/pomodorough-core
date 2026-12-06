@@ -114,7 +114,10 @@ fn only_the_listed_frozen_captures_keep_read_model_schema_version_1() {
     let found = recorded_returns(&fixture_files());
     let allowed: BTreeSet<String> = FROZEN_VERSION_1_RETURNS.map(str::to_owned).into();
     assert_eq!(found.version_1, allowed);
-    assert_eq!(found.current, 28, "recorded schema version 2 returns");
+    // R55-C13 added fixtures/r55-c13-nested-fields-v1.json, whose
+    // workspace.readModel.v1 control records one return twice (before and
+    // expected).
+    assert_eq!(found.current, 30, "recorded schema version 2 returns");
 }
 
 #[test]

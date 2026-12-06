@@ -276,6 +276,14 @@ pub(crate) struct WireSession {
     last_intent: Option<Intent>,
 }
 
+impl WireSession {
+    /// A running or paused session, the only kind a later command can still
+    /// end by deadline or by being superseded.
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "paused")
+    }
+}
+
 pub(crate) fn reduce_timer_v1_json(input: &str) -> Result<String, CoreError> {
     check_input_len(input)?;
     let input: TimerReductionInput =

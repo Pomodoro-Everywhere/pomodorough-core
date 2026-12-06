@@ -218,11 +218,11 @@ fn rename_rejects_unknown_empty_and_invalid_inputs() {
         ),
         (
             json!({"kind": "renameTask", "taskId": old["id"]}),
-            "missing field `title`",
+            "missing required JSON field intent.title",
         ),
         (
             json!({"kind": "renameTask", "taskId": old["id"], "title": "New", "extra": 1}),
-            "unknown field `extra`",
+            "unknown JSON field intent.extra",
         ),
     ];
     for (intent, expected) in cases {

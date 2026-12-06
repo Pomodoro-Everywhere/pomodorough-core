@@ -38,6 +38,8 @@ jobs:
         run: python3 -m unittest scripts/test_c5_release_contract.py -v
       - name: Test WASM discovery contract
         run: python3 -m unittest scripts/test_wasm_test_suite.py -v
+      - name: Test client declaration locator
+        run: python3 -m unittest discover -s scripts -p test_client_declarations.py -v
       - name: Build portable WebAssembly core
         run: |
           cargo +1.97.1 build --release --target wasm32-unknown-unknown --locked

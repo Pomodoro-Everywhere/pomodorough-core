@@ -179,20 +179,40 @@ rewrite queued payloads, or select a destructive recovery strategy on error.
 
 ## Migration evidence
 
-`scripts/bootstrap_workspace_source_probe.py` compiles the complete current
-Android `SynchronizedProjectionRequestFactory`, `CoreProjectionDispatcher`, and
-`Models.kt` with Kotlin serialization. The actual factory creates the request,
-the actual dispatcher invokes native `projection.apply.v2`, and repository
-classifier methods consume the returned timer and history. Raw preferences remain
-the supplied repository observation, not values invented by the probe.
+`scripts/bootstrap_workspace_source_probe.py` compiles the current Android
+repository classifiers with every production file in the `data` package that
+the probe reaches, found by `kotlin_package_closure` in
+`scripts/client_declarations.py`. Today that is the actual
+`SynchronizedProjectionRequestFactory`, `CoreProjectionDispatcher`,
+`PendingSyncQueues`, `Models.kt`, and the serializers and bounds they use, such
+as `CanonicalHlcFieldSerializer`. No Android model is a stand-in. The actual
+factory creates the request, the actual dispatcher invokes native
+`projection.apply.v2`, and repository classifier methods consume the returned
+timer and history. Raw preferences remain the supplied repository observation,
+not values invented by the probe.
 
 Desktop executes `Store._project_operation`, its queue and request builders, the
 actual `shared_core.apply_projection_v2` decoder, and the complete
 `SyncStorage.bootstrap_resolution_plan` body. Persistence and transport provide
-record inputs and inert side-effect hooks. PWA executes the current
-`projectOwnerState`, `projectState`, `localBootstrapState`, and `buildBootstrapPlan`
-methods. Its clock consumes the supplied raw wall observation. Swift classifier
-bodies remain compiled from current sources.
+record inputs and inert side-effect hooks. PWA composes the unchanged state,
+storage, action, and view modules with the production bootstrap module over
+fake IndexedDB. `projectOwnerState` projects the fixture's state through
+`workspace.project.v1`, and `buildBootstrapPlan` reads the same records back
+through `readSyncState` and plans with `bootstrap.workspacePlan.v1`. Core is
+reached only through sync-storage's `call()`. The probe compares Core's answer
+to the PWA's emitted request with Core's answer to the fixture. Its clock
+consumes the supplied raw wall observation. Swift classifier bodies remain
+compiled from current sources.
+
+Only a Core error envelope counts as an expected production rejection: the
+Android and PWA harnesses throw a dedicated Core rejection, and Desktop raises
+its own `SharedCoreOperationError`, accepted only when it is the cause of the
+production error. Android also accepts a production wire model refusing a
+legacy row while decoding it, and reports the two layers apart: each rejection
+carries `productionErrorSource` (`core` or `decode`), and the fixture module pins
+the expected source per vector (`ANDROID_DECODE_REJECTIONS`). Of the 27 Android
+rejections, 20 are decode refusals of legacy history rows and 7 are Core error
+envelopes. Any other exception fails the run.
 
 Each successful receipt contains the raw native observation, raw production
 projection request, complete production return, and the new Core raw request and
@@ -200,11 +220,12 @@ result. Request echoes assert `JSON.parse(inputRaw) == inputDecoded == sentInput
 Response and observation decode equality are separate assertions. No projected
 result is supplied as the new endpoint's raw canonical base.
 
-Incomplete legacy history, noncanonical legacy tasks, and dangling selection
-vectors can pass the classification-only endpoint while failing today's full
-client projection. The probe locks the exact rejected vector names and reports
-these 69 expected production rejections separately. It neither repairs these
-inputs nor counts them as successful projection comparisons.
+Incomplete legacy history, noncanonical legacy tasks, dangling selection
+vectors, and PWA stored `projectionPending` commands without `deviceId` can
+pass the classification-only endpoint while failing today's full client
+projection. The probe locks the exact rejected vector names and reports these
+70 expected production rejections separately, with their source. It neither
+repairs these inputs nor counts them as successful projection comparisons.
 
 Desktop's existing `_bootstrap_strategy` omits owners because its caller owns
 the account lifecycle. Its complete strategy return and emitted v1 request are
@@ -238,9 +259,14 @@ repair tests. Exactly these two tests are filtered because they build WASM:
 
 Pinned formatting and all-target, all-feature Clippy with `-D warnings` pass.
 The previous 293-observation probe constructed projections from the raw base and
-did not prove production projection parity. The repaired probe passes 329 actual
-source comparisons: 73 Apple classifier observations, 74 Android, 79 Desktop,
-and 103 PWA. The existing Desktop decoder differential covers all 22 complete
+did not prove production projection parity. The repaired probe passes 342 actual
+source comparisons: 74 Apple classifier observations, 75 Android, 80 Desktop, and
+113 PWA (including 9 PWA `deviceId`-fill comparisons asserting Core refuses raw
+stored rows without `deviceId`, the PWA emits its own `deviceId`, and its plan
+matches Core's plan of the emitted request, plus 1 expected rejection for
+stored `projectionPending` commands without `deviceId`). `local_base_auto_start`
+turns auto-start on in the canonical base only, with default preferences, in
+every profile. The existing Desktop decoder differential covers all 22 complete
 v1 vectors, including its two expected ownership rejections.
 
 Before the fix, the two native horizon tests failed at the deadline and with an
@@ -282,6 +308,7 @@ rustup run 1.97.1 cargo test --all-targets --all-features --locked -- \
 rustup run 1.97.1 cargo build --locked --example bootstrap_workspace_probe --example bootstrap_plan_probe
 python3 scripts/bootstrap_workspace_source_probe.py
 python3 scripts/bootstrap_desktop_source_probe.py
+python3 -m unittest discover -s scripts -p test_client_declarations.py
 ```
 
 Both source probes accept `--native PATH` when a separate native target directory

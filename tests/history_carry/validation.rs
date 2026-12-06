@@ -62,14 +62,17 @@ fn carry_history_rejects_unknown_and_missing_top_level_fields() {
 fn sessions_reject_unknown_fields() {
     let mut carry_input = valid_input();
     carry_input["sessions"][0]["accountId"] = json!("account-1");
-    rejects(&carry_input, "unknown field `accountId`");
+    rejects(&carry_input, "unknown JSON field sessions[].accountId");
     let reduced = reduce(finished("timer-b", "Café", 0, 25).to_vec());
     let mut page = json!({"commands": [], "sessions": reduced["sessions"],
         "currentTimerId": null, "after": null, "now": at(30)});
     assert!(call("timer.replay.page.v1", &page).is_ok());
     page["sessions"][0]["accountId"] = json!("account-1");
     let error = call("timer.replay.page.v1", &page).unwrap_err();
-    assert!(error.contains("unknown field `accountId`"), "{error}");
+    assert!(
+        error.contains("unknown JSON field sessions[].accountId"),
+        "{error}"
+    );
 }
 
 #[test]

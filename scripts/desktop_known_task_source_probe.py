@@ -7,7 +7,8 @@ The injected dispatcher executes production Rust, never a projection stub.
 
 import argparse
 from copy import deepcopy
-from dataclasses import asdict
+from contextlib import ExitStack
+from dataclasses import MISSING, asdict, fields
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ DESKTOP = ROOT.parent / "desktop"
 sys.path.insert(0, str(DESKTOP / "src"))
 
 from pomodorough import uuid7  # noqa: E402
+from pomodorough.controller_outcomes import EmitTaskFailure, TaskChange  # noqa: E402
 from pomodorough.core import elapsed_ms  # noqa: E402
 from pomodorough.shared_core import SharedCoreOperationError  # noqa: E402
 from pomodorough.storage import Store, parse_timestamp_ms, utc_timestamp  # noqa: E402
@@ -144,21 +146,44 @@ def allocation(store):
             "hlc": store.get_meta("hlc"), "lastUuid": store.get_meta("lastUuidV7")}
 
 
-def controller(store, state, blocked=False):
+def controller(store, state, blocked=False, inert=()):
     projected = store.projected_state(now_ms=NOW, state=state)
     settings = store.projected_settings(state, projected)
     known = {task["id"]: task for task in state["snapshot"]["knownTasks"]}
     known.update({task["id"]: task for task in projected.tasks})
     context = TimerInteractionContext(store, None, False, projected.canonical_timer, settings,
                                       None, projected.tasks, known, NOW, "centralized", False)
-    ports = TimerInteractionPorts(context=lambda: context, apply_outcome=lambda _: None,
-        mutation_blocked=lambda: blocked, issue_command=lambda *_: None,
-        maybe_auto_start_break=lambda **_: False, notice=lambda _: None, task_input_text=lambda: "",
-        clear_task_input=lambda: None, task_item_data=lambda _: None,
-        invalidate_task_selector=lambda: None, render_task_selector=lambda *_: None,
-        refresh_duration_spins=lambda _: None, refresh_auto_breaks=lambda _: None,
-        stop_sound_timer=lambda: None, stop_completion_sound=lambda: None, set_stop_sound_control=lambda _: None)
-    return TimerInteractionController(ports), context
+    return TimerInteractionController(ports(context, blocked, inert)), context
+
+
+def ports(context, blocked, inert=()):
+    """Desktop's real port set with only the ports the probed action reads modelled.
+
+    `inert` names view ports the action calls for display only; they do
+    nothing. Every other required port raises when called, so a port the
+    action starts to use fails the probe instead of passing as a silent no-op.
+    Ports with a production default keep that default.
+    """
+    modelled = {"context": lambda: context, "mutation_blocked": lambda: blocked}
+    modelled.update({name: lambda *_args, **_kwargs: None for name in inert})
+
+    def unmodelled(name):
+        def call(*_args, **_kwargs):
+            raise AssertionError(f"probed action called unmodelled port {name}")
+        return call
+    return TimerInteractionPorts(**{port.name: modelled.get(port.name, unmodelled(port.name))
+                                    for port in fields(TimerInteractionPorts)
+                                    if port.name in modelled or port.default is MISSING})
+
+
+# Store methods the probed task actions reach, with the durable domains each return fills.
+RECORDED = {
+    "queue_task_operation": lambda operation: {"taskOperations": [operation]},
+    "set_selected_task_id": lambda operation: {"selectedTaskOperations": [operation]},
+    "queue_task_operation_with_selection": lambda returned: {
+        "taskOperations": [returned[0]], "selectedTaskOperations": [returned[1]]},
+    "_insert_retarget_command": lambda command: {"commands": [command]},
+}
 
 
 def record_call(original, calls, name):
@@ -173,16 +198,24 @@ def interact(store, state, task_id, blocked=False):
     instance, context = controller(store, state, blocked)
     calls, transactions = [], []
     store.connection.set_trace_callback(lambda sql: transactions.append(sql) if sql == "COMMIT" else None)
-    names = ("queue_task_operation", "set_selected_task_id", "_insert_retarget_command")
-    with patch("pomodorough.storage.time.time", return_value=NOW / 1000), patch(
-        "pomodorough.storage.reserve_uuid7", side_effect=lambda wall, count, previous:
-            uuid7.reserve_uuid7(wall, count, previous, entropy=lambda size: (1).to_bytes(size, "big"))):
-        with patch.object(store, names[0], record_call(store.queue_task_operation, calls, names[0])), patch.object(
-            store, names[1], record_call(store.set_selected_task_id, calls, names[1])), patch.object(
-            store, names[2], record_call(store._insert_retarget_command, calls, names[2])):
-            outcome = instance.delete_task(task_id)
+    with ExitStack() as stack:
+        stack.enter_context(patch("pomodorough.storage.time.time", return_value=NOW / 1000))
+        stack.enter_context(patch("pomodorough.storage.reserve_uuid7", side_effect=lambda wall, count, previous:
+            uuid7.reserve_uuid7(wall, count, previous, entropy=lambda size: (1).to_bytes(size, "big"))))
+        for name in RECORDED:
+            stack.enter_context(patch.object(store, name, record_call(getattr(store, name), calls, name)))
+        outcome = instance.delete_task(task_id)
     store.connection.set_trace_callback(None)
     return outcome, calls, context, len(transactions)
+
+
+def returned_domains(calls):
+    """The durable rows each recorded Store call returned, by domain."""
+    domains = {domain: [] for domain in QUEUES}
+    for call in calls:
+        for domain, rows in RECORDED[call["method"]](call["returned"]).items():
+            domains[domain].extend(rows)
+    return domains
 
 
 def serialized_projection(projected):
@@ -201,10 +234,7 @@ def assert_complete(store, input_value, state, planned, outcome, calls, context)
     after = store.load(projection=True)
     durable = {domain: after[field][len(state[field]):] for domain, field in QUEUES.items()}
     assert durable == planned["durableOperations"], (durable, planned["durableOperations"])
-    returned = {call["method"]: call["returned"] for call in calls}
-    for method, domain in [("queue_task_operation", "taskOperations"), ("set_selected_task_id", "selectedTaskOperations"),
-                           ("_insert_retarget_command", "commands")]:
-        assert ([returned[method]] if method in returned else []) == durable[domain], (method, returned)
+    assert returned_domains(calls) == durable, (calls, durable)
     assert allocation(store) == planned["allocation"]
     assert store.get_meta("commandPhysicalTimes") == {
         key: parse_timestamp_ms(at) for key, at in planned["observation"]["commandTimes"].items()}
@@ -308,7 +338,8 @@ def run_step(store, case, native, legacy_input=False):
     for table in rows.keys() - {"outgoing"}:
         assert after_rows[table][:len(rows[table])] == rows[table], (table, rows, after_rows)
     assert_queued_case(case["name"], planned)
-    assert commits == (2 if case["selected"] else int(case["taskOperations"] != 0)), (case, commits)
+    # Deleting the selected task queues its delete and the deselection in one transaction.
+    assert commits == (1 if case["selected"] else int(case["taskOperations"] != 0)), (case, commits)
     if planned["outcome"] == "noop":
         assert list(store.connection.iterdump()) == before and calls == []
     return {"case": case["name"], "rawRequest": value, "nativeDeliveryMetadata": metadata,
@@ -353,6 +384,19 @@ def restart_sequence(directory, native):
         store.close()
 
 
+def delete_failure(outcome, message):
+    """Assert Desktop's failed-delete outcome and return it as evidence.
+
+    The window words a failed delete from the change; the error text stays
+    internal, so the probe checks the exact Store error behind it.
+    """
+    [failure] = outcome.effects
+    assert outcome.value is None and type(failure) is EmitTaskFailure and failure.change is TaskChange.DELETE
+    assert type(failure.error) is ValueError and str(failure.error) == message, failure.error
+    return {"value": None, "effects": [{"type": "EmitTaskFailure", "change": failure.change.value,
+                                        "error": message}]}
+
+
 def corrupt_identity(directory, native):
     case = deepcopy(CASES["cases"][0])
     case["knownTasks"] = deepcopy(CASES["knownTasks"])
@@ -363,8 +407,7 @@ def corrupt_identity(directory, native):
         value, state = raw_request(store, case)
         before = list(store.connection.iterdump())
         outcome, calls, _, commits = interact(store, state, value["intent"]["taskId"])
-        assert asdict(outcome) == {"value": None, "effects": ({"message": "Task identity does not match its name."},)}
-        assert [type(effect).__name__ for effect in outcome.effects] == ["EmitNotice"]
+        failed = delete_failure(outcome, "Task identity does not match its name.")
         assert calls == [] and commits == 0 and list(store.connection.iterdump()) == before
         try:
             native.dispatch("workspace.intent.v1", value)
@@ -372,7 +415,7 @@ def corrupt_identity(directory, native):
             assert "known task identity" in str(error)
         else:
             raise AssertionError("Core accepted corrupt cache identity")
-        return {"case": "corruptIdentity", "controllerOutcome": asdict(outcome), "nativeCommits": commits}
+        return {"case": "corruptIdentity", "nativeCommits": commits, "controllerOutcome": failed}
     finally:
         store.close()
 
@@ -468,30 +511,25 @@ def claimed_cancel_rejection(directory, native):
             store.queue_command("cancel", timer, "focus", state["settings"]["durationsMs"], now_ms=NOW)
         claimed = store.sync_payload()
         value, state = raw_request(store, case)
-        before = durable_rows(store)
+        before, proof, allocated = durable_rows(store), store.delivery_proof(), allocation(store)
         assert store.projected_state(now_ms=NOW, state=state).canonical_timer["status"] == "running"
         outcome, calls, _, commits = interact(store, state, value["intent"]["taskId"])
-        assert asdict(outcome) == {"value": None, "effects": (
-            {"message": "Shared core rejected the timer command projection."},)}
-        assert [type(effect).__name__ for effect in outcome.effects] == ["EmitNotice"]
-        assert len(calls) == 1 and calls[0]["method"] == "queue_task_operation" and commits == 1
-        after = durable_rows(store)
-        assert after["pending_commands"] == before["pending_commands"]
-        assert after["pending_selected_task_operations"] == before["pending_selected_task_operations"]
-        assert after["outgoing"] == before["outgoing"] and store.sync_payload() == claimed
-        actual = allocation(store)
-        assert actual["lastUuid"] == calls[0]["returned"]["id"] and actual["deviceSequence"] == 8
-        assert store.delivery_proof()["commands"] == []
-        assert store.delivery_proof()["selectedTaskOperations"] == []
-        assert store.delivery_proof()["taskOperations"] == [calls[0]["returned"]["id"]]
+        # Desktop queues the delete, deselection and retarget in one transaction,
+        # so the refused retarget rolls all three back, as Core refuses the group.
+        failed = delete_failure(outcome, "Shared core rejected the timer command projection.")
+        assert calls == [] and commits == 0
+        after, actual = durable_rows(store), allocation(store)
+        assert after == before and actual == allocated
+        assert store.delivery_proof() == proof and store.sync_payload() == claimed
         try:
             native.dispatch("workspace.intent.v1", value)
         except SharedCoreOperationError as error:
             assert "workspace group failed retained-ledger admission" in str(error)
             return {"case": case["name"], "rawRequest": value, "nativeRowsBefore": before,
-                    "nativeRowsAfter": after, "nativeReturns": calls, "controllerOutcome": asdict(outcome),
+                    "nativeRowsAfter": after, "nativeReturns": calls,
+                    "controllerOutcome": failed,
                     "nativeCommits": commits, "nativeAllocation": actual, "nativeProof": store.delivery_proof(),
-                    "coreError": str(error), "intentionalAtomicUpgrade": True}
+                    "coreError": str(error)}
         raise AssertionError("Core admitted retarget after a retained Cancel")
     finally:
         store.close()

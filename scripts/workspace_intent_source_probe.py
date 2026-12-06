@@ -19,16 +19,26 @@ import subprocess
 import tempfile
 import types
 
+from client_declarations import declaration_block, declaring_file
+
 ROOT = Path(__file__).resolve().parents[1]
 SUITE = ROOT.parent
 BRIDGE = ROOT / "target/debug/examples/completion_policy_probe"
 FIXTURE = json.loads((ROOT / "fixtures/workspace-intent-v1.json").read_text())
+APPLE_SOURCES = SUITE / "apple/Sources"
+ANDROID_MAIN = SUITE / "android/app/src/main/java"
+# Apple and Android declarations are found wherever the client keeps them.
+DECLARATIONS = {
+    "apple": (APPLE_SOURCES, "func nextPhaseGeneration", "*.swift"),
+    "skip": (APPLE_SOURCES, "func skipDestinationFromFocus", "*.swift"),
+    "android": (ANDROID_MAIN, "fun validTransition", "*.kt"),
+    "android_cancel": (ANDROID_MAIN, "fun cancelAndClearTypes", "*.kt"),
+}
 SOURCES = {
-    "apple": SUITE / "apple/Sources/TimerSessionController.swift",
-    "skip": SUITE / "apple/Sources/AppModel.swift",
-    "android": SUITE / "android/app/src/main/java/me/egigoka/pomodorough/data/TimerMutationCoordinator.kt",
+    **{name: declaring_file(*declaration) for name, declaration in DECLARATIONS.items()},
     "desktop": SUITE / "desktop/src/pomodorough/terminal.py",
     "storage": SUITE / "desktop/src/pomodorough/storage.py",
+    "desktop_core": SUITE / "desktop/src/pomodorough/core.py",
     "pwa": SUITE / "server/web/app-storage.js",
     "pwa_clock": SUITE / "server/web/app-state.js",
     "pwa_view": SUITE / "server/web/app-view.js",
@@ -62,22 +72,81 @@ def core(value):
     return output
 
 
-def between(path, start, end):
-    text = path.read_text()
-    begin = text.index(start)
-    return text[begin:text.index(end, begin)]
-
-
 def python_method(path, name):
     tree = ast.parse(path.read_text())
     method = next(node for node in ast.walk(tree)
                   if isinstance(node, ast.FunctionDef) and node.name == name)
     module = ast.Module(body=[method], type_ignores=[])
-    namespace = {"Any": object, "ACTIVE_STATUSES": {"running", "paused"},
-                 "TERMINAL_STATUSES": {"completed", "cancelled", "superseded"},
-                 "InvalidAction": ValueError}
+    namespace = {"Any": object, **desktop_constants(), "InvalidAction": ValueError}
     exec(compile(module, str(path), "exec"), namespace)
     return namespace[name]
+
+
+def desktop_store(methods, functions):
+    """Build Desktop's `Store` holding only the named production methods.
+
+    The methods keep their decorators and call each other through the class as
+    in production; the named module-level functions are compiled beside them.
+    Callers set storage reads on the instance.
+    """
+    path = SOURCES["storage"]
+    tree = ast.parse(path.read_text())
+    store = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Store")
+    store.body = [node for node in store.body if isinstance(node, ast.FunctionDef) and node.name in methods]
+    helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in functions]
+    found = {node.name for node in store.body + helpers}
+    assert found == set(methods) | set(functions), sorted(set(methods) | set(functions) - found)
+    future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
+    namespace = {"Any": object, **desktop_constants()}
+    module = ast.Module(body=[future, *helpers, store], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
+    return namespace["Store"]
+
+
+def desktop_constants():
+    """Return Desktop's production phase and timer status constants."""
+    tree = ast.parse(SOURCES["desktop_core"].read_text())
+    names = {"ACTIVE_STATUSES", "TERMINAL_STATUSES", "PHASES"}
+    assigns = [node for node in tree.body if isinstance(node, ast.Assign)
+               and any(isinstance(target, ast.Name) and target.id in names for target in node.targets)]
+    namespace = {}
+    exec(compile(ast.Module(body=assigns, type_ignores=[]), str(SOURCES["desktop_core"]), "exec"), namespace)
+    assert names <= namespace.keys(), sorted(names - namespace.keys())
+    return {name: namespace[name] for name in names}
+
+
+# Probe-only checker cases. The shared fixture's seven checker cases are also
+# read by name by the Rust tests, so these stay here. Each reaches a Desktop
+# branch the fixture cases do not: a pending queue (`_ends_timer`) and the
+# terminal statuses only the real `queue_restart` caller admits.
+DESKTOP_CHECKER_CASES = (
+    {"name": "storageRestartEvictedBehindQueuedRestart", "profile": "desktopStorage", "intent": "restart",
+     "status": "completed", "retainedHistory": True, "pending": "queuedRestart", "commands": []},
+    {"name": "storageRestartEvictedBehindQueuedClear", "profile": "desktopStorage", "intent": "restart",
+     "status": "completed", "retainedHistory": True, "pending": "queuedClear", "commands": []},
+    {"name": "storageRestartEvictedBehindCancelAndUnrelatedStart", "profile": "desktopStorage", "intent": "restart",
+     "status": "completed", "retainedHistory": True, "pending": "cancelThenUnrelatedStart", "commands": []},
+    {"name": "storageRestartEvictedBehindUnrelatedCancel", "profile": "desktopStorage", "intent": "restart",
+     "status": "completed", "retainedHistory": True, "pending": "unrelatedCancel", "commands": []},
+    {"name": "storageRestartEvictedCancelled", "profile": "desktopStorage", "intent": "restart",
+     "status": "cancelled", "retainedHistory": True, "commands": ["clear", "start"]},
+    {"name": "storageRestartEvictedSuperseded", "profile": "desktopStorage", "intent": "restart",
+     "status": "superseded", "retainedHistory": True, "commands": ["clear", "start"]},
+)
+CHECKER_NOW_MS = 1784548810000
+
+
+def pending_queue(name):
+    """Return the Core commands and never-sent ids of a named local queue."""
+    restart = core(checker_request(next(item for item in FIXTURE["checkerCases"]
+                                        if item["name"] == "storageRestartEvicted")))
+    cancel = core(request("desktopStorage", "cancel", "running"))
+    unrelated_cancel = copy.deepcopy(cancel["commands"])
+    unrelated_cancel[0]["timerId"] = "other-timer"
+    commands = {"queuedRestart": restart["commands"], "queuedClear": restart["commands"][:1],
+                "cancelThenUnrelatedStart": cancel["commands"] + restart["commands"][1:],
+                "unrelatedCancel": unrelated_cancel}[name]
+    return commands, [command["id"] for command in commands]
 
 
 def checker_request(case):
@@ -90,62 +159,155 @@ def checker_request(case):
         value["requestedTimer"]["anchorAt"] = case["presentedAnchorAt"]
     if case.get("presentedTimerId"):
         value["requestedTimer"]["id"] = case["presentedTimerId"]
+    if case.get("pending"):
+        local, never_sent = pending_queue(case["pending"])
+        value["workspace"]["local"]["commands"] = local
+        value["workspace"]["neverSent"]["commands"] = never_sent
     return value
 
 
 def desktop_checker_cases():
-    context = python_method(SOURCES["storage"], "_terminal_action_context")
-    retained = python_method(SOURCES["storage"], "_retained_terminal_context")
-    fingerprint = python_method(SOURCES["storage"], "_timer_fingerprint")
-    ownership = python_method(SOURCES["storage"], "_apply_timer_command_side_effects")
     count = 0
-    for case in FIXTURE["checkerCases"]:
+    for case in [*FIXTURE["checkerCases"], *DESKTOP_CHECKER_CASES]:
         value = checker_request(case)
         output = core(value)
         actual = [command["type"] for command in output["commands"]]
         assert actual == case["commands"], (case["name"], actual)
         if case["intent"] == "start":
-            writes = []
-            owner = types.SimpleNamespace(replication_mode=case["replicationMode"], device_id="device-local",
-                _set_meta=lambda key, data: writes.append((key, data)), _apply_finish_command=lambda *_: None)
-            ownership(owner, output["commands"][0], None)
-            source = any(key == "centralizedTimerOwnership" for key, _ in writes)
-            planned = any(write["kind"] == "recordStart" for write in output["ownershipWrites"])
-            assert source == planned == case["centralOwnership"], case["name"]
+            owner = desktop_checker_store()()
+            assert desktop_start_ownership(owner, case, output) == case["centralOwnership"], case["name"]
         else:
-            history = value["workspace"]["base"]["history"]
-            state = {"snapshot": {"history": history}, "pending": []}
-            projected = types.SimpleNamespace(canonical_timer=value["workspace"]["base"]["canonicalTimer"], tasks=[])
-            owner = types.SimpleNamespace(load=lambda **_: state, projected_state=lambda **_: projected,
-                projected_settings=lambda *_: {"selectedPhase": "focus", "durationsMs": value["workspace"]["base"]["durationsMs"], "selectedTaskId": None},
-                _timer_fingerprint=fingerprint, _retained_terminal_context=retained)
-            allowed = {"running", "paused"} if case["intent"] == "cancel" else {"completed", "cancelled", "superseded"}
-            try:
-                context(owner, value["requestedTimer"], 1784548810000, allowed, "stale")
-                accepted = True
-            except ValueError:
-                accepted = False
-            assert accepted == bool(actual), (case["name"], accepted, actual)
+            assert desktop_queued(value)[0] == actual, (case["name"], actual)
         count += 1
+    for profile, action in (("desktopStorage", "restart"), ("desktopStorage", "cancelAndClear"),
+                            ("desktopTerminal", "restart"), ("desktopTerminal", "cancel")):
+        for status in FIXTURE["statuses"]:
+            value = request(profile, action, status)
+            actual = [command["type"] for command in core(value)["commands"]]
+            assert desktop_queued(value)[0] == actual, (profile, action, status, actual)
+            count += 1
+    return count + desktop_restart_task_cases() + desktop_divergence_cases()
+
+
+def other_device_finish_request():
+    """Return a restart of a completed timer whose finish on record came from another device."""
+    value = request("desktopStorage", "restart", "completed")
+    for timer, command_id in ((value["requestedTimer"], "finish-on-screen"),
+                              (value["workspace"]["base"]["canonicalTimer"], "finish-from-other-device")):
+        timer["lastIntent"] = {"type": "finish", "commandId": command_id, "occurredAt": timer["anchorAt"]}
+    return value
+
+
+def retained_behind_pending_cancel_request():
+    """Return a restart of a retained completion while a cancel of that same timer is still queued."""
+    value = checker_request(next(item for item in FIXTURE["checkerCases"] if item["name"] == "storageRestartEvicted"))
+    queued = core(request("desktopStorage", "cancel", "running"))["commands"]
+    value["workspace"]["local"]["commands"] = queued
+    value["workspace"]["neverSent"]["commands"] = [command["id"] for command in queued]
+    return value
+
+
+# Desktop restarts in these states and the Core plan does not. Both sides are
+# pinned so either one changing fails here; R55-C16-lows reports the split.
+# Desktop's `_is_action_timer` accepts any finish of the same terminal timer,
+# and `_retained_terminal_context` accepts a queue that only ends that timer;
+# Core's `stale_target` compares the finish command id and `target` needs an
+# empty local queue.
+DESKTOP_CORE_DIVERGENCES = (
+    ("sameIdTerminalOtherDeviceFinish", other_device_finish_request, ["clear", "start"], []),
+    ("retainedBehindPendingCancel", retained_behind_pending_cancel_request, ["clear", "start"], []),
+)
+
+
+def desktop_divergence_cases():
+    for name, build, desktop_commands, core_commands in DESKTOP_CORE_DIVERGENCES:
+        value = build()
+        planned = [command["type"] for command in core(value)["commands"]]
+        assert planned == core_commands, (name, "core", planned)
+        assert desktop_queued(value)[0] == desktop_commands, (name, "desktop")
+    return len(DESKTOP_CORE_DIVERGENCES)
+
+
+def desktop_checker_store():
+    return desktop_store({"queue_restart", "queue_cancel_and_clear", "_terminal_action_context",
+                          "_is_action_timer", "_retained_terminal_context", "_timer_fingerprint",
+                          "_apply_timer_command_side_effects"}, {"_ends_timer"})
+
+
+def desktop_start_ownership(owner, case, output):
+    """Return whether Desktop and Core both record centralized ownership for a start."""
+    writes = []
+    owner.replication_mode, owner.device_id = case["replicationMode"], "device-local"
+    owner._set_meta = lambda key, data: writes.append((key, data))
+    owner._apply_finish_command = lambda *_: None
+    owner._apply_timer_command_side_effects(output["commands"][0], None)
+    source = any(key == "centralizedTimerOwnership" for key, _ in writes)
+    planned = any(write["kind"] == "recordStart" for write in output["ownershipWrites"])
+    assert source == planned, (case["name"], source, planned)
+    return source
+
+
+def desktop_queued(value, selected_task_id=None):
+    """Return the command types and selected task Desktop's real caller queues for `value`; stale gives `([], None)`.
+
+    Restart goes through `queue_restart` and both cancels through
+    `queue_cancel_and_clear`, so each caller passes its own status set and
+    task validation. Storage reads come from `value`; reservation and the
+    queue write are recorded instead of stored.
+    """
+    from contextlib import nullcontext
+    owner, base, queued = desktop_checker_store()(), value["workspace"]["base"], []
+    state = {"snapshot": {"history": base["history"]}, "pending": value["workspace"]["local"]["commands"]}
+    projected = types.SimpleNamespace(canonical_timer=base["canonicalTimer"], tasks=base["tasks"])
+    owner.load = lambda **_: state
+    owner.projected_state = lambda **_: projected
+    owner.projected_settings = lambda *_: {"selectedPhase": "focus", "durationsMs": base["durationsMs"],
+                                           "selectedTaskId": selected_task_id}
+    owner._immediate_transaction, owner._ensure_no_pending_resolution = nullcontext, lambda: None
+    owner._capture_iroh_after_mutation_locked = lambda: None
+    owner._reserve_generation = lambda *_, **__: (CHECKER_NOW_MS, [1, 2], [(CHECKER_NOW_MS, 0)] * 2)
+    owner._reserve_uuid7_ids = lambda _, count: FIXTURE["request"]["identities"]["commandUuids"][:count]
+    owner._queue_reserved_pair = lambda first, second, *rest: queued.append(([first[0], second[0]], rest[2])) or (
+        first, second)
+    caller = owner.queue_restart if value["intent"]["kind"] == "restart" else owner.queue_cancel_and_clear
+    try:
+        caller(value.get("requestedTimer"), "focus", base["durationsMs"], now_ms=CHECKER_NOW_MS)
+    except ValueError as error:
+        if not str(error).startswith("Timer changed before"):
+            raise
+        return [], None
+    (commands, task), = queued
+    return commands, task
+
+
+def desktop_restart_task_cases():
+    """Check that restart drops a selected task the projection no longer has; cancel passes it through."""
+    count = 0
+    for action, status, dropped in (("restart", "completed", None), ("cancelAndClear", "running", "task-present")):
+        value = request("desktopStorage", action, status)
+        for tasks, expected in (([{"id": "task-present"}], "task-present"), ([], dropped)):
+            value["workspace"]["base"]["tasks"] = tasks
+            assert desktop_queued(value, "task-present")[1] == expected, (action, tasks)
+            count += 1
     return count
 
 
 def desktop():
     validate = python_method(SOURCES["desktop"], "_validated_command")
-    owner = types.SimpleNamespace(strings=types.SimpleNamespace(text=lambda *args, **kw: "invalid"))
+    owner = types.SimpleNamespace(strings=types.SimpleNamespace(text=lambda key, **_: key))
     count = 0
     for action in ("start", "pause", "resume", "cancel", "clear"):
         for status in FIXTURE["statuses"]:
             try:
                 validate(owner, action, {"status": status})
                 accepted = True
-            except ValueError:
+            except ValueError as error:
+                assert str(error) == "error.invalid_transition", (action, status, error)
                 accepted = False
             output = core(request("desktopTerminal", action, status))
             assert accepted == bool(output["commands"]), (action, status)
             count += 1
     select = python_method(SOURCES["storage"], "set_selected_phase")
-    select.__globals__["PHASES"] = ("focus", "short_break", "long_break")
     from contextlib import nullcontext
     for before in (5, 2**63 - 1, 10**25 - 1):
         saved = {"settings": {"selectedPhase": "focus"}, "selectedPhaseVersion": before}
@@ -164,8 +326,8 @@ def desktop():
 
 
 def apple(temporary):
-    generation = between(SOURCES["apple"], "    static func nextPhaseGeneration(", "    static func derivedNextPhase(")
-    skip = between(SOURCES["skip"], "    func skipDestinationFromFocus()", "    private func enqueue(")
+    generation = declaration_block(*DECLARATIONS["apple"])
+    skip = declaration_block(*DECLARATIONS["skip"])
     program = "enum TimerPhase: String { case shortBreak = \"short_break\", longBreak = \"long_break\" }\n"
     program += "struct Probe { var completedFocusCountToday: Int\n" + generation + skip + "}\n"
     program += 'for i in 0...12 { print(Probe(completedFocusCountToday: i).skipDestinationFromFocus().rawValue) }\n'
@@ -187,9 +349,9 @@ def apple(temporary):
 
 
 def android(temporary):
-    valid = between(SOURCES["android"], "    private fun validTransition(", "    private fun project(")
+    valid = declaration_block(*DECLARATIONS["android"])
     valid = valid.replace("private fun validTransition", "fun validTransition", 1)
-    cancel = between(SOURCES["android"], "    fun cancelAndClearTypes(", "    fun acceptsDuration(")
+    cancel = declaration_block(*DECLARATIONS["android_cancel"])
     constants = 'object CommandType { ' + '; '.join(f'const val {s.title()} = "{s}"' for s in
         ["start", "pause", "resume", "finish", "cancel", "clear"]) + ' }\n'
     constants += 'object TimerStatus { ' + '; '.join(f'const val {s.title()} = "{s}"' for s in
@@ -408,7 +570,7 @@ def main():
         for name, count in [("desktop", desktop()), ("desktop checker", desktop_checker_cases()), ("apple", apple(temporary)),
                             ("android", android(temporary)), ("pwa", pwa(temporary))]:
             print(f"{name}: {count} production-source parity cases passed")
-    for path in SOURCES.values():
+    for path in dict.fromkeys(SOURCES.values()):
         print(f"{path.relative_to(SUITE)} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}")
 
 

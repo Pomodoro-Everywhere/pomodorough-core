@@ -219,7 +219,27 @@ pub fn dispatch_envelope_json(operation: &str, input: &str) -> String {
     }
 }
 
+fn core_version_json() -> String {
+    serde_json::json!({
+        "schemaVersion": 1,
+        "coreVersion": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string()
+}
+
 pub fn dispatch_json(operation: &str, input: &str) -> Result<String, CoreError> {
+    // A failed operation runs again on changed copies of its input to name
+    // the object of a nested missing or unknown field (`strict_json::locate`).
+    dispatch_operation(operation, input).map_err(|error| {
+        strict_json::locate::operation_error(input, error, &|changed| {
+            dispatch_operation(operation, &changed.to_string())
+                .err()
+                .map(|error| strict_json::locate::answer_text(&error))
+        })
+    })
+}
+
+fn dispatch_operation(operation: &str, input: &str) -> Result<String, CoreError> {
     if operation.len() > MAX_OPERATION_BYTES {
         return Err(CoreError::InvalidInput(format!(
             "operation exceeds {MAX_OPERATION_BYTES} bytes"
@@ -227,16 +247,15 @@ pub fn dispatch_json(operation: &str, input: &str) -> Result<String, CoreError> 
     }
     check_input_len(input)?;
     match operation {
-        "core.version" => Ok(serde_json::json!({
-            "schemaVersion": 1,
-            "coreVersion": env!("CARGO_PKG_VERSION"),
-        })
-        .to_string()),
+        "core.version" => Ok(core_version_json()),
         "timer.reduce" => reduce_timer_fixture_case_json(input),
         "timer.reduce.v1" => timer::reduce_timer_v1_json(input),
         "timer.replay.page.v1" => timer::replay_page::reduce_json(input),
         "projection.reduce" => fixture_projection::reduce_projection_fixture_case_json(input),
         "projection.apply.v2" => projection::apply_v2_json(input),
+        "projection.applyDelta.v1" => projection::delta::apply_delta_json(input),
+        "projection.checkpoint.v1" => projection::checkpoint::checkpoint_json(input),
+        "projection.checkpointDelta.v1" => projection::delta::checkpoint_delta_json(input),
         "task.reduce.v1" => sync_projection::reduce_tasks_v1_json(input),
         "task.identity.v1" => task::identity_json(input),
         "task.carryHistory.v1" => history_carry::carry_history_json(input),
@@ -248,7 +267,7 @@ pub fn dispatch_json(operation: &str, input: &str) -> Result<String, CoreError> 
         "reconcile.rebase.v1" => reconciliation::rebase_v1_json(input),
         "reconcile.rebase.v2" => reconciliation::rebase_v2_json(input),
         "reconcile.rebase.v3" => reconciliation::terminal::rebase_json(input),
-        "workspace.project.v1" => reconciliation::workspace::project_json(input),
+        "workspace.project.v1" => reconciliation::workspace::project_json(input, ""),
         "workspace.ownershipPlan.v1" => ownership_plan::plan_json(input),
         "workspace.readModel.v1" => read_model::read_json(input),
         "workspace.intent.v1" => workspace_intent::plan_json(input),

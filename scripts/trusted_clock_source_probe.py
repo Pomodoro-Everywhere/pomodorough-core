@@ -20,9 +20,12 @@ import subprocess
 import tempfile
 import types
 
+from client_declarations import package_files
+
 ROOT = Path(__file__).resolve().parents[1]
 SUITE = ROOT.parent
 BRIDGE = ROOT / "target/debug/examples/read_model_probe"
+ANDROID_MAIN = SUITE / "android/app/src/main/java"
 FIXTURE = json.loads((ROOT / "fixtures/clock-observe-v1.json").read_text())
 CHECKER = json.loads((ROOT / "fixtures/clock-observe-checker-v1.json").read_text())
 ORACLE = json.loads((ROOT / "fixtures/clock-observe-oracle-v1.json").read_text())
@@ -204,8 +207,10 @@ def pwa(rows, temporary):
     source = section(SUITE / "server/web/app-state.js", "  class TrustedClock {", "  class SharedTaskCore {")
     path = temporary / "pwa.cjs"
     path.write_text(source + (ROOT / "scripts/trusted_clock_probe.cjs").read_text())
-    run = subprocess.run(["node", str(path), str(SUITE / "server/web/sync-core.js"), str(SUITE / "server/web/app-state.js")],
-        input=json.dumps(rows), text=True, capture_output=True, check=True)
+    web = SUITE / "server/web"
+    run = subprocess.run(["node", str(path), str(web / "sync-core.js"), str(web / "app-state.js"), str(web / "sync-storage.js"),
+        str(ROOT / "scripts/pwa_probe_runtime.cjs")], input=json.dumps(rows), text=True, capture_output=True, check=True,
+        env={**os.environ, "POMODOROUGH_CORE_BRIDGE": str(BRIDGE)})
     return json.loads(run.stdout)
 
 
@@ -224,9 +229,9 @@ def kotlin_model(name, value, fields):
 
 
 def android(rows, temporary):
-    path = SUITE / "android/app/src/main/java/me/egigoka/pomodorough/data/time/TrustedClock.kt"
-    source = path.read_text()
-    source = "\n".join(line for line in source.splitlines() if not line.startswith("package ") and not line.startswith("import me."))
+    # TrustedClock and its rejection types share one package; compile all of it.
+    source = "\n".join(line for path in package_files(ANDROID_MAIN, "me.egigoka.pomodorough.data.time")
+        for line in path.read_text().splitlines() if not line.startswith("package ") and not line.startswith("import me."))
     bounds = section(SUITE / "android/app/src/main/java/me/egigoka/pomodorough/data/SyncWireBounds.kt",
         "    fun requirePhysicalSkew(", "    fun isClockTuple(")
     source += "\nobject SyncWireBounds { const val MaxSafeInteger=9007199254740991L; const val MaxClockSkewMs=300000L\n" + bounds + "}\n"
@@ -301,9 +306,10 @@ def main():
             assert "error" in core(case["request"]), case["name"]
             api_rejections += 1
     print(json.dumps(dict(passed=counts, apiBoundaryRejections=api_rejections)))
+    clock_package = [str(path.relative_to(SUITE)) for path in package_files(ANDROID_MAIN, "me.egigoka.pomodorough.data.time")]
     for relative in ["apple/Sources/TrustedClockState.swift", "apple/Sources/WirePrimitives.swift",
-        "apple/Sources/PersistedTimerState.swift", "android/app/src/main/java/me/egigoka/pomodorough/data/time/TrustedClock.kt",
-        "desktop/src/pomodorough/storage.py", "server/web/app-state.js", "server/web/sync-core.js"]:
+        "apple/Sources/PersistedTimerState.swift", *clock_package,
+        "desktop/src/pomodorough/storage.py", "server/web/app-state.js", "server/web/sync-core.js", "server/web/sync-storage.js"]:
         print(relative, hashlib.sha256((SUITE / relative).read_bytes()).hexdigest())
 
 

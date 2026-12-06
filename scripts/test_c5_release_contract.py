@@ -291,6 +291,15 @@ class WorkflowContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(self.contract.ReleaseContractError, "CI workflow"):
                     self.contract.validate_ci_workflow(weakened)
 
+    def test_ci_and_release_run_client_declaration_tests(self) -> None:
+        command = "python3 -m unittest discover -s scripts -p test_client_declarations.py -v"
+        for name, workflow, validate in (("ci", self.ci, self.contract.validate_ci_workflow),
+                                         ("release", self.release, self.contract.validate_release_workflow)):
+            with self.subTest(workflow=name):
+                self.assertIn(command, workflow)
+                with self.assertRaises(self.contract.ReleaseContractError):
+                    validate(workflow.replace(command, "true", 1))
+
     def test_rejects_unnamed_run_steps(self) -> None:
         mutated = self.ci.replace(
             "      - name: Install pinned Rust toolchain",

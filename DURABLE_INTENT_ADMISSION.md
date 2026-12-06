@@ -102,12 +102,25 @@ outgoing payloads, and complete Core results under `target/durable-admission-evi
   `retireProofAndPersistOutgoing`, closes the database, reopens it, and compares
   complete mutation returns and persisted metadata. Add-and-select also invokes
   the original action controller. No new local WASM artifact is built.
-- `durable_admission_android_probe.py` compiles the original coordinator, wire
-  models, allocation, dispatchers, presentation, and Room entity conversions.
-  It executes the original `retireNeverSent` method with test storage callbacks,
-  serializes the raw rows and outgoing queues, and reopens the saved bytes.
-  Every returned plan field is checked. This is method extraction, not a Room
-  database or Android runtime test.
+- `durable_admission_pwa_survivor_probe.cjs` exercises three standalone real
+  IndexedDB survivor cases (auto-start finish with claimed and null heads, plus
+  a non-null canonical-head boundary Start) directly through
+  `claimWorkspaceBatch` and `planWorkspaceMutation` against the bundled WASM
+  Core and native bridge.
+- `durable_admission_android_probe.py` compiles every production file the
+  probe uses, found from declarations in the `data`, `data/local`, and
+  `domain` packages: the coordinator, wire models, allocation, dispatchers,
+  presentation, and the Room entities, against the real Room annotations. It
+  executes the original `retireNeverSent` DAO method (inserted via
+  `fill_marker`) with test storage callbacks, pins
+  `TimerRepository.reserveMutation` by SHA-256, decodes non-null canonical
+  heads through `SyncResponse` and `TimerSyncValidation`, serializes the raw
+  rows and outgoing queues, and reopens the saved bytes. Claimed and unclaimed
+  rows' never-sent proof goes into the coordinator state. Core is reached only
+  through the production dispatchers. A Core error envelope is reported and
+  fails the comparison; any other exception fails the run. Every returned plan
+  field and the exact case count (34) are checked. This is method extraction,
+  not a Room database or Android runtime test.
 - `durable_admission_apple_probe.py` compiles the original mutation controller,
   command builder, wire types, proof policy, and sync claim methods. Test state
   supplies persistence, clocks, entropy, and the native dispatcher. Claim proof
@@ -122,8 +135,11 @@ original claimed selection/retarget failure. `pwa-source-red.log` reproduces the
 task admission failure. Both original production paths accept the durable write
 before baseline Core reports `did not win safe projection`.
 
-The final run passes 107 complete output receipts: 30 SQLite cases, 29 IndexedDB
-cases, 28 Android extraction cases, and 20 Apple extraction cases. Baseline Core
+The original run passed 107 complete output receipts: 30 SQLite cases, 29 IndexedDB
+cases, 28 Android extraction cases, and 20 Apple extraction cases. The R55-C19
+follow-up adds auto-start finish, non-null canonical head, and unclaimed-proof
+cases, bringing Android to 34 extraction cases, Desktop to 33 SQLite cases, and
+adding 3 standalone IndexedDB survivor cases. Baseline Core
 rejects 88 of those requests. The Android pending-only Start cases also expose
 baseline no-op results where the original coordinator queues Pause.
 The PWA live-monotonic case keeps the original clock across database reopen. A

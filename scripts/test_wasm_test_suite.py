@@ -34,6 +34,7 @@ CANDIDATES = {
     "tests/r55_c08_nested_objects.mjs",
     "tests/r55_c10_nested_last_intent.mjs",
     "tests/r55_c11_display_and_arrays.mjs",
+    "tests/r55_c13_nested_fields.mjs",
     "tests/r55_c14_canonical_head.mjs",
     "tests/task_carry_history_wasm.mjs",
     "tests/task_list_order_wasm.mjs",

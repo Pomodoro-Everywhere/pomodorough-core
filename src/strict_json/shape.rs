@@ -156,12 +156,18 @@ fn record(
     Ok(())
 }
 
-fn child(path: &str, field: &str) -> String {
-    if path.is_empty() {
-        field.into()
-    } else {
-        format!("{path}.{field}")
+pub(crate) fn child(path: &str, field: &str) -> String {
+    let mut child = path.to_owned();
+    push_child(&mut child, field);
+    child
+}
+
+/// Appends `field` to `path` as `child` renders it.
+pub(crate) fn push_child(path: &mut String, field: &str) {
+    if !path.is_empty() {
+        path.push('.');
     }
+    path.push_str(field);
 }
 
 fn invalid(path: &str, expected: &str) -> CoreError {

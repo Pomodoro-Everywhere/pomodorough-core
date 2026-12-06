@@ -540,7 +540,7 @@ pub(crate) fn validate_selected_task_fields(
     }
 }
 
-fn check_unique_operation_ids<'a>(
+pub(crate) fn check_unique_operation_ids<'a>(
     field: &str,
     identifiers: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), CoreError> {
