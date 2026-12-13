@@ -102,9 +102,7 @@ pub(super) fn rebase(
 }
 
 fn clock_bounds(response: &CanonicalResponse) -> Result<(Hlc, i64, i64), CoreError> {
-    let server_time_ms = DateTime::parse_from_rfc3339(&response.server_time)
-        .map_err(|_| CoreError::InvalidTimestamp(response.server_time.clone()))?
-        .timestamp_millis();
+    let server_time_ms = crate::timer::parse_time(&response.server_time)?.timestamp_millis();
     let minimum_ms = server_time_ms.saturating_sub(MAX_CLOCK_SKEW_MS).max(1);
     let maximum_ms = server_time_ms
         .saturating_add(MAX_CLOCK_SKEW_MS)
@@ -262,8 +260,7 @@ fn rebased_occurrence(
     minimum_ms: i64,
     maximum_ms: i64,
 ) -> Result<String, CoreError> {
-    let original_time = DateTime::parse_from_rfc3339(original)
-        .map_err(|_| CoreError::InvalidTimestamp(original.to_owned()))?;
+    let original_time = crate::timer::parse_time(original)?;
     let original_ms = original_time.timestamp_millis();
     if (minimum_ms..=maximum_ms).contains(&original_ms)
         && clock.wall_ms.abs_diff(original_ms) <= MAX_CLOCK_SKEW_MS as u64
@@ -271,6 +268,7 @@ fn rebased_occurrence(
         return Ok(original.to_owned());
     }
     let replacement = DateTime::<Utc>::from_timestamp_millis(clock.wall_ms)
+        .filter(crate::timer::is_rfc3339_representable)
         .ok_or_else(|| CoreError::InvalidInput("invalid rebased operation time".into()))?;
     Ok(replacement.to_rfc3339_opts(SecondsFormat::Millis, true))
 }

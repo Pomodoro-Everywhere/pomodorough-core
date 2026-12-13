@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::DateTime;
 use serde::de::Error as _;
 use serde_json::{Map, Value};
 
@@ -171,8 +170,7 @@ pub(super) fn canonical_response(
     if !(0..=MAX_SAFE_INTEGER).contains(&response.revision) {
         return invalid_response("revision");
     }
-    let server_time = DateTime::parse_from_rfc3339(&response.server_time)
-        .map_err(|_| CoreError::InvalidTimestamp(response.server_time.clone()))?;
+    let server_time = crate::timer::parse_time(&response.server_time)?;
     let server_time_ms = server_time.timestamp_millis();
     let Some(clock_skew_ms) = response.server_hlc_wall_ms.checked_sub(server_time_ms) else {
         return invalid_response("server HLC");

@@ -2,7 +2,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use chrono::DateTime;
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -110,9 +109,7 @@ pub(crate) fn validate_operation_clock(clock: &OperationClock) -> Result<(), Cor
 }
 
 pub(crate) fn validate_operation_timestamp(clock: &OperationClock) -> Result<(), CoreError> {
-    DateTime::parse_from_rfc3339(&clock.occurred_at)
-        .map(|_| ())
-        .map_err(|_| CoreError::InvalidTimestamp(clock.occurred_at.clone()))
+    crate::timer::parse_time(&clock.occurred_at).map(|_| ())
 }
 
 pub(crate) fn validate_standalone_timestamps<'a>(
