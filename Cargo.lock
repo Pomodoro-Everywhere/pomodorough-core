@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "pomodorough-core"
-version = "0.58.0"
+version = "0.60.0"
 dependencies = [
  "chrono",
  "serde",
