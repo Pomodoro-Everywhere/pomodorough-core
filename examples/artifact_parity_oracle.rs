@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let request: Request = serde_json::from_str(&line?)?;
         let envelope = pomodorough_core::dispatch_envelope_json(&request.operation, &request.input);
         writeln!(output, "{envelope}")?;
+        output.flush()?;
     }
-    output.flush()?;
     Ok(())
 }

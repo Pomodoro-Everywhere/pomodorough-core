@@ -212,12 +212,37 @@ fn assert_projects_like_everything(
     assert_same_projection(&full, &part, retained, context);
 }
 
-#[test]
-fn generated_queues_keep_the_contract_round_after_round() {
+fn sweep_range(seeds: std::ops::RangeInclusive<u64>) -> [usize; 3] {
     let mut totals = [0; 3];
-    for seed in 1..=SEEDS {
+    for seed in seeds {
         sweep_seed(seed, &mut totals);
     }
+    totals
+}
+
+#[test]
+fn generated_queues_keep_the_contract_round_after_round() {
+    let chunk = SEEDS / 4;
+    let ranges = [
+        1..=chunk,
+        (chunk + 1)..=(chunk * 2),
+        (chunk * 2 + 1)..=(chunk * 3),
+        (chunk * 3 + 1)..=SEEDS,
+    ];
+    let totals = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .into_iter()
+            .map(|range| scope.spawn(move || sweep_range(range)))
+            .collect();
+        let mut combined = [0; 3];
+        for handle in handles {
+            let part = handle.join().expect("sweep worker panicked");
+            for index in 0..3 {
+                combined[index] += part[index];
+            }
+        }
+        combined
+    });
     let [folded, offered, blocked] = totals;
     // The sweep must exercise both folds and refusals, or it proves nothing.
     assert!(folded * 2 > offered, "folded {folded} of {offered}");

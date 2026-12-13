@@ -133,34 +133,51 @@ fn actual_257_command_log_keeps_full_and_multipage_complete_returns_equal() {
     }
 }
 
-#[test]
-fn page_boundaries_and_deadline_clocks_never_change_full_replay() {
-    for count in [255, 256, 258, 513] {
-        for at in [NOW, JUMP] {
-            let commands = log(count, at);
-            for now in [
-                NOW,
-                "2026-07-20T12:00:59.999Z",
-                "2026-07-20T12:01:00Z",
-                JUMP,
-            ] {
-                let full = call(
-                    "timer.reduce.v1",
-                    &json!({"commands": commands, "now": now}),
-                );
-                for size in [1, 255, 256] {
-                    let lengths = partitions(count, size);
-                    for clock_only in [false, true] {
-                        assert_eq!(
-                            paged(&commands, &lengths, now, clock_only),
-                            full,
-                            "count={count} size={size} at={at} now={now} clock_only={clock_only}"
-                        );
-                    }
+fn assert_page_boundaries_for_count(count: usize) {
+    for at in [NOW, JUMP] {
+        let commands = log(count, at);
+        for now in [
+            NOW,
+            "2026-07-20T12:00:59.999Z",
+            "2026-07-20T12:01:00Z",
+            JUMP,
+        ] {
+            let full = call(
+                "timer.reduce.v1",
+                &json!({"commands": commands, "now": now}),
+            );
+            for size in [1, 255, 256] {
+                let lengths = partitions(count, size);
+                for clock_only in [false, true] {
+                    assert_eq!(
+                        paged(&commands, &lengths, now, clock_only),
+                        full,
+                        "count={count} size={size} at={at} now={now} clock_only={clock_only}"
+                    );
                 }
             }
         }
     }
+}
+
+#[test]
+fn page_boundaries_and_deadline_clocks_never_change_full_replay_255() {
+    assert_page_boundaries_for_count(255);
+}
+
+#[test]
+fn page_boundaries_and_deadline_clocks_never_change_full_replay_256() {
+    assert_page_boundaries_for_count(256);
+}
+
+#[test]
+fn page_boundaries_and_deadline_clocks_never_change_full_replay_258() {
+    assert_page_boundaries_for_count(258);
+}
+
+#[test]
+fn page_boundaries_and_deadline_clocks_never_change_full_replay_513() {
+    assert_page_boundaries_for_count(513);
 }
 
 fn post_deadline_expected(commands: &[Value]) -> Value {

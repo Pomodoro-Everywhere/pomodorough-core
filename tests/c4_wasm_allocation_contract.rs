@@ -3,19 +3,23 @@ use std::process::{Command, ExitStatus};
 
 #[test]
 fn c4_release_wasm_rejects_oversized_allocations_without_trapping() {
-    let target = temporary_target();
-    let build = build_release_wasm(&target);
-    assert!(build.success(), "C4 release WASM build failed");
-
-    let artifact = target.join(wasm_artifact_path());
+    let artifact = wasm_artifact();
     let behavior = Command::new("node")
         .arg("tests/c4_wasm_allocation_contract.mjs")
         .arg(&artifact)
         .status()
         .expect("Node must host the C4 release WASM artifact");
-    let cleanup = std::fs::remove_dir_all(&target);
     assert!(behavior.success(), "C4 WASM allocation contract failed");
-    cleanup.expect("temporary C4 WASM target must be removable");
+}
+
+fn wasm_artifact() -> PathBuf {
+    if let Some(prebuilt) = std::env::var_os("POMODOROUGH_WASM_ARTIFACT") {
+        return PathBuf::from(prebuilt);
+    }
+    let target = shared_target_dir();
+    let build = build_release_wasm(&target);
+    assert!(build.success(), "C4 release WASM build failed");
+    target.join(wasm_artifact_path())
 }
 
 fn build_release_wasm(target: &Path) -> ExitStatus {
@@ -61,11 +65,16 @@ fn rustup_binary(name: &str) -> PathBuf {
     PathBuf::from(path.trim())
 }
 
-fn temporary_target() -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "pomodorough-core-c4-wasm-contract-{}",
-        std::process::id()
-    ))
+fn shared_target_dir() -> PathBuf {
+    let manifest_target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    if std::env::var_os("CARGO_LLVM_COV").is_some()
+        || std::env::var_os("CARGO_LLVM_COV_TARGET_DIR").is_some()
+    {
+        return manifest_target.join("wasm-contract");
+    }
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(manifest_target)
 }
 
 fn wasm_artifact_path() -> &'static Path {

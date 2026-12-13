@@ -143,14 +143,26 @@ fn bootstrap_history_len(total: usize) {
     );
 }
 
+fn assert_full_history_counts_project_end_to_end(total: usize) {
+    project_history_len(total);
+    read_history_len(total);
+    rebase_history_len(total);
+    bootstrap_history_len(total);
+}
+
 #[test]
-fn full_history_counts_project_end_to_end() {
-    for total in [9999, 10_000, 10_001] {
-        project_history_len(total);
-        read_history_len(total);
-        rebase_history_len(total);
-        bootstrap_history_len(total);
-    }
+fn full_history_counts_project_end_to_end_9999() {
+    assert_full_history_counts_project_end_to_end(9999);
+}
+
+#[test]
+fn full_history_counts_project_end_to_end_10000() {
+    assert_full_history_counts_project_end_to_end(10_000);
+}
+
+#[test]
+fn full_history_counts_project_end_to_end_10001() {
+    assert_full_history_counts_project_end_to_end(10_001);
 }
 
 fn live_base() -> Value {

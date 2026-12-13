@@ -3,7 +3,20 @@ use std::process::Command;
 
 #[test]
 fn wasm_abi_handles_malformed_ranges_and_cleanup_in_a_real_host() {
-    let target = temporary_target();
+    let artifact = wasm_artifact();
+    let behavior = Command::new("node")
+        .arg("tests/wasm_abi_host.mjs")
+        .arg(&artifact)
+        .status()
+        .expect("Node must host the WASM contract artifact");
+    assert!(behavior.success(), "WASM ABI host behavior failed");
+}
+
+fn wasm_artifact() -> PathBuf {
+    if let Some(prebuilt) = std::env::var_os("POMODOROUGH_WASM_ARTIFACT") {
+        return PathBuf::from(prebuilt);
+    }
+    let target = shared_target_dir();
     let cargo = rustup_binary("cargo");
     let build = Command::new(&cargo)
         .args([
@@ -38,16 +51,7 @@ fn wasm_abi_handles_malformed_ranges_and_cleanup_in_a_real_host() {
         .status()
         .expect("cargo must build the WASM contract artifact");
     assert!(build.success(), "WASM contract artifact build failed");
-
-    let artifact = target.join(wasm_artifact_path());
-    let behavior = Command::new("node")
-        .arg("tests/wasm_abi_host.mjs")
-        .arg(&artifact)
-        .status()
-        .expect("Node must host the WASM contract artifact");
-    let cleanup = std::fs::remove_dir_all(&target);
-    assert!(behavior.success(), "WASM ABI host behavior failed");
-    cleanup.expect("temporary WASM target must be removable");
+    target.join(wasm_artifact_path())
 }
 
 fn rustup_binary(name: &str) -> PathBuf {
@@ -60,11 +64,16 @@ fn rustup_binary(name: &str) -> PathBuf {
     PathBuf::from(path.trim())
 }
 
-fn temporary_target() -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "pomodorough-core-wasm-contract-{}",
-        std::process::id()
-    ))
+fn shared_target_dir() -> PathBuf {
+    let manifest_target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+    if std::env::var_os("CARGO_LLVM_COV").is_some()
+        || std::env::var_os("CARGO_LLVM_COV_TARGET_DIR").is_some()
+    {
+        return manifest_target.join("wasm-contract");
+    }
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(manifest_target)
 }
 
 fn wasm_artifact_path() -> &'static Path {

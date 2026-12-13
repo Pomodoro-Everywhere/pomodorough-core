@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createContext, SourceTextModule, SyntheticModule } from "node:vm";
 import * as nodeUrl from "node:url";
 import * as nodeCrypto from "node:crypto";
+import * as nodePath from "node:path";
 import { operations } from "../tests/aggregate_artifact/cases.mjs";
 import { requiredHits, requiredRejections } from "../tests/aggregate_artifact/semantics.mjs";
 import { fakeHost } from "./aggregate_artifact_fake_host.mjs";
@@ -50,14 +51,55 @@ function probeState(argument, mismatch) {
   // New cases still require the native comparison independently of the old-envelope digest.
   if (mismatch) returned[cases.findIndex((item) => item.hit === "pwaChoice")] = success.replace('"native"', '"changed"');
   const host = fakeHost(returned);
-  const receipt = { native: 0, reads: 0, dispatches: 0, preserved: 0, cases: cases.length,
+  const receipt = { native: 0, oracleBuilt: 0, reads: 0, dispatches: 0, preserved: 0, cases: cases.length,
     nativeCalls: 1 + cases.length - staticCases.length };
   const dispatch = host.exports.pomodorough_dispatch;
   host.exports.pomodorough_dispatch = (...args) => { receipt.dispatches += 1; return dispatch(...args); };
   const context = createContext({ TextEncoder, TextDecoder, URL, structuredClone,
-    console: { log() {} }, process: { argv: ["node", "aggregate_wasm_parity.mjs", argument] },
+    Int32Array, SharedArrayBuffer, Atomics,
+    console: { log() {} },
+    process: { argv: ["node", "aggregate_wasm_parity.mjs", argument], env: {}, platform: process.platform, on() {} },
     WebAssembly: { async instantiate() { return { instance: { exports: host.exports } }; } } });
   return { context, cases, staticCases, phases, envelopes, receipt };
+}
+
+function mockWorkerThreads(responses, receipt) {
+  let activeSignal = null;
+  let queuedReply = null;
+  class MessageChannel {
+    constructor() {
+      this.port1 = {
+        unref() {},
+        close() {},
+        postMessage({ input, expected }) {
+          receipt.native += 1;
+          const lines = input.trimEnd().split("\n");
+          assert.equal(lines.length, expected, "mock oracle expected count mismatch");
+          const output = lines.map((line) => {
+            assert.ok(responses.has(line), "mock oracle received unknown request");
+            return responses.get(line);
+          });
+          queuedReply = { message: { ok: true, output: output.join("\n") + "\n" } };
+          Atomics.store(activeSignal, 0, 1);
+        },
+      };
+      this.port2 = {};
+    }
+  }
+  class Worker {
+    constructor(_source, { workerData }) {
+      assert.ok(workerData.binary.includes("artifact_parity_oracle"), "worker must run artifact_parity_oracle");
+      activeSignal = workerData.signal;
+    }
+    unref() {}
+    terminate() {}
+  }
+  const receiveMessageOnPort = () => {
+    const reply = queuedReply;
+    queuedReply = null;
+    return reply;
+  };
+  return { MessageChannel, Worker, receiveMessageOnPort };
 }
 
 function replacements(state) {
@@ -65,16 +107,14 @@ function replacements(state) {
   const responses = new Map(cases.map((item, i) => [JSON.stringify({ operation: item.operation, input: item.input }), envelopes[i]]));
   return {
     "node:assert/strict": { default: assert }, "node:url": nodeUrl, "node:crypto": nodeCrypto,
+    "node:path": nodePath, "node:fs": { existsSync: () => false },
+    "node:worker_threads": mockWorkerThreads(responses, receipt),
     "node:fs/promises": { readFile: async (path) => { assert.equal(path, "official.wasm"); receipt.reads += 1; return new Uint8Array(); } },
-    "node:child_process": { spawnSync: (command, args, options) => {
+    "node:child_process": { spawnSync: (command, args) => {
       assert.equal(command, "rustup");
-      assert.deepEqual(Array.from(args), ["run", "1.97.1", "cargo", "run", "--quiet", "--locked", "--example", "artifact_parity_oracle"]);
-      receipt.native += 1;
-      const output = options.input.trimEnd().split("\n").map((line) => {
-        assert.ok(responses.has(line), "mock oracle received unknown request");
-        return responses.get(line);
-      });
-      return { error: null, status: 0, stdout: output.join("\n"), stderr: "" };
+      assert.deepEqual(Array.from(args), ["run", "1.97.1", "cargo", "build", "--quiet", "--locked", "--example", "artifact_parity_oracle"]);
+      receipt.oracleBuilt += 1;
+      return { error: null, status: 0, stdout: "", stderr: "" };
     } },
     "aggregate_artifact/cases.mjs": { operations, fixture: (name) => {
       assert.equal(name, "pwa-selection-preservation-v7"); receipt.preserved += 1;
@@ -125,6 +165,7 @@ export async function probeRunner(mutations = {}, { argument = "official.wasm", 
   const state = probeState(argument, mismatch);
   const module = await loadRunner(state, mutations);
   await module.evaluate();
+  assert.equal(state.receipt.oracleBuilt, 1, "actual runner skipped pinned native oracle build");
   assert.equal(state.receipt.native, state.receipt.nativeCalls, "actual runner skipped native oracle");
   assert.equal(state.receipt.dispatches, argument === "--native-only" ? 0 : state.receipt.cases * 5,
     "actual runner skipped required dispatches");

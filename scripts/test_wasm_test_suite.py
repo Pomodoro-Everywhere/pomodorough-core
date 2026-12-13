@@ -97,9 +97,11 @@ class WasmTestSuiteTests(unittest.TestCase):
     def write_manifest(self, suite: object) -> None:
         (self.root / MANIFEST).write_text(json.dumps(suite), encoding="utf-8")
 
-    def run_shell(self, shell: str) -> subprocess.CompletedProcess:
+    def run_shell(self, shell: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         env = dict(os.environ)
         env.pop("R49_C01_OFFICIAL_WASM", None)
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(["bash", "-c", shell], cwd=self.root, env=env,
                               input="", capture_output=True, text=True, timeout=30)
 
@@ -120,15 +122,20 @@ class WasmTestSuiteTests(unittest.TestCase):
             self.assertIn(script, self.suite["candidate"])
 
     def test_exact_ci_and_release_shells_execute_all_candidates_only(self) -> None:
+        expected = sorted(
+            (
+                {"script": script, "args": [str((self.root / ARTIFACT).resolve())]}
+                for script in self.suite["candidate"]
+            ),
+            key=lambda item: item["script"],
+        )
         for workflow, job in (("ci", "rust"), ("release", "build-test-attest")):
             with self.subTest(workflow=workflow):
                 (self.root / "calls.jsonl").unlink(missing_ok=True)
                 result = self.run_shell(gate_script(workflow, job))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.calls(), [
-                    {"script": script, "args": [str((self.root / ARTIFACT).resolve())]}
-                    for script in self.suite["candidate"]
-                ])
+                actual = sorted(self.calls(), key=lambda item: item["script"])
+                self.assertEqual(actual, expected)
 
     def test_release_fails_before_any_gate_for_missing_or_unclassified_scripts(self) -> None:
         original = self.root / self.suite["candidate"][0]
@@ -191,6 +198,10 @@ class WasmTestSuiteTests(unittest.TestCase):
         result = self.run_shell(gate_script("release", "build-test-attest"))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Candidate WASM gate failed:", result.stderr)
+        (self.root / "calls.jsonl").unlink(missing_ok=True)
+        serial = self.run_shell(gate_script("release", "build-test-attest"), {"POMODOROUGH_WASM_JOBS": "1"})
+        self.assertNotEqual(serial.returncode, 0)
+        self.assertIn("Candidate WASM gate failed:", serial.stderr)
         self.assertEqual([call["script"] for call in self.calls()], self.suite["candidate"][:1])
 
     def test_cli_lists_every_classification_and_rejects_missing_artifact(self) -> None:

@@ -4,6 +4,7 @@ import importlib.util
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -95,20 +96,33 @@ class PythonVersionGuardTests(unittest.TestCase):
 
 
 class TaggedSourceTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.contract = load_contract()
-        self.temporary = tempfile.TemporaryDirectory()
-        self.repository = Path(self.temporary.name)
-        git(self.repository, "init", "-q")
-        git(self.repository, "config", "user.email", "c5@example.invalid")
-        git(self.repository, "config", "user.name", "C5 Test")
-        commit_file(self.repository, "Cargo.toml", '[package]\nname="core"\nversion="1.2.3"\n', "source")
-        self.source = commit_file(
-            self.repository,
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.contract = load_contract()
+        cls.template_dir = tempfile.TemporaryDirectory()
+        template = Path(cls.template_dir.name) / "repo"
+        template.mkdir()
+        git(template, "init", "-q")
+        git(template, "config", "user.email", "c5@example.invalid")
+        git(template, "config", "user.name", "C5 Test")
+        commit_file(template, "Cargo.toml", '[package]\nname="core"\nversion="1.2.3"\n', "source")
+        cls.template_source = commit_file(
+            template,
             ".github/workflows/release.yml",
             "name: Release\n",
             "workflow",
         )
+        cls.template_repo = template
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.template_dir.cleanup()
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.repository = Path(self.temporary.name) / "repo"
+        shutil.copytree(self.template_repo, self.repository)
+        self.source = self.template_source
 
     def tearDown(self) -> None:
         self.temporary.cleanup()

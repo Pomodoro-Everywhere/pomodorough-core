@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -11,6 +13,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "tests/wasm_test_suite.json"
 CATEGORIES = {"candidate", "historical", "support"}
+HEAVY_GATES = (
+    "tests/r53_c01_history_budget.mjs",
+    "tests/aggregate_wasm_parity.mjs",
+    "tests/r55_c13_nested_fields.mjs",
+    "tests/r54_c01_leap_seconds.mjs",
+)
 
 
 def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -53,13 +61,76 @@ def discover(root: Path) -> dict[str, list[str]]:
     return classify(manifest, actual)
 
 
+def prepare_native_oracle(root: Path, env: dict[str, str]) -> dict[str, str]:
+    if env.get("POMODOROUGH_NATIVE_ORACLE") or not (root / "Cargo.toml").is_file():
+        return env
+    subprocess.run(
+        ["rustup", "run", "1.97.1", "cargo", "build", "--quiet", "--locked",
+         "--example", "artifact_parity_oracle"],
+        cwd=root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+    target_dir = Path(env["CARGO_TARGET_DIR"]) if env.get("CARGO_TARGET_DIR") else root / "target"
+    suffix = ".exe" if os.name == "nt" else ""
+    oracle = target_dir / "debug" / "examples" / f"artifact_parity_oracle{suffix}"
+    return {**env, "POMODOROUGH_NATIVE_ORACLE": str(oracle)}
+
+
+def worker_count(script_count: int) -> int:
+    raw = os.environ.get("POMODOROUGH_WASM_JOBS")
+    if raw:
+        return max(1, min(script_count, int(raw)))
+    return max(1, min(script_count, os.cpu_count() or 4))
+
+
+def run_one_gate(root: Path, script: str, artifact: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["node", script, str(artifact)],
+        cwd=root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+
+
+def schedule_gates(scripts: list[str]) -> list[str]:
+    priority = {path: index for index, path in enumerate(HEAVY_GATES)}
+    return sorted(scripts, key=lambda path: priority.get(path, len(priority)))
+
+
 def run_candidate(root: Path, suite: dict[str, list[str]], artifact: Path) -> None:
     artifact = artifact.resolve(strict=True)
     if not artifact.is_file():
         raise ValueError(f"candidate artifact is not a file: {artifact}")
-    for script in suite["candidate"]:
-        print(f"Candidate WASM gate: {script}", flush=True)
-        subprocess.run(["node", script, str(artifact)], cwd=root, stdin=subprocess.DEVNULL, check=True)
+    env = prepare_native_oracle(root, dict(os.environ))
+    scripts = suite["candidate"]
+    jobs = worker_count(len(scripts))
+    if jobs == 1:
+        for script in scripts:
+            print(f"Candidate WASM gate: {script}", flush=True)
+            subprocess.run(["node", script, str(artifact)], cwd=root, env=env, stdin=subprocess.DEVNULL, check=True)
+        return
+    with ThreadPoolExecutor(max_workers=jobs) as executor:
+        futures = {
+            executor.submit(run_one_gate, root, script, artifact, env): script
+            for script in schedule_gates(scripts)
+        }
+        for future in as_completed(futures):
+            script = futures[future]
+            result = future.result()
+            print(f"Candidate WASM gate: {script}", flush=True)
+            if result.stdout:
+                sys.stdout.write(result.stdout)
+                sys.stdout.flush()
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+                sys.stderr.flush()
+            if result.returncode != 0:
+                executor.shutdown(wait=True, cancel_futures=True)
+                raise subprocess.CalledProcessError(result.returncode, ["node", script, str(artifact)])
 
 
 def main() -> int:

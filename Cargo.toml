@@ -6,10 +6,49 @@ rust-version = "1.85"
 license = "MIT"
 description = "Shared deterministic domain models and synchronization reducers for Pomodorough"
 repository = "https://github.com/Pomodoro-Everywhere/pomodorough-core"
+autotests = false
 
 [lib]
 name = "pomodorough_core"
-crate-type = ["rlib", "cdylib", "staticlib"]
+crate-type = ["rlib", "cdylib"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[[test]]
+name = "integration_2"
+path = "tests/integration_2.rs"
+
+[[test]]
+name = "integration_3"
+path = "tests/integration_3.rs"
+
+[[test]]
+name = "integration_4"
+path = "tests/integration_4.rs"
+
+[[test]]
+name = "r49_c01_monotonic_retarget"
+path = "tests/r49_c01_monotonic_retarget.rs"
+
+[[test]]
+name = "r49_c02_causal_break"
+path = "tests/r49_c02_causal_break.rs"
+
+[[test]]
+name = "wasm_contract"
+path = "tests/wasm_contract.rs"
+
+[[test]]
+name = "c4_wasm_allocation_contract"
+path = "tests/c4_wasm_allocation_contract.rs"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"] }
