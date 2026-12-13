@@ -344,6 +344,31 @@ pub(crate) fn replay(
     replay_parsed(canonical_timer, history, commands, now)
 }
 
+/// Validates a canonical timer and history under the public reducer contract:
+/// non-overlapping valid state is accepted, and an overlapping pair is accepted
+/// only when it is a valid workspace terminal pair. Returns `Ok(true)` when
+/// the state is an accepted overlapping terminal pair.
+pub(crate) fn validate_public_state(
+    canonical_timer: &Option<CanonicalTimer>,
+    history: &[HistoryItem],
+) -> Result<bool, CoreError> {
+    if !overlaps_history(canonical_timer, history)? {
+        return Ok(false);
+    }
+    // The accepted pair replays through the workspace seeding, which echoes the
+    // native device, so it gets the same device check as `workspace.project.v1`.
+    workspace::validate_timer_device(canonical_timer.as_ref())?;
+    // Every pair the workspace validator rejects is reported with the strict
+    // overlap error, so the public error contract stays the same for them.
+    if !matches!(
+        workspace::validate_pair(canonical_timer.as_ref(), history),
+        Ok(Some(_))
+    ) {
+        return Err(overlap_error());
+    }
+    Ok(true)
+}
+
 /// Replay for the public reducers, `timer.reduce.v1` and `projection.apply.v2`.
 /// A canonical timer that overlaps history is accepted only as a terminal pair
 /// that the workspace terminal validator accepts. That pair replays through the
@@ -356,21 +381,11 @@ pub(crate) fn replay_public(
     now: &str,
 ) -> Result<TimerReductionOutput, CoreError> {
     check_unique_command_ids(commands.iter().map(|command| command.id.as_str()))?;
-    if !overlaps_history(&canonical_timer, &history)? {
-        return replay(canonical_timer, history, commands, now);
+    if validate_public_state(&canonical_timer, &history)? {
+        workspace::replay(canonical_timer, history, commands, now)
+    } else {
+        replay(canonical_timer, history, commands, now)
     }
-    // The accepted pair replays through the workspace seeding, which echoes the
-    // native device, so it gets the same device check as `workspace.project.v1`.
-    workspace::validate_timer_device(canonical_timer.as_ref())?;
-    // Every pair the workspace validator rejects is reported with the strict
-    // overlap error, so the public error contract stays the same for them.
-    if !matches!(
-        workspace::validate_pair(canonical_timer.as_ref(), &history),
-        Ok(Some(_))
-    ) {
-        return Err(overlap_error());
-    }
-    workspace::replay(canonical_timer, history, commands, now)
 }
 
 pub(crate) fn validate_replay_state(
