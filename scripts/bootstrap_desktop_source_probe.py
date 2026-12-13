@@ -15,7 +15,10 @@ import subprocess
 import sys
 import unittest
 
+from client_declarations import suite_root
+
 ROOT = Path(__file__).resolve().parents[1]
+SUITE = suite_root(ROOT)
 
 
 def desktop_decoder(path: Path):
@@ -49,7 +52,7 @@ def decode_case(decoder, case):
 
 class BootstrapDesktopSourceParity(unittest.TestCase):
     bridge = ROOT / "target/debug/examples/bootstrap_plan_probe"
-    source = ROOT.parent / "desktop/src/pomodorough/storage_sync.py"
+    source = SUITE / "desktop/src/pomodorough/storage_sync.py"
 
     @classmethod
     def setUpClass(cls):

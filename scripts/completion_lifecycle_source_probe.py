@@ -18,8 +18,10 @@ import types
 
 import completion_mutation_source_probe as source
 
+from client_declarations import suite_root
+
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ROOT.parent
+SUITE = suite_root(ROOT)
 CASES = json.loads((ROOT / "fixtures/completion-lifecycle-v1.json").read_text())
 DESKTOP = SUITE / "desktop/src/pomodorough/storage.py"
 
@@ -271,7 +273,7 @@ data class Decision(val expired:Boolean,val generatedBreakPhase:String?)
 data class CoreExpiryInput(val beforeTimer:CanonicalTimer,val projectedTimer:CanonicalTimer?,val history:List<String>,
  val selectedPhase:String,val autoStartBreaks:Boolean,val localDeviceId:String,val ownedTimerId:String?,val reference:Instant,val zoneId:java.time.ZoneId)
 class Completion(val decision:Decision) { fun expiry(input:CoreExpiryInput)=decision }
-class Mutex { suspend fun <T> withLock(block:()->T):T=block() }
+class Mutex { suspend fun <T> withLock(block:suspend ()->T):T=block() }
 enum class ReplicationMode { IROH }
 enum class CommandType { Start }
 class Replication { suspend fun afterLocalMutation() {} }
@@ -280,7 +282,7 @@ object CrashReporter { fun report(error:Exception) { throw error } }
 object R { object string { const val iroh_room_projection_could_not_be_refreshed=0 } }
 class Context { fun getString(value:Int)="error" }
 class Probe(val coreCompletion:Completion,owned:Boolean) {
- val replication:Replication?=Replication();val actionMutex=Mutex();var settings=Settings();val local=Local(ownedTimerId=if(owned) "existing-timer" else null)
+ val replication:Replication?=Replication();val mutationLock=Mutex();var settings=Settings();val local=Local(ownedTimerId=if(owned) "existing-timer" else null)
  var generation=5L
  val projection=Projection(CanonicalTimer("existing-timer"));val appContext=Context();var conflict:String?=null
  var phase:String?=null

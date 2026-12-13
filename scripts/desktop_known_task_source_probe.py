@@ -18,8 +18,11 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+from client_declarations import suite_root
+
 ROOT = Path(__file__).resolve().parents[1]
-DESKTOP = ROOT.parent / "desktop"
+SUITE = suite_root(ROOT)
+DESKTOP = SUITE / "desktop"
 sys.path.insert(0, str(DESKTOP / "src"))
 
 from pomodorough import uuid7  # noqa: E402
@@ -561,7 +564,7 @@ def main():
     print(f"{len(results)} real Desktop Store/Qt controller complete-output cases passed")
     for source in ["storage.py", "timer_interaction_controller.py", "uuid7.py", "shared_core.py"]:
         path = DESKTOP / "src/pomodorough" / source
-        print(f"{path.relative_to(ROOT.parent)} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}")
+        print(f"{path.relative_to(SUITE)} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}")
 
 
 if __name__ == "__main__":

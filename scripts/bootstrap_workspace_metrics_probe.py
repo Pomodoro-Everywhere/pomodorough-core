@@ -8,8 +8,10 @@ import json
 from pathlib import Path
 import sys
 
+from client_declarations import suite_root
+
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ROOT.parent
+SUITE = suite_root(ROOT)
 sys.path.insert(0, str(SUITE / "pomodorough-helpers/scripts"))
 from complexity_report import braced_complexity, braced_declarations, source_files  # noqa: E402
 

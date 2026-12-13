@@ -1,10 +1,13 @@
 """Regression for locating client declarations around comments and literals."""
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from client_declarations import (declaration_block, declaring_file, fill_marker, kotlin_package_closure,
-                                 kotlin_source_closure, kotlin_top_level_names)
+                                 kotlin_source_closure, kotlin_top_level_names,
+                                 kotlin_visible_top_level_names, suite_root)
 
 
 class ClientDeclarationTests(unittest.TestCase):
@@ -151,6 +154,45 @@ class KotlinPackageClosureTests(unittest.TestCase):
         self.assertEqual(closure, sorted([data / "Coordinator.kt", local / "Entities.kt", domain / "Presentation.kt"]))
         self.assertEqual(kotlin_package_closure(data, "fun main() { Coordinator(LocalState(Presentation)) }\n"),
                          [data / "Coordinator.kt"])
+
+    def test_closure_skips_private_top_level_declarations_in_other_files(self):
+        root = self.sources({
+            "Folder.kt": "internal class Folder\nprivate fun List<String>.ids(): Set<String> = toSet()\n",
+            "Dispatcher.kt": "internal class Dispatcher { fun run(ids: List<String>) = ids.size }\n",
+        })
+        self.assertEqual(kotlin_top_level_names((root / "Folder.kt").read_text()), {"Folder", "ids"})
+        self.assertEqual(kotlin_visible_top_level_names((root / "Folder.kt").read_text()), {"Folder"})
+        self.assertEqual(kotlin_package_closure(root, "fun main() { Dispatcher().run(emptyList()) }\n"),
+                         [root / "Dispatcher.kt"])
+        self.assertEqual(kotlin_package_closure(root, "fun main() { Folder() }\n"), [root / "Folder.kt"])
+
+
+class SuiteRootTests(unittest.TestCase):
+    def test_resolves_standard_checkout_worktree_and_env_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            suite = Path(directory)
+            for name in ("android", "apple", "desktop", "server"):
+                (suite / name).mkdir()
+            standard = suite / "pomodorough-core"
+            worktree = suite / "worktrees/core-R56-C04"
+            standard.mkdir()
+            worktree.mkdir(parents=True)
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(suite_root(standard), suite.resolve())
+                self.assertEqual(suite_root(worktree), suite.resolve())
+            override = suite / "custom-suite"
+            override.mkdir()
+            with patch.dict(os.environ, {"POMODOROUGH_SUITE_ROOT": str(override)}, clear=True):
+                self.assertEqual(suite_root(worktree), override.resolve())
+            with patch.dict(os.environ, {"POMODOROUGH_ROOT": str(override)}, clear=True):
+                self.assertEqual(suite_root(worktree), override.resolve())
+
+    def test_falls_back_to_parent_when_no_sibling_suite_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            core = Path(directory) / "isolated-core"
+            core.mkdir()
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(suite_root(core), Path(directory).resolve())
 
 
 class FillMarkerTests(unittest.TestCase):

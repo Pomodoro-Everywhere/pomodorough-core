@@ -4,9 +4,9 @@
 // view and the cadence actions) on each workspace the Python probe sends.
 const fs = require("node:fs");
 const path = require("node:path");
-const { createPwa, setClock, seedWorkspace, main } = require("./pwa_probe_runtime.cjs");
+const { createPwa, setClock, seedWorkspace, main, web } = require("./pwa_probe_runtime.cjs");
 
-const view = fs.readFileSync(path.resolve(__dirname, "../../server/web/app-view.js"), "utf8");
+const view = fs.readFileSync(path.join(web, "app-view.js"), "utf8");
 
 // ActivityView keeps taskSummariesToday private to renderTasks, so the probe
 // runs the production method body against the composed runtime's read model.

@@ -4,10 +4,11 @@ import os
 from pathlib import Path
 import subprocess
 
-from client_declarations import declaration_block, declaring_file, kotlin_package_closure
+from client_declarations import declaration_block, declaring_file, kotlin_package_closure, suite_root
 
 ROOT = Path(__file__).resolve().parents[1]
-ANDROID = ROOT.parent / "android/app/src/main/java/me/egigoka/pomodorough/data"
+SUITE = suite_root(ROOT)
+ANDROID = SUITE / "android/app/src/main/java/me/egigoka/pomodorough/data"
 # Repository methods the probe class runs as-is on its own state fields.
 CLASSIFIERS = ("visibleHistoryCount", "hasLocalSyncState", "hasRemoteSyncState")
 # Entry points the probe must compile from production, never from a stand-in.

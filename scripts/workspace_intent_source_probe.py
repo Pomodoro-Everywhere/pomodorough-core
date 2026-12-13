@@ -19,10 +19,10 @@ import subprocess
 import tempfile
 import types
 
-from client_declarations import declaration_block, declaring_file
+from client_declarations import declaration_block, declaring_file, suite_root
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ROOT.parent
+SUITE = suite_root(ROOT)
 BRIDGE = ROOT / "target/debug/examples/completion_policy_probe"
 FIXTURE = json.loads((ROOT / "fixtures/workspace-intent-v1.json").read_text())
 APPLE_SOURCES = SUITE / "apple/Sources"
@@ -264,7 +264,7 @@ def desktop_queued(value, selected_task_id=None):
     owner.projected_settings = lambda *_: {"selectedPhase": "focus", "durationsMs": base["durationsMs"],
                                            "selectedTaskId": selected_task_id}
     owner._immediate_transaction, owner._ensure_no_pending_resolution = nullcontext, lambda: None
-    owner._capture_iroh_after_mutation_locked = lambda: None
+    owner._after_local_mutation_locked = lambda: None
     owner._reserve_generation = lambda *_, **__: (CHECKER_NOW_MS, [1, 2], [(CHECKER_NOW_MS, 0)] * 2)
     owner._reserve_uuid7_ids = lambda _, count: FIXTURE["request"]["identities"]["commandUuids"][:count]
     owner._queue_reserved_pair = lambda first, second, *rest: queued.append(([first[0], second[0]], rest[2])) or (
@@ -315,7 +315,7 @@ def desktop():
             _ensure_no_pending_resolution=lambda: None, _normalize_settings=lambda value: value,
             get_meta=lambda key, default: saved.get(key, default),
             _set_meta=lambda key, value: saved.__setitem__(key, value),
-            _capture_iroh_after_mutation_locked=lambda: None)
+            _after_local_mutation_locked=lambda: None)
         select(owner, "short_break")
         value = request("desktopStorage", "selectPhase")
         value["intent"]["phase"] = "short_break"

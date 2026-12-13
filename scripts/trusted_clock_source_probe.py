@@ -10,6 +10,7 @@ import copy
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -20,10 +21,10 @@ import subprocess
 import tempfile
 import types
 
-from client_declarations import package_files
+from client_declarations import package_files, suite_root
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ROOT.parent
+SUITE = suite_root(ROOT)
 BRIDGE = ROOT / "target/debug/examples/read_model_probe"
 ANDROID_MAIN = SUITE / "android/app/src/main/java"
 FIXTURE = json.loads((ROOT / "fixtures/clock-observe-v1.json").read_text())
@@ -99,7 +100,8 @@ def declarations(path, names, namespace):
 
 def desktop_source():
     namespace = dict(Any=object, MAX_SAFE_INTEGER=9007199254740991, MAX_SERVER_TIME_UNCERTAINTY_MS=30000,
-        MAX_CLOCK_CONTINUITY_DRIFT_MS=1000, dataclass=dataclass, datetime=datetime, timezone=timezone, re=re)
+        MAX_CLOCK_CONTINUITY_DRIFT_MS=1000, dataclass=dataclass, datetime=datetime, timezone=timezone,
+        lru_cache=lru_cache, re=re)
     declarations(SUITE / "desktop/src/pomodorough/core.py", ["_RFC3339_OFFSET", "parse_timestamp_ms"], namespace)
     declarations(SUITE / "desktop/src/pomodorough/storage_model.py", ["utc_timestamp"], namespace)
     declarations(SUITE / "desktop/src/pomodorough/storage_canonical_installation.py", ["_response_clock_context"], namespace)
@@ -107,7 +109,8 @@ def desktop_source():
     tree = ast.parse(path.read_text())
     names = {"_bounded_integer", "_physical_time_ms", "_signed_safe_integer", "_server_clock_sample",
         "_projected_trusted_time", "_restore_trusted_time_anchor", "_clock_sample_for_response",
-        "_validated_response_timing", "_set_trusted_time_anchor", "_trusted_now_ms", "_physical_timestamp"}
+        "_validated_response_timing", "_set_trusted_time_anchor", "_trusted_now_ms",
+        "_shift_physical_timestamp", "_physical_timestamp"}
     storage = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Store")
     storage.body = [node for node in storage.body if isinstance(node, ast.FunctionDef) and node.name in names]
     timing = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_ResponseTiming")

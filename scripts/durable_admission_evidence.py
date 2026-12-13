@@ -8,7 +8,10 @@ from pathlib import Path
 import subprocess
 import sys
 
+from client_declarations import suite_root
+
 ROOT = Path(__file__).resolve().parents[1]
+SUITE = suite_root(ROOT)
 TOOLCHAIN = Path.home() / ".rustup/toolchains/1.97.1-aarch64-apple-darwin/bin"
 
 
@@ -61,7 +64,7 @@ def main():
     assert sum(int(filtered) for _, filtered in counts) == 2
     print(f'{sum(int(passed) for passed, _ in counts)} native tests passed; exactly two tests filtered')
     fixed = ROOT / "target/debug/examples/completion_policy_probe"
-    probes = {"desktop": [str(ROOT.parent / "desktop/.venv/bin/python"), "scripts/durable_admission_desktop_probe.py", "--evidence", str(args.output / "desktop-green.json")],
+    probes = {"desktop": [str(SUITE / "desktop/.venv/bin/python"), "scripts/durable_admission_desktop_probe.py", "--evidence", str(args.output / "desktop-green.json")],
         "pwa": ["node", "scripts/durable_admission_pwa_probe.cjs"], "android": [sys.executable, "scripts/durable_admission_android_probe.py"],
         "apple": [sys.executable, "scripts/durable_admission_apple_probe.py"],
         "pwa-survivor": ["node", "scripts/durable_admission_pwa_survivor_probe.cjs"]}

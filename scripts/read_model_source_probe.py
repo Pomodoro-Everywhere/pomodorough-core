@@ -6,15 +6,19 @@ Partial source parity, not client integration. Core output comes from native bri
 import ast
 import copy
 from datetime import datetime
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import os
+import time
 import types
 
+from client_declarations import suite_root
+
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ROOT.parent
+SUITE = suite_root(ROOT)
 FIXTURE = json.loads((ROOT / "fixtures/read-model-v1.json").read_text())
 BRIDGE = ROOT / "target/debug/examples/read_model_probe"
 
@@ -132,12 +136,13 @@ def desktop_methods():
     path = SUITE / "desktop/src/pomodorough/core.py"
     tree = ast.parse(path.read_text())
     names = {"elapsed_ms", "completed_focus_count_for_day", "long_break_progress", "task_summaries_today", "timer_for_display",
-             "counted_run_ms", "recorded_elapsed_ms"}
+             "counted_run_ms", "recorded_elapsed_ms", "_local_tz_signature", "_local_day_for_timestamp"}
     methods = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert len(methods) == len(names)
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
                               *methods], type_ignores=[])
-    namespace = {"datetime": datetime, "parse_timestamp_ms": lambda value: int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)}
+    namespace = {"datetime": datetime, "lru_cache": lru_cache, "os": os, "time": time,
+                 "parse_timestamp_ms": lambda value: int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)}
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
     timer_screen = SUITE / "desktop/src/pomodorough/timer_screen.py"
     tree = ast.parse(timer_screen.read_text())
@@ -183,8 +188,13 @@ def desktop_gui_primary(action, status, pending_delete=None):
 
 def apple_day_focus_totals(history, observed_at):
     source = (SUITE / "apple/Sources/AppStatePublisher.swift").read_text()
-    start = source.index("    func dayFocusTotals(")
-    method = source[start:source.index("\n    }", start) + len("\n    }")]
+    methods, cursor = [], 0
+    while (start := source.find("    func dayFocusTotals(", cursor)) != -1:
+        end = source.index("\n    }", start) + len("\n    }")
+        methods.append(source[start:end])
+        cursor = end
+    assert methods, "missing dayFocusTotals in AppStatePublisher.swift"
+    method = "\n\n".join(methods)
     models = (SUITE / "apple/Sources/TaskHistoryModels.swift").read_text()
     start = models.index("    var recordedElapsedMs: Int64 {")
     recorded = models[start:models.index("\n", start)]
@@ -339,14 +349,14 @@ def source_predicates():
         "pwa_view": SUITE / "server/web/app-view.js",
     }
     predicates = {
-        "apple": ["completedFocusCountToday % 4 == 3", "((completedFocusCountToday - 1) % 4) + 1", "selectedPhase.isBreak ? .focus", "timer.remaining(at: effectivePhysicalNow() ?? now())", "canonicalTimer?.status == .running || canonicalTimer?.status == .paused"],
+        "apple": ["completedFocusCountToday % 4 == 3", "let count = completedFocusCountToday", "return count == 0 ? 0 : ((count - 1) % 4) + 1", "selectedPhase.isBreak ? .focus", "timer.remaining(at: effectivePhysicalNow() ?? now())", "canonicalTimer?.status == .running || canonicalTimer?.status == .paused"],
         "apple_tasks": ["calendar.isDate(completedAt, inSameDayAs: date)", "current.timeMs + item.recordedElapsedMs", "func dayFocusTotals(", "timeMs += item.recordedElapsedMs"],
         "watch": ["if isRunning {", "anchored + max(0, date.timeIntervalSince(anchorAt))"],
         "dial": ["let elapsed = model.elapsedForDisplay(timer)", "let remaining = model.remainingForDisplay(timer)"],
         "machine": ["if let timer = model.activeTimer", "IdleTimerDial("],
-        "android": ["it.completedAt ?: it.endedAt", "((completedFocusCount - 1) % 4) + 1", "timer.status == TimerStatus.Running"],
-        "hero": ["timer.status == TimerStatus.Completed) 0", "enabled = state.ready", "status == TimerStatus.Running || status == TimerStatus.Paused"],
-        "android_tasks": ["items.sumOf { it.countedElapsedMs() }", "taskId == null -> stringResource(R.string.unassigned)"],
+        "android": ["item.completedAt ?: item.endedAt", "((completedFocusCount - 1) % 4) + 1", "timer.status == TimerStatus.Running"],
+        "hero": ["timer.status == TimerStatus.Completed) return 0", "enabled = state.ready", "status == TimerStatus.Running || status == TimerStatus.Paused"],
+        "android_tasks": ["items.sumOf { it.countedElapsedMs() }", "val unassignedLabel = stringResource(R.string.unassigned)", "taskId == null -> unassignedLabel"],
         # Android, like Apple, counts the elapsedMs that Core's projection records on every row.
         "android_elapsed": ["fun HistoryItem.countedElapsedMs(): Long = elapsedMs ?: 0L"],
         "controls": ["timer?.status == TimerStatus.Completed", "settings.durationMsFor(phase)"],

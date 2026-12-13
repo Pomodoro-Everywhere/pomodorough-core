@@ -8,8 +8,11 @@ from pathlib import Path
 import sys
 import types
 
+from client_declarations import suite_root
+
 ROOT = Path(__file__).resolve().parents[1]
-DESKTOP = ROOT.parent / "desktop/src/pomodorough"
+SUITE = suite_root(ROOT)
+DESKTOP = SUITE / "desktop/src/pomodorough"
 
 
 def extract_class(path, name, methods, namespace):
@@ -43,7 +46,8 @@ def desktop(rows, temporary, dispatch):
         "bootstrap_resolution_plan", "_empty_sync_request", "_has_bootstrap_state",
         "_completed_history_count", "_validated_bootstrap_plan", "_bootstrap_strategy"}, namespace)
     store = extract_class(DESKTOP / "storage.py", "Store", {
-        "_project_operation", "_projection_pending", "_projection_input", "_with_device_id"}, namespace)
+        "_project_operation", "_projection_request", "_projection_core", "_apply_projection",
+        "_projection_pending", "_projection_input", "_with_device_id"}, namespace)
     rejection = actual_adapter.SharedCoreOperationError
     return [run(value, sync, store, native_core(dispatch, rejection), rejection) for _, value in rows]
 
@@ -86,6 +90,8 @@ def run(value, sync, store, native, rejection):
     storage = object.__new__(store)
     storage.device_id = "device-a"
     storage._shared_core = core
+    storage._projection_checkpoint = types.SimpleNamespace(
+        project=lambda projection_input, apply: apply(projection_input))
     storage.load = lambda: copy.deepcopy(state)
     instance = object.__new__(sync)
     projections = []
