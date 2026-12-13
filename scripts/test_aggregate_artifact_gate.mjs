@@ -6,6 +6,7 @@ import { assertParity, validateEnvelopes } from "../tests/aggregate_artifact/nat
 import { exerciseArtifact, invoke } from "../tests/aggregate_artifact/abi_host.mjs";
 import { fakeHost } from "./aggregate_artifact_fake_host.mjs";
 import "./test_aggregate_runner_mutants.mjs";
+import "./test_native_oracle_worker.mjs";
 
 const cases = aggregateCases();
 const success = '{"ok":true,"value":{"retained":[null,"",{}]}}';
