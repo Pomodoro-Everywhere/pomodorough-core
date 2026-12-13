@@ -13,10 +13,10 @@ import subprocess
 import tempfile
 import types
 
-from client_declarations import declaration_block
+from client_declarations import declaration_block, suite_root
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ROOT.parent
+SUITE = suite_root(ROOT)
 BRIDGE = ROOT / "target/debug/examples/read_model_probe"
 FIXTURE = json.loads((ROOT / "fixtures/workspace-terminal-v1.json").read_text())
 

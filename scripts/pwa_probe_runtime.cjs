@@ -8,7 +8,20 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
 
-const web = path.resolve(__dirname, "../../server/web");
+function resolveSuiteRoot(startDir) {
+  const override = process.env.POMODOROUGH_SUITE_ROOT || process.env.POMODOROUGH_ROOT;
+  if (override) return path.resolve(override);
+  let cursor = path.resolve(startDir);
+  while (true) {
+    if (fs.existsSync(path.join(cursor, "server", "web"))) return cursor;
+    const parent = path.dirname(cursor);
+    if (parent === cursor) return path.resolve(startDir, "../..");
+    cursor = parent;
+  }
+}
+
+const suite = resolveSuiteRoot(__dirname);
+const web = path.join(suite, "server/web");
 const { IDBFactory } = require(path.resolve(web, "../node_modules/fake-indexeddb"));
 const runtimeModule = require(path.join(web, "app-runtime.js"));
 const syncCore = require(path.join(web, "sync-core.js"));
@@ -187,4 +200,4 @@ function main(handlers) {
   runCases(handlers).catch((error) => { console.error(error); process.exitCode = 1; });
 }
 
-module.exports = { createPwa, setClock, seedWorkspace, readMeta, fixedEntropy, main, nativeCore, CoreRejection, OWNER };
+module.exports = { createPwa, setClock, seedWorkspace, readMeta, fixedEntropy, main, nativeCore, CoreRejection, OWNER, suite, web, resolveSuiteRoot };

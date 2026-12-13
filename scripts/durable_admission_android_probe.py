@@ -75,16 +75,24 @@ def classpath(libraries):
     return os.pathsep.join(map(str, [*serialization, room, libraries / "kotlinx-coroutines-core-jvm.jar"]))
 
 
+def shared_core_exception_source():
+    """Extract Android's production SharedCoreException needed by CheckpointedProjection."""
+    body = declaration_block(ANDROID.parent / "core", "sealed class SharedCoreException", "*.kt")
+    return "package me.egigoka.pomodorough.core\n\n" + body
+
+
 def compile_probe(temporary):
     compiler = Path(os.environ.get("KOTLINC", "/Applications/Android Studio.app/Contents/plugins/Kotlin/kotlinc/bin/kotlinc"))
     libraries = compiler.parent.parent / "lib"
     program = probe_program()
     source = temporary / "Probe.kt"
     source.write_text(program)
+    core_exception = temporary / "SharedCoreException.kt"
+    core_exception.write_text(shared_core_exception_source())
     jar = temporary / "probe.jar"
     env = dict(os.environ, JAVA_HOME=os.environ.get("JAVA_HOME", "/Applications/Android Studio.app/Contents/jbr/Contents/Home"))
     libraries_path = classpath(libraries)
-    result = subprocess.run([str(compiler), str(source), *map(str, production_sources(program)), "-cp", libraries_path,
+    result = subprocess.run([str(compiler), str(source), str(core_exception), *map(str, production_sources(program)), "-cp", libraries_path,
         "-Xplugin=" + str(libraries / "kotlinx-serialization-compiler-plugin.jar"), "-include-runtime", "-d", str(jar)],
         env=env, capture_output=True, text=True)
     if result.returncode:

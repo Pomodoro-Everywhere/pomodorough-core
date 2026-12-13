@@ -6,8 +6,29 @@ pointed at the production source instead of failing before it compares
 anything. Every lookup fails loudly when the declaration is missing or appears
 in more than one file.
 """
+import os
 import re
 from pathlib import Path
+
+SIBLING_REPOS = ("android", "apple", "desktop", "server")
+
+
+def suite_root(core_root):
+    """Locate the directory containing sibling client repositories.
+
+    Uses `POMODOROUGH_SUITE_ROOT` when set; otherwise walks `core_root`
+    ancestors until a directory containing all sibling client repos is found
+    (supporting both standard checkouts and nested git worktrees), falling back
+    to `core_root.parent`.
+    """
+    override = os.environ.get("POMODOROUGH_SUITE_ROOT") or os.environ.get("POMODOROUGH_ROOT")
+    if override:
+        return Path(override).resolve()
+    root = Path(core_root).resolve()
+    for candidate in root.parents:
+        if all((candidate / name).is_dir() for name in SIBLING_REPOS):
+            return candidate
+    return root.parent
 
 
 # Comments and string or character literals are blanked, so a declaration or
@@ -147,14 +168,23 @@ def declaration_block(root, declaration, pattern):
 # the name are skipped. String literals inside annotation arguments are blank in `_code` text.
 _KOTLIN_TOP_LEVEL = re.compile(
     r"^(?:@[\w.:]+(?:\([^)\n]*\))?[ \t]+)*"
-    r"(?:(?:internal|private|public|data|sealed|enum|abstract|open|inline|value|annotation|const)[ \t]+)*"
+    r"((?:(?:internal|private|public|data|sealed|enum|abstract|open|inline|value|annotation|const)[ \t]+)*)"
     r"(?:fun[ \t]+interface|class|object|interface|typealias|fun|val|var)[ \t]+"
     r"(?:<[^>\n]*>[ \t]*)?(?:[\w.<>?]+\.)?(\w+)", re.M)
 
 
 def kotlin_top_level_names(text):
     """Return the names `text` declares at top level."""
-    return set(_KOTLIN_TOP_LEVEL.findall(_code(text, ".kt")))
+    return {match.group(2) for match in _KOTLIN_TOP_LEVEL.finditer(_code(text, ".kt"))}
+
+
+def kotlin_visible_top_level_names(text):
+    """Return non-private top-level names `text` exports to other Kotlin files."""
+    return {
+        match.group(2)
+        for match in _KOTLIN_TOP_LEVEL.finditer(_code(text, ".kt"))
+        if "private" not in match.group(1).split()
+    }
 
 
 def kotlin_package_closure(directory, seed):
@@ -179,7 +209,7 @@ def kotlin_source_closure(directories, seed):
     owners = {}
     for directory in directories:
         for path in sorted(Path(directory).glob("*.kt")):
-            for name in kotlin_top_level_names(path.read_text()):
+            for name in kotlin_visible_top_level_names(path.read_text()):
                 owners.setdefault(name, []).append(path)
     own = kotlin_top_level_names(seed)
     joined, pending = set(), [seed]

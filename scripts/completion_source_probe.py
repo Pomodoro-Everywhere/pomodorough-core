@@ -12,12 +12,13 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from client_declarations import declaration_block
+from client_declarations import declaration_block, suite_root
 
 ROOT = Path(__file__).resolve().parents[1]
-ANDROID = ROOT.parent / "android/app/src/main/java/me/egigoka/pomodorough/data/CentralizedSyncCoordinator.kt"
-ANDROID_MAIN = ROOT.parent / "android/app/src/main/java"
-PWA = ROOT.parent / "server/web/app-actions.js"
+SUITE = suite_root(ROOT)
+ANDROID = SUITE / "android/app/src/main/java/me/egigoka/pomodorough/data/CentralizedSyncCoordinator.kt"
+ANDROID_MAIN = SUITE / "android/app/src/main/java"
+PWA = SUITE / "server/web/app-actions.js"
 BRIDGE = ROOT / "target/debug/examples/completion_policy_probe"
 
 
@@ -163,7 +164,7 @@ def main():
             print(f"{profile}: {len(cases)} production-source cases executed")
     assert not mismatches, mismatches
     for path in (ANDROID, PWA, PWA.parent / "sync-storage.js"):
-        print(f"{path.relative_to(ROOT.parent)} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}")
+        print(f"{path.relative_to(SUITE)} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}")
 
 
 if __name__ == "__main__":

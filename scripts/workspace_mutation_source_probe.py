@@ -14,8 +14,10 @@ import re
 import subprocess
 import tempfile
 
+from client_declarations import declaration_block, suite_root
+
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ROOT.parent
+SUITE = suite_root(ROOT)
 BRIDGE = ROOT / "target/debug/examples/completion_policy_probe"
 FIXTURE = json.loads((ROOT / "fixtures/workspace-intent-v1.json").read_text())["request"]
 TIMER = json.loads((ROOT / "fixtures/workspace-intent-v1.json").read_text())["timer"]
@@ -121,24 +123,30 @@ def android(tmp):
 
 
 def android_add_program(identity):
-    """Kotlin program running the unchanged addTask once per androidAdd case."""
+    """Kotlin program running the unchanged addTask and addTaskLocked once per androidAdd case."""
     source = SUITE / "android/app/src/main/java/me/egigoka/pomodorough/data/TimerRepository.kt"
     method = section(source, "    override suspend fun addTask(title: String): Boolean {",
                      "    override suspend fun deleteTask(taskId: String) {")
     method = method.replace("override suspend fun addTask", "suspend fun addTask", 1)
-    program = "import kotlin.coroutines.*\n"
+    task_edit = declaration_block(source.parent, "data class TaskEdit", "TimerRepository.kt")
+    program = "import kotlin.coroutines.*\n" + task_edit
     program += "data class FocusTask(val id: String, val title: String)\n"
     program += "object TaskOperationType { const val Upsert = \"upsert\" }\n"
+    program += "class MutationLock { suspend fun <T> withLock(block: suspend () -> T): T = block() }\n"
     program += "class Probe(val known: Boolean, val active: Boolean) {\n"
     program += f'val canonical = FocusTask("{identity["id"]}", "{identity["title"]}")\n'
     program += "val tasks = if (known) listOf(canonical) else emptyList()\nvar route = \"none\"\n"
+    program += "val mutationLock = MutationLock()\n"
     program += "suspend fun initialize() {}\nfun taskFromSharedCore(title: String) = canonical\n"
     # addTask refuses before a local workspace exists (R54-A09, released in
-    # Android 0.56.0 at 86a884c) and settles a pending task deletion first; the
-    # probe's workspace is always loaded and has no pending deletion.
-    program += "lateinit var local: Any\ninit { local = Unit }\nsuspend fun completePendingTaskDeletion() {}\n"
-    program += "suspend fun selectTask(taskId: String?) { route = \"select\" }\n"
-    program += "suspend fun issueTaskOperation(type: String, task: FocusTask, select: Boolean, identityValidated: Boolean): Boolean { route = \"upsert\"; return !active }\n"
+    # Android 0.56.0 at 86a884c) and settles a pending task deletion inside the
+    # mutation lock (R55-AV21); the probe's workspace is loaded with no pending deletion.
+    program += "lateinit var local: Any\ninit { local = Unit }\n"
+    program += "suspend fun finishPendingTaskDeletionLocked(): Boolean = false\n"
+    program += "fun mutationsBlocked(): Boolean = false\n"
+    program += "suspend fun selectTaskLocked(taskId: String?): Boolean { route = \"select\"; return true }\n"
+    program += "suspend fun commitTaskOperationLocked(type: String, task: FocusTask, select: Boolean, identityValidated: Boolean): Boolean { route = \"upsert\"; return !active }\n"
+    program += "suspend fun afterLocalMutation() {}\n"
     program += method + "}\n"
     program += "fun <T> runSync(block: suspend () -> T): T { var result: Result<T>? = null; block.startCoroutine(object: Continuation<T> { override val context = EmptyCoroutineContext; override fun resumeWith(value: Result<T>) { result = value } }); return result!!.getOrThrow() }\n"
     program += "fun main() {\n"

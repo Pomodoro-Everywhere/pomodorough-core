@@ -16,7 +16,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from client_declarations import declaring_file
+from client_declarations import declaring_file, suite_root
 from bootstrap_workspace_fixtures import (cases, horizon_cases, runtime_cases, pwa_delivery_cases, pwa_device_fill_cases,
                                          expected_legacy_rejections, expected_rejection_source, PWA_DEVICE_FILL_PREFIX,
                                          PWA_DEVICE_ID)
@@ -24,7 +24,7 @@ from bootstrap_workspace_android_probe import android as android_runtime, produc
 from bootstrap_workspace_desktop_probe import desktop as desktop_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ROOT.parent
+SUITE = suite_root(ROOT)
 BRIDGE = ROOT / "target/debug/examples/bootstrap_workspace_probe"
 ANDROID = SUITE / "android/app/src/main/java/me/egigoka/pomodorough/data"
 PROFILES = ("appleWorkspace", "androidRepository", "desktopStorage", "pwaStorage")
@@ -81,7 +81,11 @@ def assert_stored_rows_refused(value):
         refused = dispatch("bootstrap.workspacePlan.v1", value)
     except ValueError as error:
         refused = str(error)
-    assert "missing field `deviceId`" in str(refused), f"Core accepted rows without deviceId: {refused}"
+    text = str(refused)
+    missing_device = "missing field `deviceId`" in text or (
+        "missing required JSON field" in text and ".deviceId" in text
+    )
+    assert missing_device, f"Core accepted rows without deviceId: {refused}"
 
 
 def assert_device_fill(value, observed):
@@ -130,6 +134,21 @@ def assert_result(profile, name, value, observed, calls):
     assert_projection_receipt(profile, value, observed)
 
 
+def expected_android_projection(call, observed):
+    """Expected full projection output for an Android apply/applyDelta call."""
+    decoded = call["decoded"]
+    if "historyDelta" not in decoded:
+        return decoded
+    full_input = copy.deepcopy(call["inputDecoded"])
+    full_input["base"].pop("relevantHistory", None)
+    full_input["base"]["history"] = copy.deepcopy(observed["observationDecoded"]["base"]["history"])
+    full = dispatch("projection.apply.v2", full_input)
+    delta_without_history = {key: field for key, field in decoded.items() if key != "historyDelta"}
+    full_without_history = {key: field for key, field in full.items() if key != "history"}
+    assert nullable_meaning(delta_without_history) == nullable_meaning(full_without_history), "Android delta projection non-history fields"
+    return full
+
+
 def assert_projection_receipt(profile, value, observed):
     if "projectionCall" in observed:
         call = observed["projectionCall"]
@@ -139,7 +158,8 @@ def assert_projection_receipt(profile, value, observed):
             native_projection = copy.deepcopy(observed["projectionDecoded"])
             for row in native_projection["history"]:
                 assert row.pop("pending") is False, "unexpected native history marker"
-            assert nullable_meaning(native_projection) == nullable_meaning(call["decoded"]), "complete typed Android projection decode"
+            expected = expected_android_projection(call, observed)
+            assert nullable_meaning(native_projection) == nullable_meaning(expected), "complete typed Android projection decode"
         elif profile == "desktopStorage":
             decoded = observed["projectionDecoded"]
             names = dict(canonical_timer="canonicalTimer", durations_ms="durationsMs",

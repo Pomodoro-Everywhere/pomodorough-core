@@ -4,9 +4,9 @@
 // with the request's records, point the browser clocks at its clock, then run
 // the production completion path and read back what IndexedDB kept.
 const path = require("node:path");
-const { createPwa, setClock, seedWorkspace, readMeta, main } = require("./pwa_probe_runtime.cjs");
+const { createPwa, setClock, seedWorkspace, readMeta, main, web } = require("./pwa_probe_runtime.cjs");
 
-const { TIMING_MS } = require(path.resolve(__dirname, "../../server/web/app-runtime.js"));
+const { TIMING_MS } = require(path.join(web, "app-runtime.js"));
 const COMPLETION = "workspace.completionMutation.v1";
 const AFTER_KEYS = ["timerOwner", "settings", "deviceSequence", "hlc", "uuidV7"];
 const SENT_KEYS = ["stage", "localTabId", "leaseNowMs", "leaseDurationMs", "ownership", "requestedTimer"];

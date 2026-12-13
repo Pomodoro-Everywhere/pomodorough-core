@@ -13,11 +13,12 @@ import subprocess
 import tempfile
 import uuid
 
-from client_declarations import fill_marker
+from client_declarations import fill_marker, suite_root
 import workspace_mutation_source_probe as common
 
 ROOT = common.ROOT
-APPLE = ROOT.parent / "apple/Sources"
+SUITE = suite_root(ROOT)
+APPLE = SUITE / "apple/Sources"
 # 20 intent cases, 2 auto-start finishes and 1 head-boundary Start.
 EXPECTED_CASES = 23
 

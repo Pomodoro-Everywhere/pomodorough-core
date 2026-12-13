@@ -9,6 +9,7 @@ over fake IndexedDB (scripts/completion_mutation_probe_pwa.cjs).
 import ast
 import copy
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -17,8 +18,10 @@ import subprocess
 import tempfile
 import types
 
+from client_declarations import suite_root
+
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ROOT.parent
+SUITE = suite_root(ROOT)
 FIXTURE = json.loads((ROOT / "fixtures/workspace-intent-v1.json").read_text())
 CASES = json.loads((ROOT / "fixtures/completion-mutation-v1.json").read_text())
 BRIDGE = Path(os.environ.get("COMPLETION_PROBE_BIN", ROOT / "target/debug/examples/completion_policy_probe"))
@@ -124,7 +127,7 @@ def method(path, name, namespace):
 
 
 def desktop():
-    namespace = {"Any": object, "datetime": datetime, "timezone": timezone,
+    namespace = {"Any": object, "datetime": datetime, "timezone": timezone, "lru_cache": lru_cache,
                  "re": re, "COMMAND_TYPES": {"finish"}, "PHASES": {"focus", "short_break", "long_break"}}
     tree = ast.parse(SOURCES["desktop_core"].read_text())
     regex = next(node for node in tree.body if isinstance(node, ast.Assign)
