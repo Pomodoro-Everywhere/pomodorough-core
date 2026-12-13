@@ -26,6 +26,7 @@ mod r49_c01_attribution_chain;
 mod r49_c01_replay_boundaries;
 mod r50_c01_jumped_retarget_completion;
 mod r51_sweep_invalid_input;
+mod r56_c02_rfc3339_year_range;
 mod read_model_recorded_schema;
 mod reconciliation_terminal_dependencies;
 mod workspace_intent;

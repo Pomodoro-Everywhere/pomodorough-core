@@ -177,8 +177,8 @@ fn register_generated_dependency(
     };
     let child = &commands[index.positions[&dependency.operation_id]];
     let parent = &commands[index.positions[&dependency.depends_on_operation_id]];
-    let start = parse_dependency_time(start)?;
-    let end = parse_dependency_time(end)?;
+    let start = crate::timer::parse_time(start)?;
+    let end = crate::timer::parse_time(end)?;
     let range_ms = end.timestamp_millis() - start.timestamp_millis();
     if child.kind != "start"
         || !matches!(child.phase.as_str(), "short_break" | "long_break")
@@ -544,12 +544,6 @@ fn pending_timer_dependencies(
         .collect()
 }
 
-fn parse_dependency_time(value: &str) -> Result<DateTime<Utc>, CoreError> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|timestamp| timestamp.with_timezone(&Utc))
-        .map_err(|_| CoreError::InvalidTimestamp(value.to_owned()))
-}
-
 fn descendants(root: &str, children_by_parent: &BTreeMap<String, Vec<String>>) -> BTreeSet<String> {
     let mut descendants = BTreeSet::new();
     let mut queue = VecDeque::from([root.to_owned()]);
@@ -606,7 +600,7 @@ fn exact_focus_completion_time(
             .completed_at
             .as_deref()
             .or(item.ended_at.as_deref())
-            .map(parse_dependency_time)
+            .map(crate::timer::parse_time)
             .transpose();
     }
     let exact_timer = response.canonical_timer.0.as_ref().filter(|timer| {
@@ -619,7 +613,7 @@ fn exact_focus_completion_time(
                 .is_some_and(|intent| intent.kind == "finish" && intent.command_id == source.id)
     });
     exact_timer
-        .map(|timer| parse_dependency_time(&timer.anchor_at))
+        .map(|timer| crate::timer::parse_time(&timer.anchor_at))
         .transpose()
 }
 
