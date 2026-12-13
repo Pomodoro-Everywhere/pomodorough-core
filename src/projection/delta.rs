@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::checkpoint::{FoldedIds, check_unique_pending_ids, checkpoint};
+use super::checkpoint::{FoldedIds, checkpoint};
 use super::{
     ProjectionApplyInput, ProjectionBase, ProjectionPending, WinningOperationIds, project,
     validate_base_durations, validate_projection_input, validate_queue_shape,
@@ -99,8 +99,7 @@ pub(crate) fn checkpoint_delta_json(input: &str) -> Result<String, CoreError> {
         "projection.checkpointDelta.v1",
         "projection.checkpoint.v1",
     )?;
-    check_unique_pending_ids(&apply_input.pending)?;
-    let output = checkpoint(apply_input.base, &apply_input.pending)?;
+    let output = checkpoint(apply_input.base, &apply_input.pending, &apply_input.now)?;
     let cp = output.checkpoint;
     Ok(serde_json::to_string(&CheckpointDeltaOutput {
         checkpoint: CheckpointDeltaBase {

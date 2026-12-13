@@ -42,7 +42,7 @@ use crate::sync_projection::{
 };
 use crate::timer::{
     CanonicalTimer, HistoryItem, TimerReductionOutput, WireCommand, check_unique_command_ids,
-    parse_time, replay_public,
+    parse_time, replay_public, validate_public_state,
 };
 
 /// Each boundary costs one replay of the items before it, so a call tries at
@@ -108,13 +108,12 @@ pub(crate) fn checkpoint_json(input: &str) -> Result<String, CoreError> {
     let input: ProjectionApplyInput = serde_json::from_value(value)?;
     validate_base_durations(&input.base.durations_ms)?;
     validate_projection_input(&input)?;
-    check_unique_pending_ids(&input.pending)?;
-    let output = checkpoint(input.base, &input.pending)?;
+    let output = checkpoint(input.base, &input.pending, &input.now)?;
     Ok(serde_json::to_string(&output)?)
 }
 
 /// IDs must be unique across the whole queue, not only within each fold.
-pub(super) fn check_unique_pending_ids(pending: &ProjectionPending) -> Result<(), CoreError> {
+fn check_unique_pending_ids(pending: &ProjectionPending) -> Result<(), CoreError> {
     check_unique_command_ids(pending.commands.iter().map(|command| command.id.as_str()))?;
     let tasks = pending
         .task_operations
@@ -141,7 +140,11 @@ pub(super) fn check_unique_pending_ids(pending: &ProjectionPending) -> Result<()
 pub(super) fn checkpoint(
     base: ProjectionBase,
     pending: &ProjectionPending,
+    now: &str,
 ) -> Result<CheckpointOutput, CoreError> {
+    check_unique_pending_ids(pending)?;
+    validate_public_state(&base.canonical_timer, &base.history)?;
+    parse_time(now)?;
     let items = clock_items(pending)?;
     // The first boundary folds everything, so its replay also validates every
     // command before any smaller boundary is tried.
@@ -399,7 +402,8 @@ fn fold_timer(
     cut: &Cut<'_>,
     kept_timers: &BTreeSet<&str>,
 ) -> Result<Option<FoldedTimer>, CoreError> {
-    // Nothing that moves the timer or its history is folded.
+    // Nothing that moves the timer or its history is folded; `checkpoint`
+    // already validated `base.canonical_timer`, `base.history`, and overlap.
     let Some((_, at_text)) = cut.at else {
         return Ok(Some((base.canonical_timer.clone(), base.history.clone())));
     };

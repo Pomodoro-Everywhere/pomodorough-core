@@ -24,6 +24,7 @@ mod r51_c02_troll_civil_days;
 mod r54_c02_extreme_years;
 mod r55_c01_malformed_envelopes;
 mod r55_c02_fixture_offsets;
+mod r56_c01_checkpoint_validation;
 mod reconciliation_clock_boundaries;
 mod reconciliation_duration_map;
 mod reconciliation_terminal_provenance;
