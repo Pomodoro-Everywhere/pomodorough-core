@@ -6,7 +6,7 @@ dist/
 /graphify-out/
 .DS_Store
 __pycache__/
-*.pyc
+*.py[cod]
 .cache_ggshield
 .ruff_cache/
 .complexipy_cache/
@@ -26,10 +26,16 @@ __pycache__/
 coverage/
 lcov.info
 *.profraw
+*.profdata
 .env.*
 build/
 .venv/
+node_modules/
 *.key
 *.pem
 *.p8
 *.p12
+*.orig
+*.swp
+*~
+._*
