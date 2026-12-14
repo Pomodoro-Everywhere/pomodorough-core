@@ -222,7 +222,12 @@ fn validate_intent_metadata(input: &Input, value: &Value) -> Result<(), CoreErro
         }
         return Ok(());
     }
-    if matches!(input.intent, Intent::SelectTask { .. }) && value["intent"].get("taskId").is_none()
+    if matches!(
+        input.intent,
+        Intent::SelectTask { .. }
+            | Intent::SelectNextTask { .. }
+            | Intent::SwitchCurrentTask { .. }
+    ) && value["intent"].get("taskId").is_none()
     {
         return Err(invalid("selectTask requires explicit taskId or null"));
     }

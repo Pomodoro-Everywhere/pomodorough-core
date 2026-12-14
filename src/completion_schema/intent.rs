@@ -51,6 +51,14 @@ const ACTIONS: &[Variant] = &[
         fields: &[Field::required("title", Shape::String)],
     },
     Variant {
+        name: "addAndSelectNextTask",
+        fields: &[Field::required("title", Shape::String)],
+    },
+    Variant {
+        name: "addAndSwitchCurrentTask",
+        fields: &[Field::required("title", Shape::String)],
+    },
+    Variant {
         name: "addAndSelectTask",
         fields: &[Field::required("title", Shape::String)],
     },
@@ -64,6 +72,14 @@ const ACTIONS: &[Variant] = &[
             Field::required("taskId", Shape::String),
             Field::required("title", Shape::String),
         ],
+    },
+    Variant {
+        name: "selectNextTask",
+        fields: &[Field::required("taskId", Shape::Nullable(&Shape::String))],
+    },
+    Variant {
+        name: "switchCurrentTask",
+        fields: &[Field::required("taskId", Shape::Nullable(&Shape::String))],
     },
     Variant {
         name: "selectTask",

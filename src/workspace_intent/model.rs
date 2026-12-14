@@ -82,9 +82,13 @@ pub(super) enum Intent {
     SelectPhase { phase: Phase },
     Skip,
     UpsertTask { title: String },
+    AddAndSelectNextTask { title: String },
+    AddAndSwitchCurrentTask { title: String },
     AddAndSelectTask { title: String },
     DeleteTask { task_id: String },
     RenameTask { task_id: String, title: String },
+    SelectNextTask { task_id: RequiredNullable<String> },
+    SwitchCurrentTask { task_id: RequiredNullable<String> },
     SelectTask { task_id: RequiredNullable<String> },
     SetDuration { phase: Phase, minutes: i64 },
     ChangeDuration { phase: Phase, delta: i64 },
@@ -96,9 +100,13 @@ impl Intent {
         matches!(
             self,
             Self::UpsertTask { .. }
+                | Self::AddAndSelectNextTask { .. }
+                | Self::AddAndSwitchCurrentTask { .. }
                 | Self::AddAndSelectTask { .. }
                 | Self::DeleteTask { .. }
                 | Self::RenameTask { .. }
+                | Self::SelectNextTask { .. }
+                | Self::SwitchCurrentTask { .. }
                 | Self::SelectTask { .. }
                 | Self::SetDuration { .. }
                 | Self::ChangeDuration { .. }

@@ -77,3 +77,13 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 The convergence corpus is copied byte-for-byte from the currently released clients/server during bootstrap. This repository becomes its canonical home once every consumer verifies the core artifact and pinned fixture revision in CI.
+
+### Task completion
+
+`task.completions.v1` accepts active `taskIds`, previously reduced `completions`,
+up to 256 pending `changes` (one per task), and server `nowMs`. Each edit contains
+a task UUID, `done`, a stable UUIDv4 `editId` and integer `updatedAtMs`.
+Local completion migration uses timestamp zero only for completed tasks.
+An explicit reopen is retained even when the task has no prior completion.
+The greatest (timestamp, lowercase edit UUID) wins per active task. Output is
+an array ordered by task UUID. Future edits beyond five minutes fail the batch.

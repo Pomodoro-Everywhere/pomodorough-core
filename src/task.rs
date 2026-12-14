@@ -5,6 +5,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::CoreError;
 
+pub(crate) mod completions;
 mod order;
 
 pub(crate) use order::TitleOrderKey;
