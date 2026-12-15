@@ -700,3 +700,13 @@ versus monotonic drift when it restores a persisted server clock sample.
 Those platform-specific trusted-clock recovery rules remain outside this
 intent operation. Future adapters must supply a trustworthy continuity ID
 or decline monotonic elapsed and use the wall-time fallback.
+
+### Explicit focus assignment
+
+Use `selectNextTask` with an explicit taskId (or null) to change the selection
+without touching an active focus. Use `switchCurrentTask` to move that focus
+and its elapsed time, even when the task was already selected for next time.
+The corresponding create-or-select intents are `addAndSelectNextTask` and
+`addAndSwitchCurrentTask`, both taking a title. Supply up to three operation
+identities for creation, selection and retargeting. Neither choice retargets a
+break. Existing selection intents retain their profile-specific behavior.

@@ -806,3 +806,61 @@ fn durable_payloads_match_profile_serializers_without_rewriting_wire_projection(
         );
     }
 }
+
+#[test]
+fn next_task_leaves_focus_untouched_and_can_be_switched_into_current_focus_later() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/workspace-intent-v1.json")).unwrap();
+    let id = task("Review")["id"].clone();
+    for profile in [
+        "appleWorkspace",
+        "androidCoordinator",
+        "desktopStorage",
+        "pwaStorage",
+    ] {
+        for status in ["running", "paused"] {
+            let mut input = request(profile, json!({"kind":"selectNextTask","taskId":id}));
+            input["workspace"]["base"]["tasks"] = json!([{"id":id,"title":"Review"}]);
+            input["workspace"]["base"]["canonicalTimer"] = fixture["timer"].clone();
+            input["workspace"]["base"]["canonicalTimer"]["status"] = json!(status);
+            let next = plan(&input);
+            assert_eq!(next["operations"]["commands"], json!([]));
+            assert_eq!(next["projection"]["selectedTaskId"], id);
+            assert_eq!(next["projection"]["canonicalTimer"]["taskId"], Value::Null);
+            input["workspace"]["base"]["selectedTaskId"] = id.clone();
+            input["intent"]["kind"] = json!("switchCurrentTask");
+            let current = plan(&input);
+            assert_eq!(current["operations"]["commands"][0]["type"], "retarget");
+            assert_eq!(current["projection"]["canonicalTimer"]["taskId"], id);
+            input["intent"]["taskId"] = json!("unknown");
+            assert!(dispatch_json("workspace.intent.v1", &input.to_string()).is_err());
+        }
+    }
+}
+
+#[test]
+fn adding_a_task_can_target_the_current_or_next_focus() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/workspace-intent-v1.json")).unwrap();
+    for profile in [
+        "appleWorkspace",
+        "androidCoordinator",
+        "desktopStorage",
+        "pwaStorage",
+    ] {
+        for (kind, count) in [("addAndSelectNextTask", 0), ("addAndSwitchCurrentTask", 1)] {
+            let mut input = request(profile, json!({"kind":kind,"title":"Review"}));
+            input["workspace"]["base"]["canonicalTimer"] = fixture["timer"].clone();
+            input["identities"]["commandUuids"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("019f7f65-dd10-7000-8000-000000000003"));
+            let output = plan(&input);
+            assert_eq!(output["projection"]["selectedTaskId"], task("Review")["id"]);
+            assert_eq!(
+                output["operations"]["commands"].as_array().unwrap().len(),
+                count
+            );
+        }
+    }
+}

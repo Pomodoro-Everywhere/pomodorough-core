@@ -16,9 +16,13 @@ struct Plan<'a> {
 fn intent_name(intent: &Intent) -> &'static str {
     match intent {
         Intent::UpsertTask { .. } => "upsertTask",
+        Intent::AddAndSelectNextTask { .. } => "addAndSelectNextTask",
+        Intent::AddAndSwitchCurrentTask { .. } => "addAndSwitchCurrentTask",
         Intent::AddAndSelectTask { .. } => "addAndSelectTask",
         Intent::DeleteTask { .. } => "deleteTask",
         Intent::RenameTask { .. } => "renameTask",
+        Intent::SelectNextTask { .. } => "selectNextTask",
+        Intent::SwitchCurrentTask { .. } => "switchCurrentTask",
         Intent::SelectTask { .. } => "selectTask",
         Intent::SetDuration { .. } => "setDuration",
         Intent::ChangeDuration { .. } => "changeDuration",
@@ -71,10 +75,14 @@ pub(super) fn plan(input: &mut Input) -> Result<String, CoreError> {
 fn dispatch_mutation_intent(plan: &mut Plan<'_>, before: &Value) -> Result<(), CoreError> {
     match plan.input.intent.clone() {
         Intent::UpsertTask { title } => plan.upsert(&title, false, before)?,
-        Intent::AddAndSelectTask { title } => plan.upsert(&title, true, before)?,
+        Intent::AddAndSelectNextTask { title }
+        | Intent::AddAndSwitchCurrentTask { title }
+        | Intent::AddAndSelectTask { title } => plan.upsert(&title, true, before)?,
         Intent::DeleteTask { task_id } => plan.delete(&task_id, before)?,
         Intent::RenameTask { task_id, title } => plan.rename(&task_id, &title, before)?,
-        Intent::SelectTask { task_id } => plan.select(task_id.0.as_deref(), before)?,
+        Intent::SelectNextTask { task_id }
+        | Intent::SwitchCurrentTask { task_id }
+        | Intent::SelectTask { task_id } => plan.select(task_id.0.as_deref(), before)?,
         Intent::SetDuration { phase, minutes } => {
             if plan.input.compatibility == C::AndroidCoordinator {
                 return Err(invalid("absolute duration is not an Android entrypoint"));
@@ -293,13 +301,24 @@ impl Plan<'_> {
         Ok(())
     }
 
+    fn selects_next(&self) -> bool {
+        matches!(
+            self.input.intent,
+            Intent::SelectNextTask { .. } | Intent::AddAndSelectNextTask { .. }
+        )
+    }
+
     fn select(&mut self, task_id: Option<&str>, before: &Value) -> Result<(), CoreError> {
         admission::validate_selection_task(self.input, before, task_id)?;
         let current = before["selectedTaskId"].as_str();
         let timer = &before["canonicalTimer"];
         let focus = timer["phase"] == "focus"
             && matches!(timer["status"].as_str(), Some("running" | "paused"));
-        let repair = self.input.compatibility == C::AndroidCoordinator
+        let repair = (self.input.compatibility == C::AndroidCoordinator
+            || matches!(
+                self.input.intent,
+                Intent::SwitchCurrentTask { .. } | Intent::AddAndSwitchCurrentTask { .. }
+            ))
             && focus
             && timer["taskId"].as_str() != task_id;
         let repeat = self.input.compatibility == C::DesktopStorage;
@@ -309,7 +328,7 @@ impl Plan<'_> {
         if current != task_id || repeat {
             self.operation("selectedTaskOperations", json!({"taskId": task_id}))?;
         }
-        if focus && (current != task_id || repair || repeat) {
+        if !self.selects_next() && focus && (current != task_id || repair || repeat) {
             self.command(before, CommandKind::Retarget, task_id)?;
         }
         Ok(())
@@ -326,10 +345,11 @@ impl Plan<'_> {
             before["canonicalTimer"]["status"].as_str(),
             Some("running" | "paused")
         );
-        if select && self.input.compatibility == C::AppleWorkspace {
+        let legacy = matches!(self.input.intent, Intent::AddAndSelectTask { .. });
+        if legacy && self.input.compatibility == C::AppleWorkspace {
             return Err(invalid("Apple task upsert has no selection entrypoint"));
         }
-        if select && active && !exists && self.input.compatibility == C::AndroidCoordinator {
+        if legacy && active && !exists && self.input.compatibility == C::AndroidCoordinator {
             return Ok(());
         }
         if !exists || !select {
@@ -346,7 +366,8 @@ impl Plan<'_> {
         }
         self.operation("selectedTaskOperations", json!({"taskId": id}))?;
         let timer = &before["canonicalTimer"];
-        if timer["phase"] == "focus"
+        if !self.selects_next()
+            && timer["phase"] == "focus"
             && matches!(timer["status"].as_str(), Some("running" | "paused"))
         {
             self.command(before, CommandKind::Retarget, Some(&id))?;
