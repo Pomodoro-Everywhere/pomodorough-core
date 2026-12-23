@@ -62,6 +62,10 @@ lines such as `50 taxes`, `flow taxes` and `break 10` for every client.
 The [landscape contract](LANDSCAPE.md) defines `history.landscape.v1`, which turns
 finished sessions into the mountains every client draws.
 
+[`fixtures/today-v1.json`](fixtures/today-v1.json) holds raw inputs and exact answers
+for open-ended focus, break length, typed start, the day plan and the landscape.
+Clients and the server can decode it to prove they read those answers correctly.
+
 The [task rename contract](TASK_RENAME.md) defines the `rename` task operation
 and `task.carryHistory.v1`, which move finished history to a renamed task.
 
