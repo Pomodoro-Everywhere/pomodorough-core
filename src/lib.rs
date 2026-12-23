@@ -8,6 +8,7 @@ mod completion_plan;
 mod completion_schema;
 mod fixture_projection;
 mod history_carry;
+mod landscape;
 mod legacy_dependencies;
 mod legacy_preferences;
 mod ownership_plan;
@@ -287,6 +288,7 @@ fn dispatch_operation(operation: &str, input: &str) -> Result<String, CoreError>
         "timer.completionPlan.v1" => completion_plan::plan_v1_json(input),
         "timer.breakLength.v1" => timer::break_length::plan_v1_json(input),
         "timer.completionState.v1" => completion_plan::state::plan_json(input),
+        "history.landscape.v1" => landscape::plan_v1_json(input),
         "hlc.head.v1" => clock::head_json(input),
         "clock.observe.v1" => trusted_clock::observe_json(input),
         "hlc.tick.v1" => clock::tick_json(input),

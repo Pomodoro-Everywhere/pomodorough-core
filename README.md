@@ -59,6 +59,9 @@ and `timer.breakLength.v1`.
 The [typed start contract](START_TEXT.md) defines `start.parse.v1`, which reads
 lines such as `50 taxes`, `flow taxes` and `break 10` for every client.
 
+The [landscape contract](LANDSCAPE.md) defines `history.landscape.v1`, which turns
+finished sessions into the mountains every client draws.
+
 The [task rename contract](TASK_RENAME.md) defines the `rename` task operation
 and `task.carryHistory.v1`, which move finished history to a renamed task.
 
