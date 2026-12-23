@@ -1,7 +1,7 @@
 //! Balanced integration test shard 4 of 4.
 //!
-//! Splitting the 115 integration modules across 4 binaries lets rustc run
-//! frontends in parallel across CPU cores while avoiding 115 redundant links.
+//! Splitting the 116 integration modules across 4 binaries lets rustc run
+//! frontends in parallel across CPU cores while avoiding 116 redundant links.
 
 mod binding_envelope;
 mod bootstrap_android_horizon;

@@ -8,7 +8,7 @@ use crate::CoreError;
 pub(crate) mod completions;
 mod order;
 
-pub(crate) use order::TitleOrderKey;
+pub(crate) use order::{TitleOrderKey, fold_title};
 
 const TASK_NAMESPACE: &[u8] = b"pomodorough.task.v1\0";
 const MAX_TASK_TITLE_BYTES: usize = 512;
