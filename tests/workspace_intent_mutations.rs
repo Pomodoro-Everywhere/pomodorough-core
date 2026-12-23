@@ -914,6 +914,18 @@ fn switch_current_task_skips_redundant_retarget_when_focus_already_matches() {
             retargeted["projection"]["canonicalTimer"]["taskId"],
             Value::Null
         );
+
+        let mut recreate = request(
+            profile,
+            json!({"kind": "addAndSwitchCurrentTask", "title": "Alpha"}),
+        );
+        recreate["workspace"]["base"]["tasks"] = json!([beta]);
+        recreate["workspace"]["base"]["selectedTaskId"] = beta["id"].clone();
+        recreate["workspace"]["base"]["canonicalTimer"] = fixture["timer"].clone();
+        recreate["workspace"]["base"]["canonicalTimer"]["taskId"] = alpha["id"].clone();
+        let recreated = plan(&recreate);
+        assert_eq!(recreated["projection"]["selectedTaskId"], alpha["id"]);
+        assert_eq!(recreated["operations"]["commands"], json!([]));
     }
 }
 

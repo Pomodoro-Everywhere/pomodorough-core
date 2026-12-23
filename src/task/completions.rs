@@ -55,34 +55,28 @@ fn parse_request(raw: &str) -> Result<Request, CoreError> {
 }
 
 fn active_task_ids(task_ids: Vec<String>) -> Result<BTreeSet<String>, CoreError> {
-    let mut active = BTreeSet::new();
-    for mut id in task_ids {
-        id.make_ascii_lowercase();
-        validate_uuid(&id, Some(b'8'))?;
-        active.insert(id);
+    let active: BTreeSet<String> = task_ids
+        .into_iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+    for id in &active {
+        validate_uuid(id, Some(b'8'))?;
     }
     Ok(active)
 }
 
-fn load_stored_completions(
-    completions: Vec<Edit>,
-    active: &BTreeSet<String>,
-) -> Result<BTreeMap<String, Edit>, CoreError> {
-    let mut seen = BTreeSet::new();
-    let mut winners = BTreeMap::new();
+fn load_stored_completions(completions: Vec<Edit>) -> Result<BTreeMap<String, Edit>, CoreError> {
+    let mut stored = BTreeMap::new();
     for mut edit in completions {
         // Clock rollback must not invalidate previously committed state.
         edit.normalize(SAFE_MAX)?;
-        if !seen.insert(edit.task_id.clone()) {
+        if stored.insert(edit.task_id.clone(), edit).is_some() {
             return Err(CoreError::InvalidInput(
                 "duplicate stored completion".into(),
             ));
         }
-        if active.contains(&edit.task_id) {
-            winners.insert(edit.task_id.clone(), edit);
-        }
     }
-    Ok(winners)
+    Ok(stored)
 }
 
 fn apply_completion_change(
@@ -98,11 +92,12 @@ fn apply_completion_change(
             "duplicate completion change".into(),
         ));
     }
+    let is_active = active.contains(&edit.task_id);
     let previous = winners.get(&edit.task_id);
     if previous == Some(&edit) {
         return Ok(());
     }
-    if previous.is_some_and(|existing| existing.edit_id == edit.edit_id) {
+    if is_active && previous.is_some_and(|existing| existing.edit_id == edit.edit_id) {
         return Err(CoreError::InvalidInput(
             "conflicting completion retry".into(),
         ));
@@ -112,10 +107,7 @@ fn apply_completion_change(
             "invalid completion timestamp".into(),
         ));
     }
-    if !active.contains(&edit.task_id) {
-        return Ok(());
-    }
-    if previous.is_some_and(|existing| edit.key() <= existing.key()) {
+    if !is_active || previous.is_some_and(|existing| edit.key() <= existing.key()) {
         return Ok(());
     }
     winners.insert(edit.task_id.clone(), edit);
@@ -128,12 +120,13 @@ pub(crate) fn reduce_json(raw: &str) -> Result<String, CoreError> {
         return Err(CoreError::InvalidInput("invalid completion batch".into()));
     }
     let active = active_task_ids(input.task_ids)?;
-    let mut winners = load_stored_completions(input.completions, &active)?;
+    let mut winners = load_stored_completions(input.completions)?;
     let horizon = (input.now_ms + CLOCK_SKEW_MS).min(SAFE_MAX);
     let mut submitted = BTreeSet::new();
     for edit in input.changes {
         apply_completion_change(edit, &active, horizon, &mut submitted, &mut winners)?;
     }
+    winners.retain(|task_id, _| active.contains(task_id));
     Ok(serde_json::to_string(
         &winners.into_values().collect::<Vec<_>>(),
     )?)

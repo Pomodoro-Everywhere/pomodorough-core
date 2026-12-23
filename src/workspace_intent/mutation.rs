@@ -382,7 +382,9 @@ impl Plan<'_> {
         }
         self.operation("selectedTaskOperations", json!({"taskId": id}))?;
         let timer = &before["canonicalTimer"];
+        let timer_on_task = timer["taskId"].as_str() == Some(id.as_str());
         if !self.selects_next()
+            && !(self.switches_current() && timer_on_task)
             && timer["phase"] == "focus"
             && matches!(timer["status"].as_str(), Some("running" | "paused"))
         {

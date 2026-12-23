@@ -145,6 +145,28 @@ fn clock_rollback_allows_idempotent_retry_and_rejects_conflicts_or_new_future_ed
         .unwrap_err()
         .to_string();
     assert!(error.contains("invalid completion timestamp"), "{error}");
+
+    let inactive_retry = json!({
+        "taskIds": [],
+        "completions": [committed],
+        "changes": [upper_retry],
+        "nowMs": 1000
+    });
+    assert_eq!(reduce_json(&inactive_retry.to_string()).unwrap(), "[]");
+
+    let precedence = json!({
+        "taskIds": ["z", "12345678-1234-4234-8234-123456789abc"],
+        "completions": [],
+        "changes": [],
+        "nowMs": 1000
+    });
+    let error = reduce_json(&precedence.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("invalid allocated UUID version or variant"),
+        "{error}"
+    );
 }
 
 #[test]
