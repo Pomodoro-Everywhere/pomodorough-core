@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Input, Profile, clock::TimerView, invalid};
@@ -54,7 +57,7 @@ pub(super) fn render(
     let status = canonical.status.as_str();
     let source = natural_source(input, workspace, history)?;
     let selected_phase = natural_phase(input, source, history)?;
-    let display = display(input, workspace, canonical, &selected_phase)?;
+    let display = display(input, workspace, history, canonical, &selected_phase)?;
     let mut available = intents(input.profile, status);
     if source.is_some_and(|row| !input.lifecycle.finished(&row.timer_id, &row.phase))
         && !retained_finish(input, source.unwrap())
@@ -93,12 +96,10 @@ pub(super) fn render(
 fn display(
     input: &Input,
     workspace: &Value,
+    history: &[HistoryItem],
     canonical: &TimerView,
     selected: &str,
 ) -> Result<Value, CoreError> {
-    let duration = workspace["durationsMs"][selected]
-        .as_i64()
-        .ok_or_else(|| invalid("missing selected phase duration"))?;
     let status = canonical.status.as_str();
     let reset = matches!(status, "idle" | "completed")
         || input.profile == Profile::AppleWorkspace && matches!(status, "cancelled" | "superseded");
@@ -107,26 +108,49 @@ fn display(
     } else {
         status
     };
-    Ok(if reset {
-        json!({"phase": selected, "status": display_status, "plannedDurationMs": duration,
+    if reset {
+        let duration = next_length(workspace, history, selected)?;
+        return Ok(
+            json!({"phase": selected, "status": display_status, "plannedDurationMs": duration,
             "elapsedMs": 0.0, "remainingMs": duration as f64, "progress": 0.0,
-            "remainingSecondsCeil": (duration + 999) / 1000})
+            "remainingSecondsCeil": (duration + 999) / 1000}),
+        );
+    }
+    Ok(session_display(input, canonical))
+}
+
+/// The session that is on the dial. An open-ended focus stays at zero
+/// remaining and full progress after its plan while `elapsedMs` goes on.
+fn session_display(input: &Input, canonical: &TimerView) -> Value {
+    let status = canonical.status.as_str();
+    let elapsed = if status == "cancelled"
+        && matches!(
+            input.profile,
+            Profile::DesktopStorage | Profile::DesktopTerminal
+        ) {
+        0.0
     } else {
-        let elapsed = if status == "cancelled"
-            && matches!(
-                input.profile,
-                Profile::DesktopStorage | Profile::DesktopTerminal
-            ) {
-            0.0
-        } else {
-            canonical.elapsed_ms
-        };
-        let remaining = canonical.planned_duration_ms as f64 - elapsed;
-        json!({"phase": canonical.phase, "status": status,
-            "plannedDurationMs": canonical.planned_duration_ms, "elapsedMs": elapsed,
-            "remainingMs": remaining, "progress": elapsed / canonical.planned_duration_ms as f64,
-            "remainingSecondsCeil": (remaining / 1000.0).ceil() as i64})
-    })
+        canonical.elapsed_ms
+    };
+    let planned = canonical.planned_duration_ms as f64;
+    let remaining = (planned - elapsed).max(0.0);
+    let mut view = json!({"phase": canonical.phase, "status": status,
+        "plannedDurationMs": canonical.planned_duration_ms, "elapsedMs": elapsed,
+        "remainingMs": remaining, "progress": (elapsed / planned).min(1.0),
+        "remainingSecondsCeil": (remaining / 1000.0).ceil() as i64});
+    if canonical.open_ended {
+        view["openEnded"] = json!(true);
+    }
+    view
+}
+
+/// What the dial offers next: a break grows with the open-ended focus before it.
+fn next_length(workspace: &Value, history: &[HistoryItem], phase: &str) -> Result<i64, CoreError> {
+    let durations = BTreeMap::<String, i64>::deserialize(&workspace["durationsMs"])?;
+    if phase == "focus" {
+        return Ok(durations[phase]);
+    }
+    crate::timer::break_length::next(phase, &durations, history)
 }
 
 fn natural_source<'a>(

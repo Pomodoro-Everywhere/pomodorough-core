@@ -6,10 +6,30 @@ use serde::{Deserialize, Serialize};
 use crate::strict_json::shape::{Field, Shape};
 use crate::{CoreError, MAX_COMMANDS, check_input_len};
 
+pub(crate) mod break_length;
 pub(crate) mod replay_page;
 pub(crate) mod workspace;
 
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+pub(crate) const MIN_PLAN_MS: i64 = 60_000;
+/// The longest plan, and the longest an open-ended focus can run.
+pub(crate) const MAX_PLAN_MS: i64 = 14_400_000;
+
+/// The most elapsed time one session can record, and the elapsed time at which
+/// a running session completes on its own. An open-ended focus runs past its
+/// plan until a command ends it, so only the 4-hour limit stops it.
+pub(crate) fn elapsed_limit_ms(planned_duration_ms: i64, open_ended: bool) -> i64 {
+    if open_ended {
+        MAX_PLAN_MS
+    } else {
+        planned_duration_ms
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes a reference.
+fn is_false(value: &bool) -> bool {
+    !value
+}
 
 /// A canonical timer or reducer session: Serde would otherwise read its last
 /// intent from a positional JSON array.
@@ -54,6 +74,9 @@ pub(crate) struct WireCommand {
     pub(crate) hlc_wall_ms: i64,
     pub(crate) hlc_counter: i64,
     pub(crate) observed_elapsed_ms: i64,
+    /// Only a focus start can be open-ended, and only `true` is written.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) open_ended: bool,
 }
 
 impl WireCommand {
@@ -64,7 +87,8 @@ impl WireCommand {
             || self.timer_id.is_empty()
             || !(1..=MAX_SAFE_INTEGER).contains(&self.device_sequence)
             || !matches!(self.phase.as_str(), "focus" | "short_break" | "long_break")
-            || !(60_000..=14_400_000).contains(&self.planned_duration_ms)
+            || !(MIN_PLAN_MS..=MAX_PLAN_MS).contains(&self.planned_duration_ms)
+            || (self.open_ended && (self.kind != "start" || self.phase != "focus"))
             || !(1..=MAX_SAFE_INTEGER).contains(&self.hlc_wall_ms)
             || !(0..=MAX_SAFE_INTEGER).contains(&self.hlc_counter)
             || !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&self.observed_elapsed_ms)
@@ -83,6 +107,7 @@ impl WireCommand {
             hlc_wall_ms: self.hlc_wall_ms,
             hlc_counter: self.hlc_counter,
             observed_elapsed_ms: self.observed_elapsed_ms,
+            open_ended: self.open_ended,
         })
     }
 }
@@ -115,6 +140,7 @@ struct Command {
     hlc_wall_ms: i64,
     hlc_counter: i64,
     observed_elapsed_ms: i64,
+    open_ended: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -138,15 +164,29 @@ struct Session {
     phase: String,
     status: String,
     planned_duration_ms: i64,
+    open_ended: bool,
     elapsed_at_anchor_ms: i64,
     anchor_at: DateTime<Utc>,
     started_at: DateTime<Utc>,
+    /// False when the source predates `startedAt`. `started_at` then repeats
+    /// the anchor or the end, and no output may present it as the real start.
+    start_recorded: bool,
     started_by_device_id: String,
     ended_at: Option<DateTime<Utc>>,
     last_command_id: String,
     terminal_command_id: Option<String>,
     superseded_by_timer_id: Option<String>,
     last_intent: Option<Intent>,
+}
+
+impl Session {
+    fn elapsed_limit_ms(&self) -> i64 {
+        elapsed_limit_ms(self.planned_duration_ms, self.open_ended)
+    }
+
+    fn recorded_start(&self) -> Option<String> {
+        self.start_recorded.then(|| format_time(&self.started_at))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -198,11 +238,22 @@ pub(crate) struct CanonicalTimer {
     pub(crate) planned_duration_ms: i64,
     pub(crate) elapsed_at_anchor_ms: i64,
     pub(crate) anchor_at: String,
+    /// When the session started. Timers written before the field do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) open_ended: bool,
     #[serde(default)]
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) started_by_device_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_intent: Option<Intent>,
+}
+
+impl CanonicalTimer {
+    pub(crate) fn elapsed_limit_ms(&self) -> i64 {
+        elapsed_limit_ms(self.planned_duration_ms, self.open_ended)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -225,6 +276,12 @@ pub(crate) struct HistoryItem {
     /// writes carries it; rows written before the field existed do not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) elapsed_ms: Option<i64>,
+    /// When the session started. The time between start and end that `elapsedMs`
+    /// does not cover is the pause total. Older rows do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) open_ended: bool,
 }
 
 impl HistoryItem {
@@ -239,12 +296,32 @@ impl HistoryItem {
         })
     }
 
-    /// The plan is within the wire bounds and a recorded elapsed fits in it.
+    /// The plan is within the wire bounds, a recorded elapsed fits in the
+    /// session limit, and only a focus is open-ended.
     fn durations_valid(&self) -> bool {
-        (60_000..=14_400_000).contains(&self.planned_duration_ms)
+        let limit = elapsed_limit_ms(self.planned_duration_ms, self.open_ended);
+        (MIN_PLAN_MS..=MAX_PLAN_MS).contains(&self.planned_duration_ms)
+            && (!self.open_ended || self.phase == "focus")
             && self
                 .elapsed_ms
-                .is_none_or(|elapsed| (0..=self.planned_duration_ms).contains(&elapsed))
+                .is_none_or(|elapsed| (0..=limit).contains(&elapsed))
+    }
+
+    fn times_valid(&self) -> bool {
+        let valid = |value: &Option<String>| {
+            value
+                .as_deref()
+                .is_none_or(|value| parse_time(value).is_ok())
+        };
+        let end = if self.status == "completed" {
+            &self.completed_at
+        } else {
+            &self.ended_at
+        };
+        end.is_some()
+            && valid(&self.completed_at)
+            && valid(&self.ended_at)
+            && valid(&self.started_at)
     }
 }
 
@@ -263,6 +340,12 @@ pub(crate) struct WireSession {
     elapsed_at_anchor_ms: i64,
     anchor_at: String,
     pub(crate) started_at: String,
+    /// True when `startedAt` only repeats the anchor or the end, because the
+    /// source timer or row predates the field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    start_estimated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    open_ended: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     started_by_device_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -422,9 +505,14 @@ pub(crate) fn validate_canonical_timer(timer: &CanonicalTimer) -> Result<(), Cor
             timer.status.as_str(),
             "running" | "paused" | "completed" | "cancelled" | "superseded"
         )
-        || !(60_000..=14_400_000).contains(&timer.planned_duration_ms)
-        || !(0..=timer.planned_duration_ms).contains(&timer.elapsed_at_anchor_ms)
+        || !(MIN_PLAN_MS..=MAX_PLAN_MS).contains(&timer.planned_duration_ms)
+        || (timer.open_ended && timer.phase != "focus")
+        || !(0..=timer.elapsed_limit_ms()).contains(&timer.elapsed_at_anchor_ms)
         || parse_time(&timer.anchor_at).is_err()
+        || timer
+            .started_at
+            .as_deref()
+            .is_some_and(|value| parse_time(value).is_err())
     {
         return Err(CoreError::InvalidInput("invalid canonical timer".into()));
     }
@@ -446,14 +534,6 @@ pub(crate) fn validate_history(
     let mut history_ids = BTreeSet::new();
     let mut timer_ids = BTreeSet::new();
     for item in history {
-        let completed_at_valid = item
-            .completed_at
-            .as_deref()
-            .is_some_and(|value| parse_time(value).is_ok());
-        let ended_at_valid = item
-            .ended_at
-            .as_deref()
-            .is_some_and(|value| parse_time(value).is_ok());
         if item.id.is_empty()
             || item.timer_id.is_empty()
             || !history_ids.insert(item.id.as_str())
@@ -464,10 +544,7 @@ pub(crate) fn validate_history(
                 "completed" | "cancelled" | "superseded"
             )
             || !item.durations_valid()
-            || (item.status == "completed" && !completed_at_valid)
-            || (item.status != "completed" && !ended_at_valid)
-            || (item.completed_at.is_some() && !completed_at_valid)
-            || (item.ended_at.is_some() && !ended_at_valid)
+            || !item.times_valid()
         {
             return Err(CoreError::InvalidInput("invalid timer history".into()));
         }
@@ -583,7 +660,7 @@ impl ReductionState {
         };
         target.status = status.into();
         target.elapsed_at_anchor_ms =
-            clamp(command.observed_elapsed_ms, 0, target.planned_duration_ms);
+            clamp(command.observed_elapsed_ms, 0, target.elapsed_limit_ms());
         transition_session(target, &command, intent, SessionTransition::Active);
         self.current_id = Some(target.timer_id.clone());
         self.outcomes.insert(command.id, Outcome::applied());
@@ -614,7 +691,7 @@ impl ReductionState {
         } else {
             target.status = "cancelled".into();
             target.elapsed_at_anchor_ms =
-                clamp(command.observed_elapsed_ms, 0, target.planned_duration_ms);
+                clamp(command.observed_elapsed_ms, 0, target.elapsed_limit_ms());
         }
         transition_session(target, &command, intent, SessionTransition::Terminal);
         self.current_id = Some(target.timer_id.clone());
@@ -760,9 +837,11 @@ fn started_session(command: Command, intent: Intent) -> Session {
         phase: command.phase,
         status: "running".into(),
         planned_duration_ms: command.planned_duration_ms,
+        open_ended: command.open_ended,
         elapsed_at_anchor_ms: 0,
         anchor_at: command.occurred_at,
         started_at: command.occurred_at,
+        start_recorded: true,
         started_by_device_id: command.device_id,
         ended_at: None,
         last_command_id: command.id,
@@ -837,13 +916,16 @@ fn history_item(session: &Session) -> Result<HistoryItem, CoreError> {
         elapsed_ms: Some(clamp(
             session.elapsed_at_anchor_ms,
             0,
-            session.planned_duration_ms,
+            session.elapsed_limit_ms(),
         )),
+        started_at: session.recorded_start(),
+        open_ended: session.open_ended,
     })
 }
 
 fn session_from_canonical(timer: CanonicalTimer) -> Result<Session, CoreError> {
     let anchor_at = parse_time(&timer.anchor_at)?;
+    let started_at = timer.started_at.as_deref().map(parse_time).transpose()?;
     if let Some(intent) = &timer.last_intent {
         parse_time(&intent.occurred_at)?;
     }
@@ -866,9 +948,11 @@ fn session_from_canonical(timer: CanonicalTimer) -> Result<Session, CoreError> {
         phase: timer.phase,
         status: timer.status,
         planned_duration_ms: timer.planned_duration_ms,
+        open_ended: timer.open_ended,
         elapsed_at_anchor_ms: timer.elapsed_at_anchor_ms,
         anchor_at,
-        started_at: anchor_at,
+        started_at: started_at.unwrap_or(anchor_at),
+        start_recorded: started_at.is_some(),
         started_by_device_id: timer.started_by_device_id,
         ended_at: terminal.then_some(anchor_at),
         last_command_id,
@@ -886,6 +970,7 @@ fn session_from_history(item: HistoryItem) -> Result<Session, CoreError> {
     }
     .ok_or(CoreError::MissingProjection("history.endedAt"))?;
     let ended_at = parse_time(ended_at)?;
+    let started_at = item.started_at.as_deref().map(parse_time).transpose()?;
     let elapsed_at_anchor_ms = item.counted_elapsed_ms();
     Ok(Session {
         history_id: item.id,
@@ -894,9 +979,11 @@ fn session_from_history(item: HistoryItem) -> Result<Session, CoreError> {
         phase: item.phase,
         status: item.status,
         planned_duration_ms: item.planned_duration_ms,
+        open_ended: item.open_ended,
         elapsed_at_anchor_ms,
         anchor_at: ended_at,
-        started_at: ended_at,
+        started_at: started_at.unwrap_or(ended_at),
+        start_recorded: started_at.is_some(),
         started_by_device_id: String::new(),
         ended_at: Some(ended_at),
         last_command_id: item.command_id.clone().unwrap_or_default(),
@@ -913,8 +1000,10 @@ fn canonical(session: &Session) -> CanonicalTimer {
         phase: session.phase.clone(),
         status: session.status.clone(),
         planned_duration_ms: session.planned_duration_ms,
-        elapsed_at_anchor_ms: clamp(session.elapsed_at_anchor_ms, 0, session.planned_duration_ms),
+        elapsed_at_anchor_ms: clamp(session.elapsed_at_anchor_ms, 0, session.elapsed_limit_ms()),
         anchor_at: format_time(&session.anchor_at),
+        started_at: session.recorded_start(),
+        open_ended: session.open_ended,
         started_by_device_id: session.started_by_device_id.clone(),
         last_intent: session.last_intent.clone(),
     }
@@ -930,6 +1019,8 @@ fn wire_session(session: &Session) -> WireSession {
         elapsed_at_anchor_ms: session.elapsed_at_anchor_ms,
         anchor_at: format_time(&session.anchor_at),
         started_at: format_time(&session.started_at),
+        start_estimated: !session.start_recorded,
+        open_ended: session.open_ended,
         started_by_device_id: session.started_by_device_id.clone(),
         ended_at: session.ended_at.as_ref().map(format_time),
         last_command_id: session.last_command_id.clone(),
@@ -940,13 +1031,14 @@ fn wire_session(session: &Session) -> WireSession {
 }
 
 fn auto_complete(session: &mut Session, at: &DateTime<Utc>) {
-    if session.status != "running" || elapsed_at(session, at) < session.planned_duration_ms {
+    let limit = session.elapsed_limit_ms();
+    if session.status != "running" || elapsed_at(session, at) < limit {
         return;
     }
-    let remaining = (session.planned_duration_ms - session.elapsed_at_anchor_ms).max(0);
+    let remaining = (limit - session.elapsed_at_anchor_ms).max(0);
     let completed_at = session.anchor_at + Duration::milliseconds(remaining);
     session.status = "completed".into();
-    session.elapsed_at_anchor_ms = session.planned_duration_ms;
+    session.elapsed_at_anchor_ms = limit;
     session.anchor_at = completed_at;
     session.ended_at = Some(completed_at);
 }
@@ -973,7 +1065,7 @@ fn elapsed_at(session: &Session, at: &DateTime<Utc>) -> i64 {
     clamp(
         session.elapsed_at_anchor_ms.saturating_add(delta),
         0,
-        session.planned_duration_ms,
+        session.elapsed_limit_ms(),
     )
 }
 
@@ -1137,6 +1229,7 @@ fn fixture_commands(
                 hlc_wall_ms: command.wall_ms,
                 hlc_counter: command.counter,
                 observed_elapsed_ms: command.elapsed_ms,
+                open_ended: false,
             }
             .into_command()
         })

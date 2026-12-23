@@ -213,6 +213,7 @@ fn wire_fields(domain: &str) -> &'static [&'static str] {
             "hlcWallMs",
             "hlcCounter",
             "observedElapsedMs",
+            "openEnded",
         ],
         "taskOperations" => &[
             "id",

@@ -879,3 +879,45 @@ fn unrelated_applied_barrier_does_not_release_held_followup() {
         );
     }
 }
+
+/// A focus planned for one minute that ran for a minute and a half.
+fn open_focus(input: &mut Value) {
+    for path in ["/requestedTimer", "/workspace/base/canonicalTimer"] {
+        let timer = input.pointer_mut(path).unwrap();
+        timer["openEnded"] = json!(true);
+        timer["elapsedAtAnchorMs"] = json!(80_000);
+    }
+}
+
+#[test]
+fn a_generated_break_grows_with_an_open_focus() {
+    for profile in ["pwaStorage", "androidCoordinator", "appleWorkspace"] {
+        let mut input = request(profile, false);
+        open_focus(&mut input);
+        let result = call(&input).unwrap_or_else(|error| panic!("{profile}: {error}"));
+        let commands = &result["commands"];
+        assert_eq!(commands[0]["observedElapsedMs"], 90_000, "{profile}");
+        assert_eq!(commands[1]["phase"], "short_break", "{profile}");
+        // One and a half times the two-minute setting, and also the cap.
+        assert_eq!(commands[1]["plannedDurationMs"], 180_000, "{profile}");
+        assert!(commands[1].get("openEnded").is_none(), "{profile}");
+        assert_eq!(result["projection"]["history"][0]["elapsedMs"], 90_000);
+    }
+}
+
+#[test]
+fn an_open_focus_does_not_finish_by_itself_at_its_plan() {
+    for profile in ["pwaStorage", "androidCoordinator", "appleWorkspace"] {
+        let mut input = request(profile, true);
+        open_focus(&mut input);
+        let result = call(&input).unwrap_or_else(|error| panic!("{profile}: {error}"));
+        assert_eq!(result["reason"], "notExpired", "{profile}");
+        assert_eq!(result["allocation"], input["allocation"], "{profile}");
+        for path in ["/requestedTimer", "/workspace/base/canonicalTimer"] {
+            input.pointer_mut(path).unwrap()["elapsedAtAnchorMs"] = json!(14_399_000);
+        }
+        let result = call(&input).unwrap_or_else(|error| panic!("{profile}: {error}"));
+        assert_eq!(result["commands"][0]["type"], "finish", "{profile}");
+        assert_eq!(result["projection"]["history"][0]["elapsedMs"], 14_400_000);
+    }
+}

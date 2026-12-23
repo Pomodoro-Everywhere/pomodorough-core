@@ -5,6 +5,7 @@ use super::{
     model::{Completion, Request},
     output,
 };
+use crate::timer::break_length;
 use crate::workspace_intent::model::{Compatibility, Input};
 
 pub(super) fn plan(request: &Request, input: &Input) -> Result<Value, CoreError> {
@@ -51,6 +52,7 @@ fn stale(request: &Request, timer: &Value) -> Result<bool, CoreError> {
         "status",
         "phase",
         "plannedDurationMs",
+        "openEnded",
         "anchorAt",
         "elapsedAtAnchorMs",
         "taskId",
@@ -106,7 +108,9 @@ fn consume(
     select(request, &source, &phase, result)?;
     output::lifecycle(result, &state, &[])?;
     if generated {
-        output::start(request, input, &phase, None, &source, result)?;
+        let duration =
+            break_length::after_row(&phase, &result["projection"]["durationsMs"], &source)?;
+        output::start(request, input, (&phase, duration), None, &source, result)?;
     }
     Ok(())
 }

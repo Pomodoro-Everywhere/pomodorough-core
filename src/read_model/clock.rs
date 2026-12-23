@@ -32,6 +32,10 @@ pub(super) struct TimerView {
     pub phase: Option<String>,
     pub status: String,
     pub planned_duration_ms: i64,
+    /// An open-ended focus keeps counting: `elapsedMs` passes the plan while
+    /// `remainingMs` stays 0 and `deadlineAt` stays at the planned end.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open_ended: bool,
     pub elapsed_ms: f64,
     pub remaining_ms: f64,
     pub deadline_at: Option<String>,
@@ -118,6 +122,7 @@ pub(super) fn timer_view(
             phase: None,
             status: "idle".into(),
             planned_duration_ms: 0,
+            open_ended: false,
             elapsed_ms: 0.0,
             remaining_ms: 0.0,
             deadline_at: None,
@@ -131,7 +136,7 @@ pub(super) fn timer_view(
         "running" => elapsed_running(timer, now, monotonic, anchor)?,
         _ => timer.elapsed_at_anchor_ms as f64,
     };
-    let elapsed = elapsed.clamp(0.0, planned as f64);
+    let elapsed = elapsed.clamp(0.0, timer.elapsed_limit_ms() as f64);
     let deadline = if timer.status == "running" {
         let remaining = planned - timer.elapsed_at_anchor_ms;
         Some(
@@ -149,10 +154,11 @@ pub(super) fn timer_view(
         phase: Some(timer.phase.clone()),
         status: timer.status.clone(),
         planned_duration_ms: planned,
+        open_ended: timer.open_ended,
         elapsed_ms: elapsed,
-        remaining_ms: planned as f64 - elapsed,
+        remaining_ms: (planned as f64 - elapsed).max(0.0),
         deadline_at: deadline,
-        progress: elapsed / planned as f64,
+        progress: (elapsed / planned as f64).min(1.0),
         observed_elapsed_ms: elapsed.round() as i64,
     })
 }
@@ -163,12 +169,13 @@ fn elapsed_running(
     monotonic: Option<&Monotonic>,
     anchor: DateTime<Utc>,
 ) -> Result<f64, CoreError> {
+    let limit = timer.elapsed_limit_ms() as f64;
     let wall = |at: DateTime<Utc>| {
         let delta = at
             .signed_duration_since(anchor)
             .to_std()
             .map_or(0.0, |d| d.as_secs_f64() * 1_000.0);
-        (timer.elapsed_at_anchor_ms as f64 + delta).clamp(0.0, timer.planned_duration_ms as f64)
+        (timer.elapsed_at_anchor_ms as f64 + delta).clamp(0.0, limit)
     };
     let Some(m) = monotonic else {
         return Ok(wall(now));
@@ -184,6 +191,5 @@ fn elapsed_running(
     }
     let sampled = DateTime::<Utc>::from_timestamp_millis(a.sampled_trusted_now_ms)
         .ok_or_else(|| invalid("invalid read model monotonic sample"))?;
-    Ok((wall(sampled) + m.now_ms - a.sampled_monotonic_ms)
-        .clamp(0.0, timer.planned_duration_ms as f64))
+    Ok((wall(sampled) + m.now_ms - a.sampled_monotonic_ms).clamp(0.0, limit))
 }

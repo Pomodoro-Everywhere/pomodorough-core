@@ -63,7 +63,10 @@ which Start ownership records Core returns.
 `phase` (`focus`, `short_break`, `long_break`). `skip` is Apple-only unless the
 [PWA selection lifecycle extension](PWA_SELECTION_INTENT.md) is present. `restart`
 models Desktop's atomic clear/start action; other profiles have no matching
-  entrypoint, so it returns a no-op there. A caller invokes `start` for an
+  entrypoint, so it returns a no-op there. `start` and `restart` accept an
+  optional `plannedDurationMs` for this session only and an optional `openEnded`
+  for a focus that counts past its plan
+  ([open-ended focus](OPEN_ENDED_FOCUS.md)). A caller invokes `start` for an
   individual Start button. Finish, automatic break, and reconciliation intents
   remain separate stages. Task, retarget, duration, and auto-start planning are
   described in the second slice below.
@@ -189,7 +192,7 @@ The result has exactly these top-level fields:
 | `selection` | Updated `{phase, generation, explicit}` |
 | `allocation` | Updated `{deviceId, deviceSequence, hlc:{wallMs,counter}, lastUuid}` |
 | `observation` | Updated `{canonicalAnchorAt, commandTimes, monotonicAnchor?}` |
-| `timerObservation` | `null` without a timer; otherwise `{timerId, elapsedMs, remainingMs, deadlineAt}`. Live elapsed and remaining milliseconds retain fractional precision. `deadlineAt` is the effective RFC 3339 deadline for a running timer, and `null` for other statuses. Use `remainingMs` for a live countdown; do not compare `deadlineAt` to an untrusted wall clock. |
+| `timerObservation` | `null` without a timer; otherwise `{timerId, elapsedMs, remainingMs, deadlineAt}`. Live elapsed and remaining milliseconds retain fractional precision. `deadlineAt` is the effective RFC 3339 deadline for a running timer, and `null` for other statuses. Use `remainingMs` for a live countdown; do not compare `deadlineAt` to an untrusted wall clock. In an open-ended focus `elapsedMs` passes the plan, `remainingMs` stays 0, and `deadlineAt` stays at the planned end. |
 | `commands` | New wire commands in append order |
 | `atomicCommandIds` | Ordered new command IDs; commit every member together |
 | `ownershipWrites` | Ordered `recordStart`, `recordLocalStart`, or `removeTimerOwner` records |

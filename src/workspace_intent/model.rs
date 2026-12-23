@@ -72,13 +72,13 @@ pub(super) enum ReplicationMode {
     deny_unknown_fields
 )]
 pub(super) enum Intent {
-    Start,
+    Start(StartOptions),
     Pause,
     Resume,
     Cancel,
     CancelAndClear,
     Clear,
-    Restart,
+    Restart(StartOptions),
     SelectPhase { phase: Phase },
     Skip,
     UpsertTask { title: String },
@@ -95,7 +95,40 @@ pub(super) enum Intent {
     SetAutoStart { enabled: bool },
 }
 
+/// What a typed start asks for beyond the selected phase and task.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct StartOptions {
+    /// A length for this session only. The phase setting stays as it is.
+    #[serde(default, deserialize_with = "present")]
+    pub planned_duration_ms: Option<i64>,
+    /// Keep a focus counting after its plan until the user ends it.
+    #[serde(default)]
+    pub open_ended: bool,
+}
+
+impl StartOptions {
+    pub(super) fn with_length(planned_duration_ms: i64) -> Self {
+        Self {
+            planned_duration_ms: Some(planned_duration_ms),
+            open_ended: false,
+        }
+    }
+}
+
+/// A field that is present holds a value: null is not "use the setting".
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    i64::deserialize(deserializer).map(Some)
+}
+
 impl Intent {
+    pub(super) fn start_options(&self) -> StartOptions {
+        match self {
+            Self::Start(options) | Self::Restart(options) => *options,
+            _ => StartOptions::default(),
+        }
+    }
+
     pub(super) fn is_workspace_mutation(&self) -> bool {
         matches!(
             self,

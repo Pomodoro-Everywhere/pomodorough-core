@@ -179,6 +179,8 @@ pub(crate) fn validate_pair<'a>(
         || row.phase != timer.phase
         || row.task_id != timer.task_id
         || row.planned_duration_ms != timer.planned_duration_ms
+        || row.open_ended != timer.open_ended
+        || different_starts(timer, row)?
         || !matches!(
             timer.status.as_str(),
             "completed" | "cancelled" | "superseded"
@@ -197,6 +199,15 @@ pub(crate) fn validate_pair<'a>(
     }
     validate_terminal_intent(timer, row.command_id.as_deref())?;
     Ok(Some(row))
+}
+
+/// A timer or row written before `startedAt` existed cannot disagree with the
+/// other side.
+fn different_starts(timer: &CanonicalTimer, row: &HistoryItem) -> Result<bool, CoreError> {
+    let (Some(timer), Some(row)) = (&timer.started_at, &row.started_at) else {
+        return Ok(false);
+    };
+    Ok(parse_time(timer)? != parse_time(row)?)
 }
 
 fn validate_standalone(timer: &CanonicalTimer) -> Result<(), CoreError> {
@@ -234,14 +245,14 @@ fn validate_terminal_time(timer: &CanonicalTimer, row: &HistoryItem) -> Result<(
 
 fn validate_terminal_elapsed(timer: &CanonicalTimer) -> Result<(), CoreError> {
     // Only a Finish command completes a timer before its deadline. Deadline
-    // completion keeps the prior start or resume intent and the whole plan.
+    // completion keeps the prior start or resume intent and the whole limit.
     let finished_by_command = timer
         .last_intent
         .as_ref()
         .is_some_and(|intent| intent.kind == "finish");
     if timer.status == "completed"
         && !finished_by_command
-        && timer.elapsed_at_anchor_ms != timer.planned_duration_ms
+        && timer.elapsed_at_anchor_ms != timer.elapsed_limit_ms()
     {
         return Err(conflict());
     }
@@ -306,7 +317,7 @@ fn validate_terminal_command(
         || command.timer_id != timer.id
         || parse_time(&command.occurred_at)? != parse_time(&timer.anchor_at)?
         || (timer.status == "cancelled"
-            && clamp(command.observed_elapsed_ms, 0, timer.planned_duration_ms)
+            && clamp(command.observed_elapsed_ms, 0, timer.elapsed_limit_ms())
                 != timer.elapsed_at_anchor_ms)
     {
         return Err(conflict());
@@ -339,7 +350,8 @@ fn validate_prior_command(timer: &CanonicalTimer, command: &WireCommand) -> Resu
             || timer.id != command.timer_id
             || (command.kind == "start"
                 && (timer.phase != command.phase
-                    || timer.planned_duration_ms != command.planned_duration_ms))
+                    || timer.planned_duration_ms != command.planned_duration_ms
+                    || timer.open_ended != command.open_ended))
             || parse_time(&intent.occurred_at)? != parse_time(&command.occurred_at)?)
     {
         return Err(conflict());
@@ -367,6 +379,10 @@ fn seed_sessions(
                 .terminal_command_id
                 .clone_from(&terminal.terminal_command_id);
             session.ended_at = terminal.ended_at;
+            if !session.start_recorded {
+                session.started_at = terminal.started_at;
+                session.start_recorded = terminal.start_recorded;
+            }
         }
         sessions.insert(session.timer_id.clone(), session);
     }

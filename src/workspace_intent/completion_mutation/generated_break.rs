@@ -2,7 +2,9 @@ use serde_json::{Value, json};
 
 use super::{FinishBatch, Request, allocation, invalid};
 use crate::CoreError;
-use crate::workspace_intent::model::{CommandKind, Compatibility, Input, Interval};
+use crate::workspace_intent::model::{
+    CommandKind, Compatibility, Input, Intent, Interval, StartOptions,
+};
 
 pub(super) fn append(
     request: &Request,
@@ -11,12 +13,11 @@ pub(super) fn append(
     batch: &mut FinishBatch,
 ) -> Result<(), CoreError> {
     validate_candidates(request)?;
-    let duration = batch.after["workspace"]["durationsMs"][&batch.next_phase]
-        .as_i64()
-        .ok_or_else(|| invalid("missing generated break duration"))?;
+    let duration = break_length(batch)?;
     allocation::advance(input, &mut batch.allocation)?;
     let mut start_input = request.context();
     start_input.selection.phase = serde_json::from_value(json!(batch.next_phase))?;
+    start_input.intent = Intent::Start(StartOptions::with_length(duration));
     let mut start = allocation::command(
         &start_input,
         &batch.allocation,
@@ -25,12 +26,23 @@ pub(super) fn append(
         CommandKind::Start,
         1,
     )?;
-    start["plannedDurationMs"] = json!(duration);
     if request.compatibility == Compatibility::PwaStorage {
         start["dependsOnCommandId"] = batch.commands[0]["id"].clone();
         start["generatedBreak"] = json!(true);
     }
     record_start(request, input, day, start, batch)
+}
+
+fn break_length(batch: &FinishBatch) -> Result<i64, CoreError> {
+    let workspace = &batch.after["workspace"];
+    let focus = workspace["history"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["timerId"] == batch.commands[0]["timerId"])
+        })
+        .ok_or_else(|| invalid("missing generated break source"))?;
+    crate::timer::break_length::after_row(&batch.next_phase, &workspace["durationsMs"], focus)
 }
 
 fn record_start(

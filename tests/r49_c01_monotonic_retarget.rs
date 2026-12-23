@@ -593,7 +593,7 @@ fn replay_session() -> Value {
     json!({"timerId": "existing-timer", "phase": "focus", "status": "running",
         "plannedDurationMs": 60000, "elapsedAtAnchorMs": 5000,
         "anchorAt": "2026-07-20T12:00:00Z", "startedAt": "2026-07-20T12:00:00Z",
-        "startedByDeviceId": "device-local", "lastCommandId": ""})
+        "startEstimated": true, "startedByDeviceId": "device-local", "lastCommandId": ""})
 }
 
 fn assert_full_replay(command: &Value, expected: &Value) {

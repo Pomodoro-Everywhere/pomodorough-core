@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use chrono::{DateTime, Utc};
 
 use crate::CoreError;
-use crate::timer::WireCommand;
+use crate::timer::{WireCommand, break_length};
 
 use super::{CanonicalResponse, TimerDependency};
 
@@ -389,7 +389,13 @@ impl GeneratedBreakContext<'_> {
         } else {
             "short_break"
         };
-        Ok((phase.to_owned(), self.response.durations_ms[phase]))
+        let focus = self
+            .response
+            .history
+            .iter()
+            .find(|row| row.timer_id == self.source().timer_id);
+        let duration_ms = break_length::after(phase, &self.response.durations_ms, focus);
+        Ok((phase.to_owned(), duration_ms))
     }
 
     fn normalize(

@@ -278,6 +278,7 @@ fn timer_reduce_v1_returns_full_authoritative_wire_result() {
                 "plannedDurationMs": 300_000,
                 "elapsedAtAnchorMs": 0,
                 "anchorAt": "2026-07-15T10:00:00Z",
+                "startedAt": "2026-07-15T10:00:00Z",
                 "startedByDeviceId": "device-a",
                 "lastIntent": {
                     "type": "start",
@@ -514,6 +515,7 @@ fn timer_reduce_v1_history_is_newest_first_at_fractional_precision() {
             "status": "cancelled",
             "plannedDurationMs": 300_000,
             "elapsedMs": 50,
+            "startedAt": "2026-07-15T10:00:01.05Z",
             "endedAt": "2026-07-15T10:00:01.1Z"
         })
     );

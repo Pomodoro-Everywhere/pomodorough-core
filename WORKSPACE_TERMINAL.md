@@ -32,6 +32,12 @@ with `invalid shared-core input: invalid timer history` on the reducer, workspac
 projection, read model, intent, and reconciliation boundaries. A value above the
 signed 64-bit range fails at JSON decode.
 
+A row with `"openEnded": true` may record up to 14,400,000 ms, above its planned
+duration. The row and its paired timer must agree on `openEnded`, and on
+`startedAt` when both record it. In the table below, "the planned duration" as an
+upper bound or a deadline then means that 4-hour limit
+([open-ended focus](OPEN_ENDED_FOCUS.md)).
+
 Each ending records this elapsed time on the timer and its history row:
 
 | Ending | Status | Elapsed |

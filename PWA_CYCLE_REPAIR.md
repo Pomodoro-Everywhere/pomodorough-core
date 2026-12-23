@@ -8,6 +8,8 @@ The elapsed-time history change of 2026-11-11 supersedes both numbers.
 History rows record `elapsedMs`, so the completion shape fixture has 432 paths and the hosted corpus has 2645 cases.
 `fixtures/pwa-selection-preservation-v3.json` fixes the count and digests of 2151 prior cases; the v1 and v2 files stay unchanged.
 The comment at the gate in `tests/aggregate_artifact/pwa_selection_preservation.mjs` accounts for every case that changed.
+The [open-ended focus](OPEN_ENDED_FOCUS.md) change of 2026-12-23 adds `startedAt` and `openEnded` to timers and rows.
+The completion shape fixture now has 460 paths, the hosted corpus has 2688 cases, and `fixtures/pwa-selection-preservation-v8.json` pins 2179 of them.
 The recorded Core returns in `fixtures/pwa-cycle-public-v1.json` and `fixtures/pwa-selection-public-v1.json` were regenerated from their unchanged recorded inputs.
 Against the prior returns they differ only in added history `elapsedMs`, the two renamed read-model totals, and read-model `schemaVersion` 2.
 The two `read` values in `fixtures/pwa-selection-public-v1.json` have no recorded request. [PWA selection intent](PWA_SELECTION_INTENT.md) records how they were rebuilt.

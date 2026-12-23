@@ -29,8 +29,8 @@ export const requiredHits = {
 };
 
 export const requiredRejections = { pwaOwnershipShape: 222, legacyPreferences: 21, legacyNumeric: 9, pwaNatural: 24,
-  pwaChecker: 10, pwaStructure: 432, legacyDependencies: 88, legacyDependencyChecker: 3,
-  pwaRelease: 31, pwaReleaseShape: 207, pwaChoiceShape: 82, pwaDischargeShape: 207 };
+  pwaChecker: 10, pwaStructure: 460, legacyDependencies: 88, legacyDependencyChecker: 3,
+  pwaRelease: 31, pwaReleaseShape: 207, pwaChoiceShape: 82, pwaDischargeShape: 222 };
 
 export function branch(operation, name, input, hit, checks) {
   return { ...vector(operation, name, input), hit, checks };

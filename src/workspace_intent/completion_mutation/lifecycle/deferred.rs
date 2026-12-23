@@ -5,6 +5,7 @@ use super::{
     model::{Event, Outcome, Request, Trigger},
     output,
 };
+use crate::timer::break_length;
 use crate::workspace_intent::model::{Compatibility, Input, ReplicationMode};
 
 pub(super) fn plan(request: &Request, input: &Input) -> Result<Value, CoreError> {
@@ -58,15 +59,16 @@ fn materialize(
     result["nextPhase"] = json!(phase);
     if let Some((saved_phase, duration)) = saved_break(request, input, trigger, source)? {
         result["nextPhase"] = json!(saved_phase);
-        result["projection"]["durationsMs"][&saved_phase] = json!(duration);
-        return output::start(request, input, &saved_phase, None, source, result);
+        let next = (saved_phase.as_str(), duration);
+        return output::start(request, input, next, None, source, result);
     }
+    let duration = break_length::after_row(phase, &result["projection"]["durationsMs"], source)?;
     let provisional = request.replication_mode == ReplicationMode::Centralized
         && result["sourceStatus"] != "accepted";
     output::start(
         request,
         input,
-        phase,
+        (phase, duration),
         provisional.then_some(trigger),
         source,
         result,
@@ -104,7 +106,7 @@ fn saved_break(
         return Err(invalid("Iroh continuation changed finish provenance"));
     }
     let phase = super::phase(request, &saved, row)?;
-    let duration = saved["durationsMs"][&phase].as_i64().unwrap();
+    let duration = break_length::after_row(&phase, &saved["durationsMs"], row)?;
     Ok(Some((phase, duration)))
 }
 

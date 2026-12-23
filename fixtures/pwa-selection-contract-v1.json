@@ -23,7 +23,9 @@
     "explicit": {"required": true, "shape": "boolean"}
   },
   "actions": {
-    "start": {}, "pause": {}, "resume": {}, "cancel": {}, "cancelAndClear": {}, "clear": {}, "restart": {},
+    "start": {"plannedDurationMs": {"required": false, "shape": "integer"}, "openEnded": {"required": false, "shape": "boolean"}},
+    "pause": {}, "resume": {}, "cancel": {}, "cancelAndClear": {}, "clear": {},
+    "restart": {"plannedDurationMs": {"required": false, "shape": "integer"}, "openEnded": {"required": false, "shape": "boolean"}},
     "selectPhase": {"phase": {"required": true, "shape": "enum:focus,short_break,long_break"}},
     "skip": {},
     "upsertTask": {"title": {"required": true, "shape": "string"}},

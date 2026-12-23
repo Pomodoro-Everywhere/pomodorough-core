@@ -146,8 +146,8 @@ pub(super) fn elapsed(
     let sampled = chrono::DateTime::<Utc>::from_timestamp_millis(anchor.sampled_trusted_now_ms)
         .ok_or_else(|| invalid("monotonic sample time out of range"))?;
     let base = allocation::elapsed(timer, &sampled.to_rfc3339())? as f64;
-    let planned = timer["plannedDurationMs"].as_i64().unwrap() as f64;
-    Ok((base + now - anchor.sampled_monotonic_ms).clamp(0.0, planned))
+    let limit = allocation::elapsed_limit(timer) as f64;
+    Ok((base + now - anchor.sampled_monotonic_ms).clamp(0.0, limit))
 }
 
 fn effective_now(timer: &Value, elapsed: f64) -> Result<String, CoreError> {
@@ -262,7 +262,8 @@ pub(super) fn timer_observation(
         return Ok(Value::Null);
     }
     let elapsed = elapsed(input, timer, observation)?;
-    let remaining = timer["plannedDurationMs"].as_i64().unwrap() as f64 - elapsed;
+    // An open-ended focus runs past its plan. The deadline stays at the plan.
+    let remaining = (timer["plannedDurationMs"].as_i64().unwrap() as f64 - elapsed).max(0.0);
     let deadline = if timer["status"] == "running" {
         json!(effective_now(
             timer,

@@ -24,7 +24,7 @@ fn timer_commands(input: &Input, status: &str) -> Vec<K> {
     let active = matches!(status, "running" | "paused");
     let terminal = matches!(status, "completed" | "cancelled" | "superseded");
     match input.intent {
-        Intent::Start if start_allowed(input.compatibility, status) => vec![K::Start],
+        Intent::Start(_) if start_allowed(input.compatibility, status) => vec![K::Start],
         Intent::Pause if status == "running" => vec![K::Pause],
         Intent::Resume if resume_allowed(input.compatibility, status) => vec![K::Resume],
         Intent::Cancel if active => cancel(input.compatibility),
@@ -33,7 +33,7 @@ fn timer_commands(input: &Input, status: &str) -> Vec<K> {
             vec![K::Clear]
         }
         Intent::Clear if clear_allowed(input.compatibility, status) => vec![K::Clear],
-        Intent::Restart
+        Intent::Restart(_)
             if terminal
                 && matches!(input.compatibility, C::DesktopStorage | C::DesktopTerminal) =>
         {
@@ -47,7 +47,7 @@ pub(super) fn stale_target(input: &Input, timer: &Value) -> bool {
     let Some(requested) = &input.requested_timer else {
         return false;
     };
-    if !matches!(input.intent, Intent::Restart | Intent::CancelAndClear)
+    if !matches!(input.intent, Intent::Restart(_) | Intent::CancelAndClear)
         && !(input.compatibility == C::DesktopTerminal && matches!(input.intent, Intent::Cancel))
     {
         return false;
@@ -60,6 +60,7 @@ pub(super) fn stale_target(input: &Input, timer: &Value) -> bool {
                 "status",
                 "phase",
                 "plannedDurationMs",
+                "openEnded",
                 "anchorAt",
                 "elapsedAtAnchorMs",
                 "taskId",
@@ -75,7 +76,7 @@ pub(super) fn stale_target(input: &Input, timer: &Value) -> bool {
 
 pub(super) fn target(input: &Input, before: &Value) -> Value {
     if !before["canonicalTimer"].is_null()
-        || !matches!(input.intent, Intent::Restart)
+        || !matches!(input.intent, Intent::Restart(_))
         || !matches!(input.compatibility, C::DesktopStorage | C::DesktopTerminal)
         || !input.workspace["local"]["commands"]
             .as_array()
@@ -102,7 +103,7 @@ pub(super) fn target(input: &Input, before: &Value) -> Value {
 
 pub(super) fn validate_target(input: &Input, timer: &Value) -> Result<(), CoreError> {
     if timer.is_null()
-        || !matches!(input.intent, Intent::Restart | Intent::CancelAndClear)
+        || !matches!(input.intent, Intent::Restart(_) | Intent::CancelAndClear)
             && !(input.compatibility == C::DesktopTerminal
                 && matches!(input.intent, Intent::Cancel))
     {

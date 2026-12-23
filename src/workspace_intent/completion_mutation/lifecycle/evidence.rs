@@ -159,7 +159,7 @@ fn validate_current_session(evidence: &FinishEvidence, base: &Value) -> Result<(
         .iter()
         .find(|row| row["timerId"] == original["timerId"]);
     if row.is_some_and(|row| {
-        ["phase", "plannedDurationMs", "taskId"]
+        ["phase", "plannedDurationMs", "openEnded", "taskId"]
             .iter()
             .any(|key| row[*key] != original[*key])
     }) {

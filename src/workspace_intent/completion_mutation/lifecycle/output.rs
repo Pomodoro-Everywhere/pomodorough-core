@@ -6,7 +6,7 @@ use super::{
 };
 use crate::workspace_intent::{
     admission, allocation,
-    model::{CommandKind, Compatibility, Input, Observation},
+    model::{CommandKind, Compatibility, Input, Intent, Observation, StartOptions},
 };
 
 struct StartBatch {
@@ -47,13 +47,14 @@ pub(super) fn lifecycle(
 pub(super) fn start(
     request: &Request,
     input: &Input,
-    phase: &str,
+    (phase, duration_ms): (&str, i64),
     dependency: Option<&Trigger>,
     source: &Value,
     result: &mut Value,
 ) -> Result<(), CoreError> {
     let mut start_input = request.context();
     start_input.selection.phase = serde_json::from_value(json!(phase))?;
+    start_input.intent = Intent::Start(StartOptions::with_length(duration_ms));
     let mut state = input.allocation.clone();
     allocation::advance(input, &mut state)?;
     let mut command = allocation::command(

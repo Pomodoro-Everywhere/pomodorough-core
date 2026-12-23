@@ -26,6 +26,8 @@ pub(crate) const TIMER: Shape = Shape::Fields(&[
     scalar("plannedDurationMs"),
     scalar("elapsedAtAnchorMs"),
     scalar("anchorAt"),
+    scalar("startedAt"),
+    scalar("openEnded"),
     scalar("startedByDeviceId"),
     Field::optional("lastIntent", Shape::Nullable(&INTENT)),
 ]);
@@ -40,6 +42,8 @@ pub(crate) const HISTORY: Shape = Shape::Fields(&[
     scalar("completedAt"),
     scalar("endedAt"),
     scalar("elapsedMs"),
+    scalar("startedAt"),
+    scalar("openEnded"),
 ]);
 pub(crate) const SENT_COMMAND: Shape = Shape::Fields(&[
     scalar("id"),
@@ -60,6 +64,7 @@ const COMMAND: Shape = Shape::Fields(&[
     Field::optional("phase", Shape::String),
     scalar("plannedDurationMs"),
     scalar("observedElapsedMs"),
+    scalar("openEnded"),
     scalar("occurredAt"),
     scalar("hlcWallMs"),
     scalar("hlcCounter"),

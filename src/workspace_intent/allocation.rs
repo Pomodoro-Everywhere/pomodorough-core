@@ -147,7 +147,7 @@ pub(super) fn command(
     let mut command = json!({"id": if apple {format!("command-{uuid}")} else {uuid.clone()},
     "deviceId": state.device_id, "deviceSequence": state.device_sequence,
     "timerId": timer_id, "type": kind.name(), "phase": phase,
-    "plannedDurationMs": if starting { &workspace["durationsMs"][phase] } else { &timer["plannedDurationMs"] },
+    "plannedDurationMs": if starting { json!(start_length(input, workspace, phase)?) } else { timer["plannedDurationMs"].clone() },
     "occurredAt": occurred, "hlcWallMs": state.hlc.wall_ms, "hlcCounter": state.hlc.counter,
         "observedElapsedMs": if starting { 0 } else {
             super::monotonic::elapsed(input, timer, observation)?.round() as i64
@@ -155,7 +155,26 @@ pub(super) fn command(
     if starting && phase == "focus" && !workspace["selectedTaskId"].is_null() {
         command["taskId"] = workspace["selectedTaskId"].clone();
     }
+    if starting && input.intent.start_options().open_ended {
+        if phase != "focus" {
+            return Err(invalid("only a focus can be open-ended"));
+        }
+        command["openEnded"] = json!(true);
+    }
     Ok(command)
+}
+
+/// The length the user asked for, or the setting of the phase. A break also
+/// grows with an open-ended focus that ran past its plan.
+fn start_length(input: &Input, workspace: &Value, phase: &str) -> Result<i64, CoreError> {
+    use crate::timer::{MAX_PLAN_MS, MIN_PLAN_MS, break_length};
+    if let Some(length) = input.intent.start_options().planned_duration_ms {
+        if !(MIN_PLAN_MS..=MAX_PLAN_MS).contains(&length) {
+            return Err(invalid("invalid start length"));
+        }
+        return Ok(length);
+    }
+    break_length::for_workspace(phase, workspace)
 }
 
 fn command_occurrence(input: &Input, state: &Allocation) -> Result<String, CoreError> {
@@ -190,9 +209,16 @@ fn timer_identity(input: &Input, timer: &Value, starting: bool) -> Result<String
     })
 }
 
+pub(super) fn elapsed_limit(timer: &Value) -> i64 {
+    crate::timer::elapsed_limit_ms(
+        timer["plannedDurationMs"].as_i64().unwrap(),
+        timer["openEnded"] == true,
+    )
+}
+
 pub(super) fn elapsed(timer: &Value, observed_at: &str) -> Result<i64, CoreError> {
     let elapsed = timer["elapsedAtAnchorMs"].as_i64().unwrap();
-    let duration = timer["plannedDurationMs"].as_i64().unwrap();
+    let limit = elapsed_limit(timer);
     let delta = if timer["status"] == "running" {
         let anchor = crate::timer::parse_time(timer["anchorAt"].as_str().unwrap())?;
         (crate::timer::parse_time(observed_at)? - anchor)
@@ -201,5 +227,5 @@ pub(super) fn elapsed(timer: &Value, observed_at: &str) -> Result<i64, CoreError
     } else {
         0
     };
-    Ok(elapsed.saturating_add(delta).clamp(0, duration))
+    Ok(elapsed.saturating_add(delta).clamp(0, limit))
 }

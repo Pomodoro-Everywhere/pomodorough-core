@@ -52,6 +52,10 @@ overlap only as a validated terminal pair ([workspace terminal contract](WORKSPA
 The [dial definition](DIAL.md) holds the dial geometry and brand colours that every
 client draws, and the script that writes them for each platform.
 
+The [open-ended focus contract](OPEN_ENDED_FOCUS.md) defines `openEnded` starts
+that count past their plan, the recorded session start, one-off start lengths,
+and `timer.breakLength.v1`.
+
 The [task rename contract](TASK_RENAME.md) defines the `rename` task operation
 and `task.carryHistory.v1`, which move finished history to a renamed task.
 
