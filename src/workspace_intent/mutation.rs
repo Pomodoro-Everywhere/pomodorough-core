@@ -308,27 +308,43 @@ impl Plan<'_> {
         )
     }
 
+    fn switches_current(&self) -> bool {
+        matches!(
+            self.input.intent,
+            Intent::SwitchCurrentTask { .. } | Intent::AddAndSwitchCurrentTask { .. }
+        )
+    }
+
+    fn should_retarget(
+        &self,
+        current: Option<&str>,
+        task_id: Option<&str>,
+        timer: &Value,
+        repeat: bool,
+    ) -> bool {
+        let focus = timer["phase"] == "focus"
+            && matches!(timer["status"].as_str(), Some("running" | "paused"));
+        if !focus || self.selects_next() {
+            return false;
+        }
+        let timer_differs = timer["taskId"].as_str() != task_id;
+        if self.switches_current() {
+            return timer_differs;
+        }
+        current != task_id
+            || repeat
+            || (self.input.compatibility == C::AndroidCoordinator && timer_differs)
+    }
+
     fn select(&mut self, task_id: Option<&str>, before: &Value) -> Result<(), CoreError> {
         admission::validate_selection_task(self.input, before, task_id)?;
         let current = before["selectedTaskId"].as_str();
-        let timer = &before["canonicalTimer"];
-        let focus = timer["phase"] == "focus"
-            && matches!(timer["status"].as_str(), Some("running" | "paused"));
-        let repair = (self.input.compatibility == C::AndroidCoordinator
-            || matches!(
-                self.input.intent,
-                Intent::SwitchCurrentTask { .. } | Intent::AddAndSwitchCurrentTask { .. }
-            ))
-            && focus
-            && timer["taskId"].as_str() != task_id;
-        let repeat = self.input.compatibility == C::DesktopStorage;
-        if current == task_id && !repair && !repeat {
-            return Ok(());
-        }
+        let legacy = !self.selects_next() && !self.switches_current();
+        let repeat = legacy && self.input.compatibility == C::DesktopStorage;
         if current != task_id || repeat {
             self.operation("selectedTaskOperations", json!({"taskId": task_id}))?;
         }
-        if !self.selects_next() && focus && (current != task_id || repair || repeat) {
+        if self.should_retarget(current, task_id, &before["canonicalTimer"], repeat) {
             self.command(before, CommandKind::Retarget, task_id)?;
         }
         Ok(())

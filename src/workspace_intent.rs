@@ -222,14 +222,14 @@ fn validate_intent_metadata(input: &Input, value: &Value) -> Result<(), CoreErro
         }
         return Ok(());
     }
-    if matches!(
-        input.intent,
-        Intent::SelectTask { .. }
-            | Intent::SelectNextTask { .. }
-            | Intent::SwitchCurrentTask { .. }
-    ) && value["intent"].get("taskId").is_none()
+    if let Some(kind) = match input.intent {
+        Intent::SelectTask { .. } => Some("selectTask"),
+        Intent::SelectNextTask { .. } => Some("selectNextTask"),
+        Intent::SwitchCurrentTask { .. } => Some("switchCurrentTask"),
+        _ => None,
+    } && value["intent"].get("taskId").is_none()
     {
-        return Err(invalid("selectTask requires explicit taskId or null"));
+        return Err(invalid(&format!("{kind} requires explicit taskId or null")));
     }
     if let Some(owner) = value.get("ownership") {
         if owner.get("ownerId").is_none() || owner.get("expectedOwnerId").is_none() {
