@@ -1,8 +1,7 @@
 //! Last-writer-wins completion flags for an account's active tasks.
 //! Keep reopens as tombstones so a delayed offline edit cannot resurrect a flag.
-use std::collections::{BTreeMap, BTreeSet};
-
-use crate::{CoreError, workspace_intent::validate_uuid};
+use super::edits::{Batch, SAFE_MAX, TaskEdit, invalid_timestamp, normalize_ids};
+use crate::CoreError;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -23,27 +22,26 @@ struct Edit {
     updated_at_ms: i64,
 }
 
-impl Edit {
-    fn normalize(&mut self, horizon: i64) -> Result<(), CoreError> {
-        self.task_id.make_ascii_lowercase();
-        self.edit_id.make_ascii_lowercase();
-        validate_uuid(&self.task_id, Some(b'8'))?;
-        validate_uuid(&self.edit_id, Some(b'4'))?;
-        if !(0..=horizon).contains(&self.updated_at_ms) || (self.updated_at_ms == 0 && !self.done) {
-            return Err(CoreError::InvalidInput(
-                "invalid completion timestamp".into(),
-            ));
-        }
-        Ok(())
+impl TaskEdit for Edit {
+    const KIND: &'static str = "completion";
+
+    fn task_id(&self) -> &str {
+        &self.task_id
     }
 
     fn key(&self) -> (i64, &str) {
         (self.updated_at_ms, &self.edit_id)
     }
-}
 
-const SAFE_MAX: i64 = 9_007_199_254_740_991;
-const CLOCK_SKEW_MS: i64 = 300_000;
+    fn normalize(&mut self) -> Result<(), CoreError> {
+        normalize_ids(&mut self.task_id, &mut self.edit_id)?;
+        let is_reopen_without_time = self.updated_at_ms == 0 && !self.done;
+        if !(0..=SAFE_MAX).contains(&self.updated_at_ms) || is_reopen_without_time {
+            return Err(invalid_timestamp::<Self>());
+        }
+        Ok(())
+    }
+}
 
 fn parse_request(raw: &str) -> Result<Request, CoreError> {
     let value = crate::strict_json::parse(raw)?;
@@ -54,82 +52,16 @@ fn parse_request(raw: &str) -> Result<Request, CoreError> {
     Ok(serde_json::from_value(value)?)
 }
 
-fn active_task_ids(task_ids: Vec<String>) -> Result<BTreeSet<String>, CoreError> {
-    let active: BTreeSet<String> = task_ids
-        .into_iter()
-        .map(|id| id.to_ascii_lowercase())
-        .collect();
-    for id in &active {
-        validate_uuid(id, Some(b'8'))?;
-    }
-    Ok(active)
-}
-
-fn load_stored_completions(completions: Vec<Edit>) -> Result<BTreeMap<String, Edit>, CoreError> {
-    let mut stored = BTreeMap::new();
-    for mut edit in completions {
-        // Clock rollback must not invalidate previously committed state.
-        edit.normalize(SAFE_MAX)?;
-        if stored.insert(edit.task_id.clone(), edit).is_some() {
-            return Err(CoreError::InvalidInput(
-                "duplicate stored completion".into(),
-            ));
-        }
-    }
-    Ok(stored)
-}
-
-fn apply_completion_change(
-    mut edit: Edit,
-    active: &BTreeSet<String>,
-    horizon: i64,
-    submitted: &mut BTreeSet<String>,
-    winners: &mut BTreeMap<String, Edit>,
-) -> Result<(), CoreError> {
-    edit.normalize(SAFE_MAX)?;
-    if !submitted.insert(edit.task_id.clone()) {
-        return Err(CoreError::InvalidInput(
-            "duplicate completion change".into(),
-        ));
-    }
-    let is_active = active.contains(&edit.task_id);
-    let previous = winners.get(&edit.task_id);
-    if previous == Some(&edit) {
-        return Ok(());
-    }
-    if is_active && previous.is_some_and(|existing| existing.edit_id == edit.edit_id) {
-        return Err(CoreError::InvalidInput(
-            "conflicting completion retry".into(),
-        ));
-    }
-    if edit.updated_at_ms > horizon {
-        return Err(CoreError::InvalidInput(
-            "invalid completion timestamp".into(),
-        ));
-    }
-    if !is_active || previous.is_some_and(|existing| edit.key() <= existing.key()) {
-        return Ok(());
-    }
-    winners.insert(edit.task_id.clone(), edit);
-    Ok(())
-}
-
 pub(crate) fn reduce_json(raw: &str) -> Result<String, CoreError> {
     let input = parse_request(raw)?;
-    if input.changes.len() > 256 || !(1..=SAFE_MAX).contains(&input.now_ms) {
-        return Err(CoreError::InvalidInput("invalid completion batch".into()));
+    let winners = Batch {
+        task_ids: input.task_ids,
+        stored: input.completions,
+        changes: input.changes,
+        now_ms: input.now_ms,
     }
-    let active = active_task_ids(input.task_ids)?;
-    let mut winners = load_stored_completions(input.completions)?;
-    let horizon = (input.now_ms + CLOCK_SKEW_MS).min(SAFE_MAX);
-    let mut submitted = BTreeSet::new();
-    for edit in input.changes {
-        apply_completion_change(edit, &active, horizon, &mut submitted, &mut winners)?;
-    }
-    winners.retain(|task_id, _| active.contains(task_id));
-    Ok(serde_json::to_string(
-        &winners.into_values().collect::<Vec<_>>(),
-    )?)
+    .merge()?;
+    Ok(serde_json::to_string(&winners)?)
 }
 
 #[cfg(test)]

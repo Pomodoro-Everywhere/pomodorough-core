@@ -6,7 +6,10 @@ use unicode_normalization::UnicodeNormalization;
 use crate::CoreError;
 
 pub(crate) mod completions;
+pub(crate) mod day_plan;
+mod edits;
 mod order;
+pub(crate) mod plans;
 
 pub(crate) use order::{TitleOrderKey, fold_title};
 
@@ -117,11 +120,16 @@ fn task_id(normalized_title: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(TASK_NAMESPACE);
     digest.update(normalized_title.as_bytes());
+    uuid_from_digest(&digest.finalize(), 8)
+}
+
+/// A UUID of the given version from the first 16 bytes of a SHA-256 digest.
+fn uuid_from_digest(digest: &[u8], version: u8) -> String {
     // Infallible: SHA-256 always yields 32 bytes, so [..16] is exactly 16 bytes.
-    let mut bytes: [u8; 16] = digest.finalize()[..16]
+    let mut bytes: [u8; 16] = digest[..16]
         .try_into()
         .expect("SHA-256 prefix is exactly 16 bytes");
-    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[6] = (bytes[6] & 0x0f) | (version << 4);
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex = bytes
         .iter()

@@ -259,6 +259,8 @@ fn dispatch_operation(operation: &str, input: &str) -> Result<String, CoreError>
         "projection.checkpointDelta.v1" => projection::delta::checkpoint_delta_json(input),
         "task.reduce.v1" => sync_projection::reduce_tasks_v1_json(input),
         "task.completions.v1" => task::completions::reduce_json(input),
+        "task.plans.v1" => task::plans::reduce_json(input),
+        "task.planDay.v1" => task::day_plan::plan_day_json(input),
         "task.identity.v1" => task::identity_json(input),
         "start.parse.v1" => start_text::parse_json(input),
         "task.carryHistory.v1" => history_carry::carry_history_json(input),

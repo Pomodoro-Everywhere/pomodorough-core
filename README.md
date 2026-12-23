@@ -97,3 +97,9 @@ Local completion migration uses timestamp zero only for completed tasks.
 An explicit reopen is retained even when the task has no prior completion.
 The greatest (timestamp, lowercase edit UUID) wins per active task. Output is
 an array ordered by task UUID. Future edits beyond five minutes fail the batch.
+
+### Day plan
+
+`task.plans.v1` merges which day each task is planned for, its place in that day and
+its estimate, by the same rules as task completions. `task.planDay.v1` applies one user
+action and returns the lists every client shows. See [`DAY_PLAN.md`](DAY_PLAN.md).

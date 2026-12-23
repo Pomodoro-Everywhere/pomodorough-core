@@ -1,7 +1,7 @@
 //! Balanced integration test shard 3 of 4.
 //!
-//! Splitting the 116 integration modules across 4 binaries lets rustc run
-//! frontends in parallel across CPU cores while avoiding 116 redundant links.
+//! Splitting the 118 integration modules across 4 binaries lets rustc run
+//! frontends in parallel across CPU cores while avoiding 118 redundant links.
 
 mod bootstrap_workspace;
 mod break_length;
