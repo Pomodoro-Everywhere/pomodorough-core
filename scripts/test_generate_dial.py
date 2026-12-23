@@ -99,15 +99,40 @@ class GeneratorTest(unittest.TestCase):
         self.assertEqual(module["LIGHT_MOON"][0], ("M", (1, -4)))
         self.assertEqual(module["LIGHT_MOON"][-1], ("Z", ()))
 
-    def test_bad_specs_are_refused(self):
-        uneven = copy.deepcopy(SPEC)
-        del uneven["themes"]["dusk"]["ring"]
-        short = copy.deepcopy(SPEC)
-        short["light"]["moon"] = "M 1 C 2 3 Z"
-        newer = copy.deepcopy(SPEC) | {"version": 2}
-        for spec in (uneven, short, newer):
-            with self.assertRaises(dial.SpecError):
-                dial.generate("desktop", json.dumps(spec).encode())
+    def assert_refused(self, section, name, value):
+        spec = copy.deepcopy(SPEC)
+        spec[section][name] = value
+        for client in dial.CLIENTS:
+            with self.subTest(client=client, section=section, name=name, value=value):
+                with self.assertRaises(dial.SpecError):
+                    dial.generate(client, json.dumps(spec).encode())
+
+    def test_bad_versions_paths_colors_and_numbers_are_refused(self):
+        with self.assertRaises(dial.SpecError):
+            dial.generate("desktop", json.dumps(SPEC | {"version": 2}).encode())
+        for path in ("M 1 C 2 3 Z", "M .5 -.5 Z", "M 1 2 L 3 4 Z", "1 2 Z", ""):
+            self.assert_refused("light", "moon", path)
+        for color in ("#zzzzzz", "#FFFFFF", "#fff", "M 1 2 Z", 3):
+            self.assert_refused("brand", "platform", color)
+        for value in (math.nan, math.inf, 2**53, True, None, {}):
+            self.assert_refused("ring", "radius", value)
+        self.assert_refused("land", "summit", [[89, 53], [94, 2**53]])
+        self.assert_refused("transition", "twilightSky", [[0, "#164b84"], [1, "#zzzzzz"]])
+
+    def test_themes_keep_the_same_fields_and_kinds(self):
+        dusk = SPEC["themes"]["dusk"]
+        missing = {name: value for name, value in dusk.items() if name != "ring"}
+        reordered = dict(reversed(dusk.items()))
+        fewer_stops = dusk | {"sky": dusk["sky"][:2]}
+        for theme in (missing, reordered, fewer_stops, dusk | {"snowOpacity": "#ffffff"}, dusk | {"snowOpacity": math.nan}):
+            self.assert_refused("themes", "dusk", theme)
+
+    def test_a_theme_holds_no_path_even_when_every_theme_does(self):
+        spec = copy.deepcopy(SPEC)
+        for theme in spec["themes"].values():
+            theme["ring"] = "M 1 2 Z"
+        with self.assertRaises(dial.SpecError):
+            dial.generate("web-css", json.dumps(spec).encode())
 
     def test_check_mode_reports_a_stale_file(self):
         script = Path(dial.__file__)
