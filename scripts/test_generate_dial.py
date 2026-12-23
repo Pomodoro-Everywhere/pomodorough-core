@@ -110,7 +110,7 @@ class GeneratorTest(unittest.TestCase):
     def test_bad_versions_paths_colors_and_numbers_are_refused(self):
         with self.assertRaises(dial.SpecError):
             dial.generate("desktop", json.dumps(SPEC | {"version": 2}).encode())
-        for path in ("M 1 C 2 3 Z", "M .5 -.5 Z", "M 1 2 L 3 4 Z", "1 2 Z", ""):
+        for path in ("M 1 C 2 3 Z", "M .5 -.5 Z", "M 1 2 L 3 4 Z", "1 2 Z", "M 9007199254740992 0 Z", ""):
             self.assert_refused("light", "moon", path)
         for color in ("#zzzzzz", "#FFFFFF", "#fff", "M 1 2 Z", 3):
             self.assert_refused("brand", "platform", color)

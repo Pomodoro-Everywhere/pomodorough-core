@@ -51,7 +51,7 @@ def outline(text: str) -> list[tuple[str, list[float]]]:
     for token in text.split():
         if token in VERB_LENGTHS:
             segments.append((token, []))
-        elif not segments or not COORDINATE.fullmatch(token):
+        elif not segments or not COORDINATE.fullmatch(token) or not is_number(float(token)):
             raise SpecError(f"neither a color nor a path: {text}")
         else:
             segments[-1][1].append(float(token))
