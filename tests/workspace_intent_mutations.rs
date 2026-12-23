@@ -864,3 +864,124 @@ fn adding_a_task_can_target_the_current_or_next_focus() {
         }
     }
 }
+
+#[test]
+fn switch_current_task_skips_redundant_retarget_when_focus_already_matches() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/workspace-intent-v1.json")).unwrap();
+    let alpha = task("Alpha");
+    let beta = task("Beta");
+    for profile in [
+        "appleWorkspace",
+        "androidCoordinator",
+        "desktopStorage",
+        "pwaStorage",
+    ] {
+        for intent in [
+            json!({"kind": "switchCurrentTask", "taskId": alpha["id"]}),
+            json!({"kind": "addAndSwitchCurrentTask", "title": "Alpha"}),
+        ] {
+            let mut input = request(profile, intent);
+            input["workspace"]["base"]["tasks"] = json!([alpha, beta]);
+            input["workspace"]["base"]["selectedTaskId"] = beta["id"].clone();
+            input["workspace"]["base"]["canonicalTimer"] = fixture["timer"].clone();
+            input["workspace"]["base"]["canonicalTimer"]["taskId"] = alpha["id"].clone();
+            let output = plan(&input);
+            assert_eq!(output["projection"]["selectedTaskId"], alpha["id"]);
+            assert_eq!(
+                output["operations"]["selectedTaskOperations"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(output["operations"]["commands"], json!([]));
+        }
+        let mut unassign = request(
+            profile,
+            json!({"kind": "switchCurrentTask", "taskId": null}),
+        );
+        unassign["workspace"]["base"]["tasks"] = json!([alpha]);
+        unassign["workspace"]["base"]["selectedTaskId"] = alpha["id"].clone();
+        unassign["workspace"]["base"]["canonicalTimer"] = fixture["timer"].clone();
+        let output = plan(&unassign);
+        assert_eq!(output["projection"]["selectedTaskId"], Value::Null);
+        assert_eq!(output["operations"]["commands"], json!([]));
+        unassign["workspace"]["base"]["canonicalTimer"]["taskId"] = alpha["id"].clone();
+        let retargeted = plan(&unassign);
+        assert_eq!(retargeted["operations"]["commands"][0]["type"], "retarget");
+        assert_eq!(
+            retargeted["projection"]["canonicalTimer"]["taskId"],
+            Value::Null
+        );
+
+        let mut recreate = request(
+            profile,
+            json!({"kind": "addAndSwitchCurrentTask", "title": "Alpha"}),
+        );
+        recreate["workspace"]["base"]["tasks"] = json!([beta]);
+        recreate["workspace"]["base"]["selectedTaskId"] = beta["id"].clone();
+        recreate["workspace"]["base"]["canonicalTimer"] = fixture["timer"].clone();
+        recreate["workspace"]["base"]["canonicalTimer"]["taskId"] = alpha["id"].clone();
+        let recreated = plan(&recreate);
+        assert_eq!(recreated["projection"]["selectedTaskId"], alpha["id"]);
+        assert_eq!(recreated["operations"]["commands"], json!([]));
+    }
+}
+
+#[test]
+fn explicit_focus_intents_never_retarget_breaks_and_are_idempotent_across_profiles() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/workspace-intent-v1.json")).unwrap();
+    let alpha = task("Alpha");
+    for profile in [
+        "appleWorkspace",
+        "androidCoordinator",
+        "desktopStorage",
+        "pwaStorage",
+    ] {
+        for phase in ["short_break", "long_break"] {
+            for intent in [
+                json!({"kind": "selectNextTask", "taskId": alpha["id"]}),
+                json!({"kind": "switchCurrentTask", "taskId": alpha["id"]}),
+                json!({"kind": "addAndSelectNextTask", "title": "Review"}),
+                json!({"kind": "addAndSwitchCurrentTask", "title": "Review"}),
+            ] {
+                let mut input = request(profile, intent);
+                input["workspace"]["base"]["tasks"] = json!([alpha]);
+                input["workspace"]["base"]["canonicalTimer"] = fixture["timer"].clone();
+                input["workspace"]["base"]["canonicalTimer"]["phase"] = json!(phase);
+                let output = plan(&input);
+                assert_eq!(output["operations"]["commands"], json!([]));
+            }
+        }
+        let mut next_noop = request(
+            profile,
+            json!({"kind": "selectNextTask", "taskId": alpha["id"]}),
+        );
+        next_noop["workspace"]["base"]["tasks"] = json!([alpha]);
+        next_noop["workspace"]["base"]["selectedTaskId"] = alpha["id"].clone();
+        next_noop["workspace"]["base"]["canonicalTimer"] = fixture["timer"].clone();
+        assert_eq!(plan(&next_noop)["outcome"], "noop");
+
+        let mut switch_noop = request(
+            profile,
+            json!({"kind": "switchCurrentTask", "taskId": alpha["id"]}),
+        );
+        switch_noop["workspace"]["base"]["tasks"] = json!([alpha]);
+        switch_noop["workspace"]["base"]["selectedTaskId"] = alpha["id"].clone();
+        switch_noop["workspace"]["base"]["canonicalTimer"] = fixture["timer"].clone();
+        switch_noop["workspace"]["base"]["canonicalTimer"]["taskId"] = alpha["id"].clone();
+        assert_eq!(plan(&switch_noop)["outcome"], "noop");
+    }
+    for kind in ["selectNextTask", "switchCurrentTask"] {
+        let input = request("pwaStorage", json!({"kind": kind}));
+        let error = dispatch_json("workspace.intent.v1", &input.to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("{kind} requires explicit taskId or null")),
+            "{error}"
+        );
+    }
+}
