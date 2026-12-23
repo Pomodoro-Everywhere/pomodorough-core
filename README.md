@@ -49,6 +49,9 @@ and completion-state composition. Reconciliation v1 and v2 retain strict overlap
 rejection. Since 0.56.0, `projection.apply.v2` and `timer.reduce.v1` accept an
 overlap only as a validated terminal pair ([workspace terminal contract](WORKSPACE_TERMINAL.md)).
 
+The [dial definition](DIAL.md) holds the dial geometry and brand colours that every
+client draws, and the script that writes them for each platform.
+
 The [task rename contract](TASK_RENAME.md) defines the `rename` task operation
 and `task.carryHistory.v1`, which move finished history to a renamed task.
 
