@@ -144,6 +144,35 @@ fn durable_original_finish_survives_remote_provenance_change_and_canonical_clear
     );
 }
 
+/// A row says `openEnded` only when it is true, and a peer may still write the
+/// false one out.
+#[test]
+fn a_written_out_false_is_the_same_session_as_a_missing_open_ended() {
+    let cycle = cycle();
+    let finish = &cycle["finish"]["completeReturn"];
+    let mut read = cycle["read"]["input"].clone();
+    read["lifecycle"] = finish["lifecycle"].clone();
+    read["source"]["value"]["base"]["history"] = finish["projection"]["history"].clone();
+    read["source"]["value"]["base"]["canonicalTimer"] = Value::Null;
+    for queue in ["local", "neverSent"] {
+        read["source"]["value"][queue]["commands"] = json!([]);
+    }
+    read["source"]["value"]["displayContext"]["projectionPending"]["commands"] = json!([]);
+    let with = |open: bool| {
+        let mut read = read.clone();
+        let rows = &mut read["source"]["value"]["base"]["history"];
+        for row in rows.as_array_mut().unwrap() {
+            if row["phase"] == "focus" {
+                row["openEnded"] = json!(open);
+            }
+        }
+        dispatch_json("workspace.readModel.v1", &read.to_string()).map_err(|e| e.to_string())
+    };
+    with(false).unwrap();
+    let error = with(true).unwrap_err();
+    assert!(error.contains("differs from original Finish"), "{error}");
+}
+
 #[test]
 fn an_invented_marker_cannot_suppress_an_obligation_before_owner_admission() {
     let cycle = cycle();

@@ -4,7 +4,6 @@
 //! Enter, so a line that means nothing useful is an answer with a reason, not an
 //! error. Errors are left for malformed requests.
 use serde::{Deserialize, Serialize};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::CoreError;
 use crate::strict_json::shape::{Field, Shape};
@@ -97,8 +96,7 @@ impl Answer {
 pub(crate) fn parse_json(raw: &str) -> Result<String, CoreError> {
     let input: Request = crate::strict_json::decode_record(raw, &REQUEST)?;
     known_tasks::validate(&input.tasks, input.selected_task_id.as_deref())?;
-    // Titles are stored in NFC, so the text has to be compared in NFC.
-    let text = known_tasks::single_spaced(&input.text.nfc().collect::<String>());
+    let text = known_tasks::cleaned(&input.text);
     Ok(serde_json::to_string(&answer(&input, &text))?)
 }
 

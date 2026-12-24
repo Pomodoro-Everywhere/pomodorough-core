@@ -86,6 +86,30 @@ fn only_the_newest_focus_that_had_no_break_counts() {
 }
 
 #[test]
+fn equal_end_times_do_not_depend_on_the_order_of_the_rows() {
+    let at = "2026-07-15T10:00:00Z";
+    let mut long = focus(at, 25, 50);
+    (long["id"], long["timerId"]) = (json!("a"), json!("a"));
+    let mut plain = focus(at, 25, 25);
+    (plain["id"], plain["timerId"]) = (json!("b"), json!("b"));
+    let rows = [long, plain];
+    let reversed = [rows[1].clone(), rows[0].clone()];
+    assert_eq!(
+        minutes("short_break", &rows),
+        minutes("short_break", &reversed)
+    );
+}
+
+#[test]
+fn a_cancelled_break_counts_when_it_ended() {
+    let long = focus("2026-07-15T10:00:00Z", 25, 50);
+    let earlier = json!({"id": "rest", "timerId": "rest", "phase": "short_break",
+        "status": "cancelled", "plannedDurationMs": 5 * MINUTE_MS, "elapsedMs": MINUTE_MS,
+        "endedAt": "2026-07-15T09:00:00Z", "completedAt": "2026-07-15T11:00:00Z"});
+    assert_eq!(minutes("short_break", &[long, earlier]), 10.0);
+}
+
+#[test]
 fn invalid_requests_are_rejected() {
     let valid = request("short_break", &[]);
     for (key, value) in [

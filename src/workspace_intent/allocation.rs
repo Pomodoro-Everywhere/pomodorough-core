@@ -30,6 +30,21 @@ pub(super) fn validate(input: &Input) -> Result<(), CoreError> {
     if let Some(uuid) = &input.identities.timer_uuid {
         validate_uuid(uuid, Some(b'4'))?;
     }
+    validate_start_options(input)
+}
+
+/// Checked before the timer is, so that a wrong option is the same error with
+/// and without a session under way.
+fn validate_start_options(input: &Input) -> Result<(), CoreError> {
+    use crate::timer::{MAX_PLAN_MS, MIN_PLAN_MS};
+    let options = input.intent.start_options();
+    let fits = |length| (MIN_PLAN_MS..=MAX_PLAN_MS).contains(&length);
+    if !options.planned_duration_ms.is_none_or(fits) {
+        return Err(invalid("invalid start length"));
+    }
+    if options.open_ended && input.selection.phase.name() != "focus" {
+        return Err(invalid("only a focus can be open-ended"));
+    }
     Ok(())
 }
 
@@ -156,9 +171,6 @@ pub(super) fn command(
         command["taskId"] = workspace["selectedTaskId"].clone();
     }
     if starting && input.intent.start_options().open_ended {
-        if phase != "focus" {
-            return Err(invalid("only a focus can be open-ended"));
-        }
         command["openEnded"] = json!(true);
     }
     Ok(command)
@@ -167,14 +179,10 @@ pub(super) fn command(
 /// The length the user asked for, or the setting of the phase. A break also
 /// grows with an open-ended focus that ran past its plan.
 fn start_length(input: &Input, workspace: &Value, phase: &str) -> Result<i64, CoreError> {
-    use crate::timer::{MAX_PLAN_MS, MIN_PLAN_MS, break_length};
-    if let Some(length) = input.intent.start_options().planned_duration_ms {
-        if !(MIN_PLAN_MS..=MAX_PLAN_MS).contains(&length) {
-            return Err(invalid("invalid start length"));
-        }
-        return Ok(length);
+    match input.intent.start_options().planned_duration_ms {
+        Some(length) => Ok(length),
+        None => crate::timer::break_length::for_workspace(phase, workspace),
     }
-    break_length::for_workspace(phase, workspace)
 }
 
 fn command_occurrence(input: &Input, state: &Allocation) -> Result<String, CoreError> {

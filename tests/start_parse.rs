@@ -138,6 +138,47 @@ fn quotes_make_any_text_a_title() {
 }
 
 #[test]
+fn a_title_that_is_itself_in_quotes_can_be_named() {
+    for (text, expected) in [
+        ("\"Dune\"", "\"Dune\""),
+        ("50 \"dune\"", "50 \"Dune\""),
+        ("flow \"dune\"", "flow \"Dune\""),
+        ("\"tax\"", "new tax"),
+    ] {
+        let mut input = request(text);
+        input["tasks"][0] = task("\"Dune\"", false);
+        let answer = call(&input).unwrap();
+        let title = expected.trim_start_matches(['5', '0', ' ']);
+        let title = title.trim_start_matches("flow ").trim_start_matches("new ");
+        assert_eq!(answer["task"]["title"], title, "{text}");
+        assert_eq!(answer["task"]["isNew"], expected.starts_with("new"));
+        assert_eq!(answer["task"]["taskId"], id(title), "{text}");
+    }
+    let mut input = request("+ \"dune\"");
+    input["tasks"][0] = task("\"Dune\"", false);
+    assert_eq!(call(&input).unwrap()["task"]["title"], "\"Dune\"");
+}
+
+/// A pasted line can carry characters nobody sees. Titles never keep them at
+/// their ends, so they must not hide a command, a length or a task either.
+#[test]
+fn invisible_characters_around_words_do_not_matter() {
+    for (text, expected) in [
+        ("\u{200B}taxes\u{FEFF}", "Taxes"),
+        ("50\u{200B} \u{2060}taxes", "50 Taxes"),
+        ("\u{FEFF}flow taxes", "flow Taxes"),
+        ("\"\u{200B}50 cent\u{200B}\"", "50 Cent"),
+    ] {
+        assert_eq!(focus(text), expected, "{text:?}");
+    }
+    let mut input = request("\u{200B}pause");
+    input["timerStatus"] = json!("running");
+    assert_eq!(call(&input).unwrap()["action"], "pause");
+    assert_eq!(parse("\u{FEFF}+ taxes")["task"]["title"], "Taxes");
+    assert_eq!(parse("+\u{200B} taxes")["task"]["title"], "Taxes");
+}
+
+#[test]
 fn an_existing_task_comes_before_a_new_one() {
     for (text, expected) in [
         ("50 cent", "50 Cent"),
@@ -295,9 +336,9 @@ fn text_that_cannot_be_a_title_is_an_answer() {
     for text in ["", "   ", "\n\t"] {
         assert_eq!(parse(text)["reason"], "empty", "{text:?}");
     }
-    for text in ["\u{200B}", "50 \u{200B}", "+ \u{200B}"] {
-        assert_eq!(parse(text)["reason"], "invalidTitle", "{text:?}");
-    }
+    assert_eq!(parse("\u{200B}")["reason"], "empty");
+    assert_eq!(parse("+ \u{200B}")["reason"], "missingTitle");
+    assert_eq!(focus("50 \u{200B}"), "50 Taxes");
     assert_eq!(parse(&"é".repeat(256))["action"], "startFocus");
     assert_eq!(parse(&"é".repeat(257))["reason"], "invalidTitle");
     // The parts of é typed separately are the same title.
@@ -331,4 +372,7 @@ fn malformed_requests_fail() {
     let mut input = request("taxes");
     input["locale"] = json!("en");
     assert!(call(&input).is_err());
+    let mut input = request("taxes");
+    input["tasks"][1]["id"] = input["tasks"][0]["id"].clone();
+    assert!(call(&input).is_err(), "two tasks with one ID");
 }

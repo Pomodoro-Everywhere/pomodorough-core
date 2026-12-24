@@ -235,6 +235,39 @@ fn the_order_of_the_rows_does_not_change_the_picture() {
 }
 
 #[test]
+fn sessions_that_end_in_one_millisecond_keep_their_order() {
+    let ending = |id: u8, fraction: &str| {
+        let mut row = row(id, "focus", "15T09:00", "15T09:25", 25);
+        row["completedAt"] = json!(format!("2026-07-15T09:25:00.{fraction}Z"));
+        row
+    };
+    let picture = day(&[ending(1, "0009"), ending(2, "0001")]);
+    let ended: Vec<_> = (0..2)
+        .map(|peak| picture["peaks"][peak]["endedAt"].clone())
+        .collect();
+    assert_eq!(
+        ended,
+        ["2026-07-15T09:25:00.0001Z", "2026-07-15T09:25:00.0009Z"]
+    );
+}
+
+#[test]
+fn a_cancelled_break_is_drawn_where_it_ended() {
+    let focus = [
+        row(1, "focus", "15T09:00", "15T09:25", 25),
+        row(2, "focus", "15T09:30", "15T09:55", 25),
+    ];
+    let pause = ended(
+        row(3, "short_break", "15T09:25", "15T09:30", 5),
+        "cancelled",
+    );
+    let mut both = pause.clone();
+    both["completedAt"] = json!("2026-07-15T12:00:00Z");
+    let picture = |pause: Value| day(&[focus[0].clone(), focus[1].clone(), pause]);
+    assert_eq!(picture(both), picture(pause));
+}
+
+#[test]
 fn days_with_a_clock_change_are_days_and_months_are_spans() {
     let short_day = ("2026-03-29T00:00:00Z", "2026-03-29T22:00:00Z");
     let long_day = ("2026-10-25T00:00:00Z", "2026-10-26T02:00:00Z");

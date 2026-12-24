@@ -264,18 +264,91 @@ fn a_renamed_task_keeps_its_plan_unless_the_new_name_has_one() {
     old["estimate"] = json!(2);
     let rename = json!({"type": "rename", "taskId": id('z'), "newTaskId": id('a')});
     let answer = call(&change(&board(&[old.clone()]), rename.clone())).unwrap();
-    assert_eq!(names(&answer["edits"]), "a");
+    assert_eq!(names(&answer["edits"]), "az");
     assert_eq!(
         (&answer["edits"][0]["rank"], &answer["edits"][0]["estimate"]),
         (&json!(4), &json!(2))
     );
     assert_eq!(names(&answer["today"]), "a");
+    assert_cleared(&answer["edits"][1]);
 
     let taken = board(&[plan('a', YESTERDAY, 1), old]);
     let answer = call(&change(&taken, rename.clone())).unwrap();
-    assert_eq!(answer["edits"], json!([]));
+    assert_eq!(names(&answer["edits"]), "z");
+    assert_cleared(&answer["edits"][0]);
+    assert_eq!(answer["plans"][0], taken["plans"][0]);
     let unplanned = call(&change(&board(&[]), rename)).unwrap();
     assert_eq!(unplanned["edits"], json!([]));
+}
+
+fn assert_cleared(plan: &Value) {
+    assert_eq!(
+        (&plan["day"], &plan["rank"], &plan["estimate"]),
+        (&Value::Null, &json!(0), &Value::Null)
+    );
+}
+
+fn rename(from: char, to: char) -> Value {
+    json!({"type": "rename", "taskId": id(from), "newTaskId": id(to)})
+}
+
+/// The board with the plans of the answer, where task `from` is now `to`.
+fn renamed(input: &Value, answer: &Value, from: char, to: char) -> Value {
+    let mut input = input.clone();
+    input["plans"] = answer["plans"].clone();
+    for task in input["tasks"].as_array_mut().unwrap() {
+        if task["id"] == id(from) {
+            task["id"] = json!(id(to));
+        }
+    }
+    input
+}
+
+#[test]
+fn a_task_renamed_back_has_its_latest_plan() {
+    let mut old = plan('a', TODAY, 4);
+    old["estimate"] = json!(2);
+    let input = board(&[old]);
+    let there = renamed(&input, &json!({"plans": input["plans"]}), 'a', 'z');
+    let answer = call(&change(&there, rename('a', 'z'))).unwrap();
+    let there = renamed(&there, &answer, 'z', 'z');
+    let estimate = json!({"type": "estimate", "taskId": id('z'), "estimate": 7});
+    let answer = call(&change(&there, estimate)).unwrap();
+    let back = renamed(&there, &answer, 'z', 'a');
+    let answer = call(&change(&back, rename('z', 'a'))).unwrap();
+    assert_eq!(
+        answer["today"],
+        json!([{"taskId": id('a'), "estimate": 7, "carried": false}])
+    );
+}
+
+#[test]
+fn a_rename_that_keeps_the_id_keeps_the_plan() {
+    let input = board(&[plan('a', TODAY, 4)]);
+    let mut same = rename('a', 'a');
+    same["newTaskId"] = json!(id('a').to_uppercase());
+    let answer = call(&change(&input, same)).unwrap();
+    assert_eq!(answer["edits"], json!([]));
+    assert_eq!(answer["plans"], input["plans"]);
+}
+
+/// The merge compares edits with its own clock, so a device may be behind.
+#[test]
+fn an_edit_from_a_slow_clock_is_merged_at_the_time_of_the_server() {
+    let ahead = NOW + 240_000;
+    let mut input = board(&[plan('a', TODAY, 0)]);
+    input["plans"][0]["updatedAtMs"] = json!(ahead);
+    let mut slow = change(&input, json!({"type": "unplan", "taskId": id('a')}));
+    slow["change"]["nowMs"] = json!(NOW - 3_600_000);
+    let answer = call(&slow).unwrap();
+    assert_eq!(answer["edits"][0]["updatedAtMs"], ahead + 1);
+    let merge = json!({"taskIds": [id('a')], "plans": input["plans"],
+        "changes": answer["edits"], "nowMs": NOW});
+    let merged = dispatch_json("task.plans.v1", &merge.to_string()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&merged).unwrap(),
+        answer["plans"]
+    );
 }
 
 #[test]
@@ -341,6 +414,11 @@ fn rejects_changes_that_name_nothing_or_fit_nowhere() {
     ] {
         let mut input = put(&input, 'b', "last", None);
         *input.pointer_mut(path).unwrap() = value;
+        cases.push(input);
+    }
+    for twin in [id('b'), id('b').to_uppercase()] {
+        let mut input = input.clone();
+        input["tasks"][0]["id"] = json!(twin);
         cases.push(input);
     }
     for input in cases {

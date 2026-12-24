@@ -1,8 +1,10 @@
 //! Which of the user's tasks a typed title names.
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
 
 use crate::CoreError;
-use crate::task::fold_title;
+use crate::task::{fold_title, normalize_title};
 use crate::workspace_intent::validate_uuid;
 
 const MAX_SUGGESTIONS: usize = 8;
@@ -27,7 +29,13 @@ pub(super) fn validate(tasks: &[KnownTask], selected: Option<&str>) -> Result<()
         .iter()
         .map(|task| task.id.as_str())
         .chain(selected)
-        .try_for_each(|id| validate_uuid(id, Some(b'8')))
+        .try_for_each(|id| validate_uuid(id, Some(b'8')))?;
+    let mut listed = BTreeSet::new();
+    if tasks.iter().all(|task| listed.insert(task.id.as_str())) {
+        Ok(())
+    } else {
+        Err(CoreError::InvalidInput("duplicate start task".into()))
+    }
 }
 
 pub(super) fn with_id<'a>(tasks: &'a [KnownTask], id: Option<&str>) -> Option<&'a KnownTask> {
@@ -82,9 +90,15 @@ fn open_tasks(tasks: &[KnownTask]) -> impl Iterator<Item = (&KnownTask, String)>
 }
 
 fn comparable(title: &str) -> String {
-    fold_title(&single_spaced(title))
+    fold_title(&cleaned(title))
 }
 
-pub(super) fn single_spaced(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Words with one space between them, each without the invisible characters that
+/// pasted text has around it. Titles are stored in NFC, so this is NFC too.
+pub(super) fn cleaned(text: &str) -> String {
+    text.split_whitespace()
+        .map(normalize_title)
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }

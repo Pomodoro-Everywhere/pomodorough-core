@@ -1186,6 +1186,114 @@
       }
     },
     {
+      "name": "a renamed task takes its plan to its new ID",
+      "operation": "task.planDay.v1",
+      "input": {
+        "today": "2026-12-23",
+        "tasks": [
+          {
+            "id": "195bf367-ce30-8562-a566-c7d576060e49",
+            "done": false
+          },
+          {
+            "id": "36de63e9-1bc3-8f38-9d4c-db18ca594f7a",
+            "done": false
+          },
+          {
+            "id": "daca963d-0720-8c41-8158-956427e47e59",
+            "done": true
+          }
+        ],
+        "plans": [
+          {
+            "day": "2026-12-23",
+            "editId": "01a0219e-0800-4101-8000-000000000003",
+            "estimate": 4,
+            "rank": 1048576,
+            "taskId": "167a0fe5-9ab6-86f6-9c82-7b695782770d",
+            "updatedAtMs": 1800000000003
+          },
+          {
+            "day": "2026-12-22",
+            "editId": "01a0219e-0800-4101-8000-000000000002",
+            "estimate": null,
+            "rank": 0,
+            "taskId": "195bf367-ce30-8562-a566-c7d576060e49",
+            "updatedAtMs": 1800000000002
+          }
+        ],
+        "change": {
+          "changeId": "01a0219e-0800-4101-8000-000000000012",
+          "nowMs": 1800000200000,
+          "action": {
+            "type": "rename",
+            "taskId": "167a0fe5-9ab6-86f6-9c82-7b695782770d",
+            "newTaskId": "36de63e9-1bc3-8f38-9d4c-db18ca594f7a"
+          }
+        }
+      },
+      "output": {
+        "schemaVersion": 1,
+        "today": [
+          {
+            "taskId": "195bf367-ce30-8562-a566-c7d576060e49",
+            "estimate": null,
+            "carried": true
+          },
+          {
+            "taskId": "36de63e9-1bc3-8f38-9d4c-db18ca594f7a",
+            "estimate": 4,
+            "carried": false
+          }
+        ],
+        "later": [],
+        "plans": [
+          {
+            "taskId": "167a0fe5-9ab6-86f6-9c82-7b695782770d",
+            "day": null,
+            "rank": 0,
+            "estimate": null,
+            "editId": "dc024737-d583-4556-90a5-e34da203d7fd",
+            "updatedAtMs": 1800000200000
+          },
+          {
+            "taskId": "195bf367-ce30-8562-a566-c7d576060e49",
+            "day": "2026-12-22",
+            "rank": 0,
+            "estimate": null,
+            "editId": "01a0219e-0800-4101-8000-000000000002",
+            "updatedAtMs": 1800000000002
+          },
+          {
+            "taskId": "36de63e9-1bc3-8f38-9d4c-db18ca594f7a",
+            "day": "2026-12-23",
+            "rank": 1048576,
+            "estimate": 4,
+            "editId": "2d9f28eb-c714-429a-ade0-5dc4760c2cc7",
+            "updatedAtMs": 1800000200000
+          }
+        ],
+        "edits": [
+          {
+            "taskId": "167a0fe5-9ab6-86f6-9c82-7b695782770d",
+            "day": null,
+            "rank": 0,
+            "estimate": null,
+            "editId": "dc024737-d583-4556-90a5-e34da203d7fd",
+            "updatedAtMs": 1800000200000
+          },
+          {
+            "taskId": "36de63e9-1bc3-8f38-9d4c-db18ca594f7a",
+            "day": "2026-12-23",
+            "rank": 1048576,
+            "estimate": 4,
+            "editId": "2d9f28eb-c714-429a-ade0-5dc4760c2cc7",
+            "updatedAtMs": 1800000200000
+          }
+        ]
+      }
+    },
+    {
       "name": "an unknown action is refused",
       "operation": "task.planDay.v1",
       "input": {

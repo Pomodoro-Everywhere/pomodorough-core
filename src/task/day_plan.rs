@@ -3,7 +3,7 @@
 //! Every client shows the same two lists and queues the same edits. The action
 //! itself never leaves the device: only the edits do, and `task.plans.v1`
 //! merges them.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -72,8 +72,12 @@ impl Board {
         plans: Vec<Plan>,
     ) -> Result<Self, CoreError> {
         validate_day(&today)?;
+        let mut listed = BTreeSet::new();
         for task in &mut tasks {
             task.id = task_id(&task.id)?;
+            if !listed.insert(task.id.clone()) {
+                return Err(invalid("duplicate plan task"));
+            }
         }
         Ok(Self {
             today,
@@ -130,18 +134,24 @@ impl Board {
         Ok(())
     }
 
-    /// A rename gives the task a new ID, so its plan has to follow it. A task
-    /// that already has a plan keeps its own.
+    /// A rename gives the task a new ID, so its plan moves to that ID. A task
+    /// that has a day or an estimate keeps its own. Nothing stays behind: a task
+    /// that gets the old name later must not find an old plan there.
     fn rename(&mut self, change: &Change, from: &str, to: &str) -> Result<(), CoreError> {
         let mut renamed = self.plan_of(to)?;
-        let Some(old) = self.plans.get(&task_id(from)?) else {
+        let Some(mut old) = self.plans.get(&task_id(from)?).cloned() else {
             return Ok(());
         };
+        if old.task_id == renamed.task_id {
+            return Ok(());
+        }
         if renamed.day.is_none() && renamed.estimate.is_none() {
             (renamed.day, renamed.rank) = (old.day.clone(), old.rank);
             renamed.estimate = old.estimate;
         }
-        self.edit(change, renamed)
+        (old.day, old.rank, old.estimate) = (None, 0, None);
+        self.edit(change, renamed)?;
+        self.edit(change, old)
     }
 
     /// Takes over the plan a client kept for itself before plans were shared.

@@ -57,13 +57,14 @@ client reopens it before it starts or plans it.
 `matches` lists at most eight open tasks to offer below the field: titles that start
 with the typed title, then titles with a later word that does.
 
-`reason` is `empty`, `missingTitle` (a `+` alone), `invalidTitle` (longer than 512 bytes
-or nothing printable), `timerActive` or `noActiveTimer`. These are answers, not errors.
-Errors are for malformed requests.
+`reason` is `empty`, `missingTitle` (a `+` alone), `invalidTitle` (longer than 512 bytes),
+`timerActive` or `noActiveTimer`. These are answers, not errors. Errors are for malformed
+requests, such as two tasks with one ID.
 
 ## Text
 
-Letter case and repeated spaces do not matter.
+Letter case and repeated spaces do not matter. Invisible characters around a word, which
+pasted text often has, are ignored.
 
 | Text | Meaning |
 | --- | --- |
@@ -89,7 +90,8 @@ Core reads the text in this order:
 
 An existing task wins over a new one. The title may match in full, or a single open task
 may start with the typed text. Quoted text and text after `+` match only in full, so
-`+ tax` adds a task named "tax" next to "Taxes".
+`+ tax` adds a task named "tax" next to "Taxes". A title that is itself in quotes is
+matched before the quotes are taken off.
 
 ## While a timer runs
 

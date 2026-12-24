@@ -21,5 +21,5 @@ for (const [index, item] of cases.entries()) {
   assert.deepEqual(JSON.parse(actual), item.ok ? { ok: true, value } : { ok: false, error }, item.name);
 }
 const refused = cases.filter((item) => !item.ok).length;
-assert.deepEqual([cases.length, refused], [29, 6], "today case counts");
+assert.deepEqual([cases.length, refused], [30, 6], "today case counts");
 console.log(`Today: ${cases.length} raw native/WASM parity calls passed (${refused} refusals)`);

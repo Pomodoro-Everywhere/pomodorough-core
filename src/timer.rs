@@ -296,6 +296,18 @@ impl HistoryItem {
         })
     }
 
+    /// When the session ended. A completed row can keep it in `completedAt`.
+    /// On any other row that field means nothing, so it never counts there.
+    pub(crate) fn recorded_end(&self) -> Result<&str, CoreError> {
+        let completed_at = self
+            .completed_at
+            .as_deref()
+            .filter(|_| self.status == "completed");
+        completed_at
+            .or(self.ended_at.as_deref())
+            .ok_or(CoreError::MissingProjection("history.endedAt"))
+    }
+
     /// The plan is within the wire bounds, a recorded elapsed fits in the
     /// session limit, and only a focus is open-ended.
     fn durations_valid(&self) -> bool {
@@ -963,13 +975,7 @@ fn session_from_canonical(timer: CanonicalTimer) -> Result<Session, CoreError> {
 }
 
 fn session_from_history(item: HistoryItem) -> Result<Session, CoreError> {
-    let ended_at = if item.status == "completed" {
-        item.completed_at.as_deref().or(item.ended_at.as_deref())
-    } else {
-        item.ended_at.as_deref()
-    }
-    .ok_or(CoreError::MissingProjection("history.endedAt"))?;
-    let ended_at = parse_time(ended_at)?;
+    let ended_at = parse_time(item.recorded_end()?)?;
     let started_at = item.started_at.as_deref().map(parse_time).transpose()?;
     let elapsed_at_anchor_ms = item.counted_elapsed_ms();
     Ok(Session {

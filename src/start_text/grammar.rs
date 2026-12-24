@@ -1,6 +1,6 @@
 //! The words of a typed line. English words only: no client ships another
 //! language, and a localized client can add its words here.
-use super::known_tasks::Wanted;
+use super::known_tasks::{Wanted, cleaned};
 
 const MINUTE_MS: i64 = 60_000;
 const MINUTES_PER_HOUR: i64 = 60;
@@ -42,7 +42,7 @@ pub(super) enum Control {
     Skip,
 }
 
-/// Reads a trimmed line with single spaces. Commands come first and quotes keep
+/// Reads a cleaned line. Commands come first and quotes keep
 /// a title from being one. A line that is already the title of a task is that
 /// task, so `50 cent` can be started without quotes once it exists.
 pub(super) fn read(text: &str, is_title: impl Fn(&str) -> bool) -> Line {
@@ -50,37 +50,43 @@ pub(super) fn read(text: &str, is_title: impl Fn(&str) -> bool) -> Line {
         return Line::Empty;
     }
     if let Some(title) = text.strip_prefix('+') {
-        let title = title.trim_start();
         return Line::Plan(Wanted {
-            text: quoted(title).unwrap_or(title).to_owned(),
             loose: false,
+            ..wanted(&cleaned(title), is_title)
         });
     }
     if let Some(command) = control(text).or_else(|| break_line(text)) {
         return command;
     }
-    if is_title(text) {
-        return focus(text, None, false);
-    }
-    let (length_ms, open_ended, title) = focus_options(text);
-    focus(title, length_ms, open_ended)
-}
-
-fn focus(title: &str, length_ms: Option<i64>, open_ended: bool) -> Line {
-    let exact = quoted(title);
+    let (length_ms, open_ended, title) = if is_title(text) {
+        (None, false, text)
+    } else {
+        focus_options(text)
+    };
     Line::Focus {
-        wanted: Wanted {
-            text: exact.unwrap_or(title).to_owned(),
-            loose: exact.is_none(),
-        },
+        wanted: wanted(title, is_title),
         length_ms,
         open_ended,
     }
 }
 
-fn quoted(text: &str) -> Option<&str> {
+/// Quotes around a title mean the title in full. A title that itself is in
+/// quotes keeps them.
+fn wanted(title: &str, is_title: impl Fn(&str) -> bool) -> Wanted {
+    let in_full = if is_title(title) {
+        Some(title.to_owned())
+    } else {
+        quoted(title)
+    };
+    Wanted {
+        loose: in_full.is_none(),
+        text: in_full.unwrap_or_else(|| title.to_owned()),
+    }
+}
+
+fn quoted(text: &str) -> Option<String> {
     QUOTES.iter().find_map(|(open, close)| {
-        let inner = text.strip_prefix(*open)?.strip_suffix(*close)?.trim();
+        let inner = cleaned(text.strip_prefix(*open)?.strip_suffix(*close)?);
         (!inner.is_empty() && !inner.contains([*open, *close])).then_some(inner)
     })
 }

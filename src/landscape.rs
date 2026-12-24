@@ -105,6 +105,8 @@ impl Span {
 struct Run<'a> {
     row: &'a HistoryItem,
     group: usize,
+    /// Finer than `span`: two sessions can end in one millisecond.
+    ended: DateTime<Utc>,
     span: Span,
     recorded_start: Option<&'a str>,
     ended_at: &'a str,
@@ -119,7 +121,7 @@ pub(crate) fn plan_v1_json(raw: &str) -> Result<String, CoreError> {
     for row in &input.history {
         runs.extend(run(row, &spans)?);
     }
-    runs.sort_by(|a, b| (a.span.end, &a.row.id).cmp(&(b.span.end, &b.row.id)));
+    runs.sort_by(|a, b| (a.ended, &a.row.id).cmp(&(b.ended, &b.row.id)));
     let landscape = match spans.as_slice() {
         [day] if DAY_MS.contains(&day.length()) => sessions(*day, &runs),
         _ => ridge(&spans, &runs),
@@ -156,11 +158,12 @@ fn run<'a>(row: &'a HistoryItem, spans: &[Span]) -> Result<Option<Run<'a>>, Core
     } else {
         elapsed_ms > 0
     };
-    let ended_at = row.completed_at.as_deref().or(row.ended_at.as_deref());
-    let Some(ended_at) = ended_at.filter(|_| counts) else {
+    if !counts {
         return Ok(None);
-    };
-    let end = parse_time(ended_at)?.timestamp_millis();
+    }
+    let ended_at = row.recorded_end()?;
+    let ended = parse_time(ended_at)?;
+    let end = ended.timestamp_millis();
     let group = spans.partition_point(|span| span.end <= end);
     let Some(bounds) = spans.get(group).filter(|bounds| bounds.start <= end) else {
         return Ok(None);
@@ -180,6 +183,7 @@ fn run<'a>(row: &'a HistoryItem, spans: &[Span]) -> Result<Option<Run<'a>>, Core
     Ok(Some(Run {
         row,
         group,
+        ended,
         span,
         recorded_start,
         ended_at,

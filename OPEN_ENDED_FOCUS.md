@@ -52,9 +52,10 @@ fields:
 | `openEnded` | Starts an open-ended focus. |
 
 A length outside the range fails with `invalid start length`. An explicit null is
-not "use the setting" and fails. `openEnded` with a break phase fails with
-`only a focus can be open-ended`. `restart` is a no-op outside the Desktop
-profiles, as before, and then ignores both fields.
+not "use the setting" and fails. `openEnded` with a break phase selected fails
+with `only a focus can be open-ended`. Core checks both fields before it looks at
+the timer, so they fail also where the intent would change nothing: a `start`
+while a session is under way, or a `restart` outside the Desktop profiles.
 
 Whether open-ended focus is on is a preference of the device. The client passes
 it with each start. Core has no synced setting for it.
@@ -92,7 +93,8 @@ a 25-minute plan turns a 5-minute break into 10 minutes. An early Finish does no
 shorten the break.
 
 The newest completed focus or break decides. After a break ran, the focus before
-it no longer counts. Cancelled and superseded focus sessions do not count.
+it no longer counts. Cancelled and superseded focus sessions do not count. A
+completed focus that so far only the canonical timer records counts like a row.
 
 Core applies this to breaks that it generates, to a manual break start without
 `plannedDurationMs`, and to the length that the read model shows for the next

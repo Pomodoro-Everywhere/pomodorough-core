@@ -138,6 +138,26 @@ fn unusable_start_options_are_rejected() {
     }
 }
 
+/// A client bug has to show at once, not only when no timer runs.
+#[test]
+fn unusable_start_options_are_rejected_whatever_the_timer_does() {
+    for profile in PROFILES {
+        for kind in ["start", "restart"] {
+            let refused = |phase: &str, key: &str, value: Value| {
+                let mut intent = json!({"kind": kind});
+                intent[key] = value;
+                let mut input = with_timer(request(profile, intent), &json!({}));
+                input["selection"]["phase"] = json!(phase);
+                call(&input).err().unwrap_or_default()
+            };
+            let length = refused("focus", "plannedDurationMs", json!(59_999));
+            assert!(length.contains("invalid start length"), "{profile} {kind}");
+            let open = refused("short_break", "openEnded", json!(true));
+            assert!(open.contains("only a focus"), "{profile} {kind}: {open}");
+        }
+    }
+}
+
 #[test]
 fn resuming_past_the_plan_does_not_ring_again() {
     for (elapsed, kind) in [(30_000, "resumeAlarm"), (90_000, "cancelAlarm")] {

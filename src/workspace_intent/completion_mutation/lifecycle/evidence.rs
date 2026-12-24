@@ -158,10 +158,14 @@ fn validate_current_session(evidence: &FinishEvidence, base: &Value) -> Result<(
         .unwrap()
         .iter()
         .find(|row| row["timerId"] == original["timerId"]);
+    // `openEnded` is written only when it is true, but an explicit false says
+    // the same as no field.
+    let open_ended = |row: &Value| row["openEnded"] == true;
     if row.is_some_and(|row| {
-        ["phase", "plannedDurationMs", "openEnded", "taskId"]
-            .iter()
-            .any(|key| row[*key] != original[*key])
+        open_ended(row) != open_ended(original)
+            || ["phase", "plannedDurationMs", "taskId"]
+                .iter()
+                .any(|key| row[*key] != original[*key])
     }) {
         return Err(invalid(
             "current session differs from original Finish evidence",

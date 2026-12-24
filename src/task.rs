@@ -60,7 +60,8 @@ pub(crate) fn identity_json(input: &str) -> Result<String, CoreError> {
     })?)
 }
 
-fn normalize_title(value: &str) -> String {
+/// NFC without anything at the ends that does not show.
+pub(crate) fn normalize_title(value: &str) -> String {
     let normalized = value.nfc().collect::<String>();
     let mut start = 0;
     let mut end = normalized.len();
