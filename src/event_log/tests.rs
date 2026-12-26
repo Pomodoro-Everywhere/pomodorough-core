@@ -418,6 +418,19 @@ fn pre_observation_snapshot_preserves_paused_elapsed() {
 }
 
 #[test]
+fn checkpoint_writers_upgrade_legacy_snapshots() {
+    let mut legacy = compact(None, &[], 0, BASE_MS);
+    legacy["version"] = json!(1);
+    let rewritten = compact(Some(&legacy), &[], 0, BASE_MS);
+    assert_eq!(rewritten["version"], 2);
+    assert_eq!(merge_snaps(&legacy, &legacy)["version"], 2);
+    assert_eq!(
+        reduce(Some(&legacy), &[], BASE_MS),
+        reduce(Some(&rewritten), &[], BASE_MS)
+    );
+}
+
+#[test]
 fn explicit_finish_survives_offline_controls_and_compaction() {
     let start = ev(
         "start",
