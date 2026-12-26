@@ -14,12 +14,8 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
     let current_cleared_version = left
         .current_cleared_version
         .max(right.current_cleared_version);
-    let (current_timer_id, current_timer_version) = select_current_timer(
-        (left.current_timer_id, left.current_timer_version),
-        (right.current_timer_id, right.current_timer_version),
-        &sessions,
-        &current_cleared_version,
-    );
+    let (current_timer_id, current_timer_version) =
+        select_current_timer(&sessions, &current_cleared_version);
     let selected_task = merge_selected_task(left.selected_task, right.selected_task, &renames);
     EventLogSnapshot {
         version: SNAPSHOT_VERSION,
@@ -246,27 +242,16 @@ fn session_rank(session: &SnapshotSession) -> (&VersionKey, bool, &VersionKey, u
     )
 }
 
-fn select_current_timer(
-    left: (Option<String>, VersionKey),
-    right: (Option<String>, VersionKey),
+pub(crate) fn select_current_timer(
     sessions: &BTreeMap<String, SnapshotSession>,
     cleared_version: &VersionKey,
 ) -> (Option<String>, VersionKey) {
-    let resolve =
-        |(id, explicit_ver): (Option<String>, VersionKey)| -> Option<(VersionKey, String)> {
-            let id = id?;
-            let session = sessions.get(&id)?;
-            let ver = if explicit_ver.is_empty() || session.explicitly_finished() {
-                session.last_version.clone()
-            } else {
-                explicit_ver
-            };
-            (ver > *cleared_version).then_some((ver, id))
-        };
-    match [resolve(left), resolve(right)]
-        .into_iter()
-        .flatten()
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+    // An earlier finish can demote the previous winner after a partition heals.
+    match sessions
+        .iter()
+        .filter(|(_, s)| s.status != "superseded" && s.last_version > *cleared_version)
+        .map(|(id, s)| (s.last_version.clone(), id.clone()))
+        .max()
     {
         Some((ver, id)) => (Some(id), ver),
         None => (None, VersionKey::default()),

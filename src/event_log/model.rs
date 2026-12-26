@@ -263,6 +263,10 @@ impl SnapshotSession {
     }
 
     pub(crate) fn resolve_finish(&mut self) {
+        self.resolve_finish_at(self.last_version.at_ms);
+    }
+
+    pub(crate) fn resolve_finish_at(&mut self, stopped_at_ms: i64) {
         let (anchor, elapsed, running) = self
             .observations
             .iter()
@@ -276,7 +280,7 @@ impl SnapshotSession {
             return;
         }
         let delta = if running {
-            self.last_version.at_ms.saturating_sub(anchor.at_ms)
+            stopped_at_ms.saturating_sub(anchor.at_ms)
         } else {
             0
         };

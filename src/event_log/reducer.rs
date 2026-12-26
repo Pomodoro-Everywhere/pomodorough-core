@@ -369,10 +369,24 @@ fn apply_timer_cancel(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
     };
-    if existing.explicitly_finished() || existing.last_version >= version {
+    if version <= existing.started_version {
         return EventOutcome::ignored("stale timer cancel");
     }
     existing.retain_legacy_anchor();
+    if !existing.explicitly_finished() || version < existing.last_version {
+        existing.observations.insert((
+            version.clone(),
+            observed_elapsed_ms.clamp(0, existing.elapsed_limit_ms()),
+            false,
+        ));
+    }
+    if existing.explicitly_finished() {
+        existing.resolve_finish();
+        return EventOutcome::ignored("timer already finished");
+    }
+    if existing.last_version >= version {
+        return EventOutcome::ignored("stale timer cancel");
+    }
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
@@ -709,6 +723,23 @@ fn maybe_promote_current(state: &mut EventLogSnapshot, timer_id: &str, version: 
     }
 }
 
+fn restore_displaced(session: &mut SnapshotSession) {
+    let activation = effective_activation_version(session);
+    let (_, elapsed, running) = session
+        .observations
+        .iter()
+        .find(|(key, _, _)| key == &activation)
+        .cloned()
+        .unwrap_or((activation.clone(), 0, true));
+    session.status = if running { "running" } else { "paused" }.to_owned();
+    session.elapsed_at_anchor_ms = elapsed;
+    session.anchor_at_ms = activation.at_ms;
+    session.last_version = activation;
+    session.ended_at_ms = None;
+    session.terminal_event_id = None;
+    session.superseded_by_timer_id = None;
+}
+
 fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
     let mut boundaries: Vec<(VersionKey, String)> = Vec::new();
     for session in state.sessions.values() {
@@ -727,9 +758,22 @@ fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
             .iter()
             .filter(|(ver, id)| *id != session.timer_id && *ver > act_ver)
             .min_by(|a, b| a.0.cmp(&b.0));
+        if session.status == "superseded"
+            && next.is_none()
+            && session.superseded_by_timer_id.as_ref().is_some_and(|id| {
+                boundaries
+                    .iter()
+                    .any(|(v, other)| other == id && v < &session.last_version)
+            })
+        {
+            restore_displaced(session);
+        }
         let Some((next_ver, next_id)) = next else {
             continue;
         };
+        if session.explicitly_finished() && next_ver < &session.last_version {
+            session.resolve_finish_at(next_ver.at_ms);
+        }
         restore_natural_completion_if_earlier(session, next_ver.at_ms);
         if !session.is_active() {
             continue;
@@ -739,6 +783,8 @@ fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
             supersede_session(session, next_ver, next_id);
         }
     }
+    (state.current_timer_id, state.current_timer_version) =
+        super::merge::select_current_timer(&state.sessions, &state.current_cleared_version);
 }
 
 fn restore_natural_completion_if_earlier(session: &mut SnapshotSession, at_ms: i64) {
