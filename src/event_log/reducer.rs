@@ -131,6 +131,21 @@ fn apply_non_timer(
     action: EventAction,
 ) -> EventOutcome {
     match action {
+        EventAction::TaskStartFocus {
+            timer_id,
+            task_id,
+            title,
+            planned_duration_ms,
+            open_ended,
+        } => start_task_focus(
+            state,
+            version,
+            timer_id,
+            task_id,
+            title,
+            planned_duration_ms,
+            open_ended,
+        ),
         EventAction::TaskUpsert { task_id, title } => {
             apply_task_upsert(state, version, task_id, title)
         }
@@ -159,6 +174,41 @@ fn apply_non_timer(
         EventAction::Unknown => EventOutcome::ignored("unsupported action type"),
         _ => EventOutcome::ignored("unexpected action"),
     }
+}
+
+fn start_task_focus(
+    state: &mut EventLogSnapshot,
+    version: VersionKey,
+    timer_id: String,
+    task_id: String,
+    title: String,
+    planned_duration_ms: i64,
+    open_ended: bool,
+) -> EventOutcome {
+    let outcome = apply_timer_start(
+        state,
+        StartArgs {
+            version: version.clone(),
+            timer_id,
+            phase: "focus".into(),
+            planned_duration_ms,
+            task_id: Some(task_id.clone()),
+            open_ended,
+            after_timer_id: None,
+        },
+    );
+    if outcome.status != "applied" {
+        return outcome;
+    }
+    let task = apply_task_upsert(state, version.clone(), task_id.clone(), title);
+    let selection = apply_pref_selected_task(state, version, Some(task_id));
+    if task.status != "applied" || selection.status != "applied" {
+        return EventOutcome {
+            status: "partial",
+            reason: Some("focus started; newer task or selection retained"),
+        };
+    }
+    outcome
 }
 
 struct StartArgs {

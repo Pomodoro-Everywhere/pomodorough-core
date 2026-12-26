@@ -51,6 +51,15 @@ pub(crate) struct Event {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type")]
 pub(crate) enum EventAction {
+    #[serde(rename = "task.startFocus", rename_all = "camelCase")]
+    TaskStartFocus {
+        timer_id: String,
+        task_id: String,
+        title: String,
+        planned_duration_ms: i64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        open_ended: bool,
+    },
     #[serde(rename = "timer.start", rename_all = "camelCase")]
     TimerStart {
         timer_id: String,
@@ -246,7 +255,8 @@ impl SnapshotSession {
         {
             self.observations.insert((
                 self.last_version.clone(),
-                self.pre_auto_elapsed_ms.unwrap_or(self.elapsed_at_anchor_ms),
+                self.pre_auto_elapsed_ms
+                    .unwrap_or(self.elapsed_at_anchor_ms),
                 self.last_intent_type.as_deref() == Some("resume"),
             ));
         }

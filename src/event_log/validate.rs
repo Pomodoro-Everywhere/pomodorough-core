@@ -182,6 +182,23 @@ pub(crate) fn validate_event(event: &Event) -> Result<(), CoreError> {
 
 fn validate_action(action: &EventAction) -> Result<(), CoreError> {
     match action {
+        EventAction::TaskStartFocus {
+            timer_id,
+            task_id,
+            title,
+            planned_duration_ms,
+            open_ended,
+        } => {
+            validate_task_upsert(task_id, title)?;
+            validate_timer_start(
+                timer_id,
+                "focus",
+                *planned_duration_ms,
+                Some(task_id),
+                *open_ended,
+                None,
+            )
+        }
         EventAction::TimerStart { .. }
         | EventAction::TimerPause { .. }
         | EventAction::TimerResume { .. }

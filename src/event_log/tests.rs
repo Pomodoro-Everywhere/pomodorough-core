@@ -83,6 +83,41 @@ fn plan_delta(
 }
 
 #[test]
+fn task_focus_has_one_outcome_and_stale_start_leaves_no_task() {
+    let task = task_id_for("Draft");
+    let intent = ev(
+        "intent",
+        "dev-a",
+        1,
+        BASE_MS,
+        json!({
+            "type":"task.startFocus", "timerId":"focus", "taskId":task,
+            "title":"Draft", "plannedDurationMs":60000
+        }),
+    );
+    let now = BASE_MS + 2000;
+    let result = reduce(None, &[intent.clone(), intent.clone()], now);
+    assert_eq!(result["outcomes"]["intent"]["status"], "applied");
+    assert_eq!(result["canonicalTimer"]["taskId"], task);
+    assert_eq!(result["selectedTaskId"], task);
+    assert_eq!(result["tasks"][0]["title"], "Draft");
+    let newer = ev(
+        "other",
+        "dev-b",
+        1,
+        BASE_MS + 1000,
+        json!({
+            "type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000
+        }),
+    );
+    let snapshot = compact(None, &[newer], 1, now);
+    let result = reduce(Some(&snapshot), &[intent], now);
+    assert_eq!(result["outcomes"]["intent"]["status"], "ignored");
+    assert_eq!(result["tasks"], json!([]));
+    assert!(result["selectedTaskId"].is_null());
+}
+
+#[test]
 fn fingerprint_survives_clock_skew_compaction_and_duplicate_delivery() {
     let start = ev(
         "start",
