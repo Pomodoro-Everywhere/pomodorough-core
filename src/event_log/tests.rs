@@ -83,6 +83,47 @@ fn plan_delta(
 }
 
 #[test]
+fn explicit_finish_survives_offline_controls_and_compaction() {
+    let start = ev(
+        "start",
+        "dev-a",
+        1,
+        BASE_MS,
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
+    );
+    let finish = ev(
+        "finish",
+        "dev-a",
+        2,
+        BASE_MS + 10000,
+        json!({"type":"timer.finish","timerId":"focus"}),
+    );
+    let now = BASE_MS + 30000;
+    let completed = compact(None, &[start.clone(), finish.clone()], 2, now);
+    for kind in ["timer.pause", "timer.resume", "timer.cancel"] {
+        let other = ev(
+            "other",
+            "dev-b",
+            1,
+            BASE_MS + 20000,
+            json!({"type":kind,"timerId":"focus","observedElapsedMs":20000}),
+        );
+        let remote = compact(None, &[start.clone(), other.clone()], 2, now);
+        let joined = merge_snaps(&completed, &remote);
+        assert_eq!(joined, merge_snaps(&remote, &completed));
+        for result in [
+            reduce(None, &[other.clone(), start.clone(), finish.clone()], now),
+            reduce(Some(&completed), &[other], now),
+            reduce(Some(&remote), std::slice::from_ref(&finish), now),
+            reduce(Some(&joined), &[], now),
+        ] {
+            assert_eq!(result["canonicalTimer"]["status"], "completed", "{kind}");
+            assert_eq!(result["history"][0]["elapsedMs"], 10000, "{kind}");
+        }
+    }
+}
+
+#[test]
 fn permutation_invariance_out_of_order_events_converge() {
     let t1 = task_id_for("Deep work");
     let t2 = task_id_for("Ship sync v2");
