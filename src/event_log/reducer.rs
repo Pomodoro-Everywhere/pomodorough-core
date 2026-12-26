@@ -54,6 +54,25 @@ pub(crate) fn apply_events(
     }
 }
 
+pub(crate) fn is_unresolved_dependency(outcome: Option<&EventOutcome>) -> bool {
+    let Some(outcome) = outcome else {
+        return false;
+    };
+    if outcome.status != "ignored" {
+        return false;
+    }
+    matches!(
+        outcome.reason,
+        Some(
+            "timer does not exist"
+                | "timer is not active"
+                | "timer cannot be cleared"
+                | "timer is not the active focus timer"
+                | "source timer did not complete"
+        )
+    )
+}
+
 fn advance_clock(clock: &mut VectorClock, device_id: &str, origin_seq: i64) {
     let entry = clock.entry(device_id.to_owned()).or_insert(0);
     if origin_seq > *entry {
@@ -171,10 +190,17 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
         return EventOutcome::ignored("stale timer start");
     }
     supersede_active_before(state, &args.timer_id, &args.version);
-    let session = SnapshotSession {
+    let session = new_started_session(&args);
+    state.sessions.insert(args.timer_id.clone(), session);
+    maybe_promote_current(state, &args.timer_id, &args.version);
+    EventOutcome::applied()
+}
+
+fn new_started_session(args: &StartArgs) -> SnapshotSession {
+    SnapshotSession {
         timer_id: args.timer_id.clone(),
-        task_id: args.task_id,
-        phase: args.phase,
+        task_id: args.task_id.clone(),
+        phase: args.phase.clone(),
         status: "running".to_owned(),
         planned_duration_ms: args.planned_duration_ms,
         elapsed_at_anchor_ms: 0,
@@ -186,12 +212,13 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
         terminal_event_id: None,
         superseded_by_timer_id: None,
         last_intent_type: Some("start".to_owned()),
+        pre_auto_anchor_at_ms: None,
+        pre_auto_elapsed_ms: None,
         started_version: args.version.clone(),
+        last_activation_version: args.version.clone(),
+        task_version: args.version.clone(),
         last_version: args.version.clone(),
-    };
-    state.sessions.insert(args.timer_id.clone(), session);
-    maybe_promote_current(state, &args.timer_id, &args.version);
-    EventOutcome::applied()
+    }
 }
 
 fn apply_timer_activation(
@@ -202,10 +229,11 @@ fn apply_timer_activation(
     status: &str,
 ) -> EventOutcome {
     auto_complete_all(state, version.at_ms);
-    if !state.sessions.contains_key(&timer_id) {
+    let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer does not exist");
-    }
-    if state.sessions[&timer_id].last_version >= version {
+    };
+    restore_natural_completion_if_earlier(existing, version.at_ms);
+    if existing.last_version >= version {
         return EventOutcome::ignored("stale timer transition");
     }
     supersede_active_before(state, &timer_id, &version);
@@ -217,11 +245,14 @@ fn apply_timer_activation(
     target.ended_at_ms = None;
     target.terminal_event_id = None;
     target.superseded_by_timer_id = None;
+    target.pre_auto_anchor_at_ms = None;
+    target.pre_auto_elapsed_ms = None;
     target.last_intent_type = Some(if status == "paused" {
         "pause".to_owned()
     } else {
         "resume".to_owned()
     });
+    target.last_activation_version = version.clone();
     target.last_version = version.clone();
     maybe_promote_current(state, &timer_id, &version);
     EventOutcome::applied()
@@ -233,10 +264,11 @@ fn apply_timer_finish(
     timer_id: String,
 ) -> EventOutcome {
     auto_complete_all(state, version.at_ms);
-    if !state.sessions.contains_key(&timer_id) {
+    let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
-    }
-    if state.sessions[&timer_id].last_version >= version {
+    };
+    restore_natural_completion_if_earlier(existing, version.at_ms);
+    if existing.last_version >= version {
         return EventOutcome::ignored("stale timer finish");
     }
     supersede_active_before(state, &timer_id, &version);
@@ -248,6 +280,8 @@ fn apply_timer_finish(
     target.anchor_at_ms = version.at_ms;
     target.ended_at_ms = Some(version.at_ms);
     target.terminal_event_id = Some(version.id.clone());
+    target.pre_auto_anchor_at_ms = None;
+    target.pre_auto_elapsed_ms = None;
     target.last_intent_type = Some("finish".to_owned());
     target.last_version = version.clone();
     maybe_promote_current(state, &timer_id, &version);
@@ -261,10 +295,11 @@ fn apply_timer_cancel(
     observed_elapsed_ms: i64,
 ) -> EventOutcome {
     auto_complete_all(state, version.at_ms);
-    if !state.sessions.contains_key(&timer_id) {
+    let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
-    }
-    if state.sessions[&timer_id].last_version >= version {
+    };
+    restore_natural_completion_if_earlier(existing, version.at_ms);
+    if existing.last_version >= version {
         return EventOutcome::ignored("stale timer cancel");
     }
     supersede_active_before(state, &timer_id, &version);
@@ -275,6 +310,8 @@ fn apply_timer_cancel(
     target.anchor_at_ms = version.at_ms;
     target.ended_at_ms = Some(version.at_ms);
     target.terminal_event_id = Some(version.id.clone());
+    target.pre_auto_anchor_at_ms = None;
+    target.pre_auto_elapsed_ms = None;
     target.last_intent_type = Some("cancel".to_owned());
     target.last_version = version.clone();
     maybe_promote_current(state, &timer_id, &version);
@@ -290,13 +327,16 @@ fn apply_timer_clear(
     let Some(target) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer cannot be cleared");
     };
-    if target.last_version < version {
+    let newer_than_session = target.last_version < version;
+    if newer_than_session {
         target.last_intent_type = Some("clear".to_owned());
         target.last_version = version.clone();
     }
-    if state.current_timer_id.as_deref() == Some(timer_id.as_str())
-        && version > state.current_cleared_version
-    {
+    let clear_reaches_current = state.current_timer_id.as_deref() == Some(timer_id.as_str())
+        && newer_than_session
+        && version >= state.current_timer_version
+        && version > state.current_cleared_version;
+    if clear_reaches_current {
         state.current_timer_id = None;
         state.current_cleared_version = version;
     }
@@ -310,19 +350,25 @@ fn apply_timer_retarget(
     task_id: Option<String>,
 ) -> EventOutcome {
     auto_complete_all(state, version.at_ms);
-    let is_current = state.current_timer_id.as_deref() == Some(timer_id.as_str());
     let Some(target) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not the active focus timer");
     };
-    if !is_current
-        || !target.is_active()
-        || target.phase != "focus"
-        || target.last_version >= version
-    {
+    if target.phase != "focus" || version < target.started_version {
         return EventOutcome::ignored("timer is not the active focus timer");
     }
+    let was_active_at_edit = target.is_active()
+        || target
+            .ended_at_ms
+            .is_some_and(|ended| version.at_ms < ended);
+    if !was_active_at_edit {
+        return EventOutcome::ignored("timer is not the active focus timer");
+    }
+    let current_attr_ver = effective_task_version(target);
+    if current_attr_ver >= version {
+        return EventOutcome::ignored("stale timer retarget");
+    }
     target.task_id = task_id;
-    target.last_version = version;
+    target.task_version = version;
     EventOutcome::applied()
 }
 
@@ -383,21 +429,20 @@ fn apply_task_rename(
     if state
         .tasks
         .get(&old_id)
-        .is_some_and(|existing| existing.version >= version)
+        .is_none_or(|existing| existing.version < version)
     {
-        return EventOutcome::ignored("stale task rename");
+        state.tasks.insert(
+            old_id.clone(),
+            SnapshotTask {
+                title: String::new(),
+                deleted: true,
+                version: version.clone(),
+            },
+        );
     }
-    state.tasks.insert(
-        old_id.clone(),
-        SnapshotTask {
-            title: String::new(),
-            deleted: true,
-            version: version.clone(),
-        },
-    );
     upsert_if_newer(&mut state.tasks, &new_id, title, &version);
     record_rename_mapping(&mut state.renames, &old_id, &new_id, &version);
-    carry_renamed_task_state(state, &old_id, &new_id, &version);
+    carry_renamed_task_state(state, &old_id, &new_id);
     EventOutcome::applied()
 }
 
@@ -442,12 +487,7 @@ fn record_rename_mapping(
     }
 }
 
-fn carry_renamed_task_state(
-    state: &mut EventLogSnapshot,
-    old_id: &str,
-    new_id: &str,
-    version: &VersionKey,
-) {
+fn carry_renamed_task_state(state: &mut EventLogSnapshot, old_id: &str, new_id: &str) {
     if let Some(old_completion) = state.completions.get(old_id).cloned() {
         let replace = state
             .completions
@@ -464,16 +504,6 @@ fn carry_renamed_task_state(
             .is_none_or(|existing| existing.version < old_plan.version);
         if replace {
             state.plans.insert(new_id.to_owned(), old_plan);
-        }
-    }
-    if state.selected_task.task_id.as_deref() == Some(old_id)
-        && state.selected_task.version < *version
-    {
-        state.selected_task.task_id = Some(new_id.to_owned());
-    }
-    for session in state.sessions.values_mut() {
-        if session.task_id.as_deref() == Some(old_id) {
-            session.task_id = Some(new_id.to_owned());
         }
     }
 }
@@ -581,7 +611,8 @@ fn supersede_active_before(state: &mut EventLogSnapshot, incoming_id: &str, vers
     let Some(current) = state.sessions.get_mut(&current_id) else {
         return;
     };
-    if !current.is_active() || *version <= current.started_version {
+    restore_natural_completion_if_earlier(current, version.at_ms);
+    if !current.is_active() || *version <= effective_activation_version(current) {
         return;
     }
     supersede_session(current, version, incoming_id);
@@ -596,6 +627,8 @@ fn supersede_session(session: &mut SnapshotSession, version: &VersionKey, replac
     session.ended_at_ms = Some(version.at_ms);
     session.terminal_event_id = Some(version.id.clone());
     session.superseded_by_timer_id = Some(replacement_id.to_owned());
+    session.pre_auto_anchor_at_ms = None;
+    session.pre_auto_elapsed_ms = None;
     session.last_version = version.clone();
 }
 
@@ -603,13 +636,9 @@ fn maybe_promote_current(state: &mut EventLogSnapshot, timer_id: &str, version: 
     if *version <= state.current_cleared_version {
         return;
     }
-    let current_version = state
-        .current_timer_id
-        .as_ref()
-        .and_then(|id| state.sessions.get(id))
-        .map(|session| &session.last_version);
-    if current_version.is_none_or(|current| version >= current) {
+    if *version >= state.current_timer_version {
         state.current_timer_id = Some(timer_id.to_owned());
+        state.current_timer_version = version.clone();
     }
 }
 
@@ -620,20 +649,57 @@ fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
         .map(|session| (session.started_version.clone(), session.timer_id.clone()))
         .collect();
     for session in state.sessions.values_mut() {
-        if !session.is_active() {
-            continue;
-        }
+        let act_ver = effective_activation_version(session);
         let next = starts
             .iter()
-            .filter(|(ver, id)| *id != session.timer_id && *ver > session.started_version)
+            .filter(|(ver, id)| *id != session.timer_id && *ver > act_ver)
             .min_by(|a, b| a.0.cmp(&b.0));
         let Some((next_ver, next_id)) = next else {
             continue;
         };
+        restore_natural_completion_if_earlier(session, next_ver.at_ms);
+        if !session.is_active() {
+            continue;
+        }
         auto_complete_session(session, next_ver.at_ms);
         if session.is_active() {
             supersede_session(session, next_ver, next_id);
         }
+    }
+}
+
+fn restore_natural_completion_if_earlier(session: &mut SnapshotSession, at_ms: i64) {
+    let is_natural_auto = session.status == "completed"
+        && session.terminal_event_id.is_none()
+        && session.ended_at_ms.is_some_and(|ended| at_ms < ended);
+    if !is_natural_auto {
+        return;
+    }
+    if let (Some(pre_anchor), Some(pre_elapsed)) =
+        (session.pre_auto_anchor_at_ms, session.pre_auto_elapsed_ms)
+    {
+        session.status = "running".to_owned();
+        session.anchor_at_ms = pre_anchor;
+        session.elapsed_at_anchor_ms = pre_elapsed;
+        session.ended_at_ms = None;
+        session.pre_auto_anchor_at_ms = None;
+        session.pre_auto_elapsed_ms = None;
+    }
+}
+
+pub(crate) fn effective_activation_version(session: &SnapshotSession) -> VersionKey {
+    if session.last_activation_version.is_empty() {
+        session.started_version.clone()
+    } else {
+        session.last_activation_version.clone()
+    }
+}
+
+pub(crate) fn effective_task_version(session: &SnapshotSession) -> VersionKey {
+    if session.task_version.is_empty() {
+        session.started_version.clone()
+    } else {
+        session.task_version.clone()
     }
 }
 
@@ -650,6 +716,8 @@ fn auto_complete_session(session: &mut SnapshotSession, at_ms: i64) {
     }
     let remaining = (limit - session.elapsed_at_anchor_ms).max(0);
     let completed_at = session.anchor_at_ms.saturating_add(remaining);
+    session.pre_auto_anchor_at_ms = Some(session.anchor_at_ms);
+    session.pre_auto_elapsed_ms = Some(session.elapsed_at_anchor_ms);
     session.status = "completed".to_owned();
     session.elapsed_at_anchor_ms = limit;
     session.anchor_at_ms = completed_at;

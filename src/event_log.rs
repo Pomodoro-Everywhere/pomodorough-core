@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::{CoreError, check_input_len};
 
 mod merge;
@@ -10,8 +12,9 @@ mod validate;
 mod tests;
 
 use model::{
-    CompactInput, CompactOutput, EventLogSnapshot, MAX_SAFE_INTEGER, MergeSnapshotsInput,
-    PlanPeerDeltaInput, ReduceInput,
+    CompactInput, CompactOutput, Event, EventAction, EventLogSnapshot, EventOutcome,
+    MAX_SAFE_INTEGER, MAX_SNAPSHOT_BYTES, MergeSnapshotsInput, PlanPeerDeltaInput, ReduceInput,
+    VectorClock,
 };
 
 pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
@@ -46,21 +49,25 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
         None => EventLogSnapshot::default(),
     };
     let events = validate::validate_and_dedup_events(input.events)?;
-    let compaction_horizon = events
+    let (safe_clock, compactable, uncompacted_event_ids) =
+        partition_safe_compaction_prefix(&base, events);
+    let compaction_horizon = compactable
         .iter()
         .map(|ev| ev.at_ms)
         .max()
         .unwrap_or(base.compacted_at_ms)
         .max(base.compacted_at_ms);
-    let mut reduced = reducer::apply_events(base, events, compaction_horizon);
+    let mut reduced = reducer::apply_events(base, compactable, compaction_horizon);
+    reduced.state.vector_clock = safe_clock;
     reduced.state.compacted_up_to_seq = reduced
         .state
         .compacted_up_to_seq
         .max(input.compacted_up_to_seq);
     reduced.state.compacted_at_ms = reduced.state.compacted_at_ms.max(compaction_horizon);
-    Ok(serde_json::to_string(&CompactOutput {
+    encode_checked_compact_output(CompactOutput {
         snapshot: reduced.state,
-    })?)
+        uncompacted_event_ids,
+    })
 }
 
 pub(crate) fn merge_snapshots_v1_json(raw: &str) -> Result<String, CoreError> {
@@ -69,7 +76,10 @@ pub(crate) fn merge_snapshots_v1_json(raw: &str) -> Result<String, CoreError> {
     validate::validate_snapshot(&input.left)?;
     validate::validate_snapshot(&input.right)?;
     let snapshot = merge::merge_snapshots(input.left, input.right);
-    Ok(serde_json::to_string(&CompactOutput { snapshot })?)
+    encode_checked_compact_output(CompactOutput {
+        snapshot,
+        uncompacted_event_ids: Vec::new(),
+    })
 }
 
 pub(crate) fn plan_peer_delta_v1_json(raw: &str) -> Result<String, CoreError> {
@@ -81,4 +91,92 @@ pub(crate) fn plan_peer_delta_v1_json(raw: &str) -> Result<String, CoreError> {
     validate::validate_vector_clock(&input.remote_compacted_clock)?;
     let output = merge::plan_peer_delta(input);
     Ok(serde_json::to_string(&output)?)
+}
+
+fn encode_checked_compact_output(output: CompactOutput) -> Result<String, CoreError> {
+    let encoded = serde_json::to_string(&output)?;
+    if encoded.len() > MAX_SNAPSHOT_BYTES {
+        return Err(CoreError::InvalidInput(
+            "compacted snapshot exceeds maximum reopenable size".into(),
+        ));
+    }
+    Ok(encoded)
+}
+
+fn partition_safe_compaction_prefix(
+    base: &EventLogSnapshot,
+    events: Vec<Event>,
+) -> (VectorClock, Vec<Event>, Vec<String>) {
+    let empty_outcomes = BTreeMap::new();
+    let mut safe_clock =
+        compute_contiguous_safe_clock(&base.vector_clock, &events, &empty_outcomes);
+    loop {
+        let candidate: Vec<Event> = events
+            .iter()
+            .filter(|ev| is_in_clock_prefix(&base.vector_clock, &safe_clock, ev))
+            .cloned()
+            .collect();
+        let probe_horizon = candidate
+            .iter()
+            .map(|ev| ev.at_ms)
+            .max()
+            .unwrap_or(base.compacted_at_ms)
+            .max(base.compacted_at_ms);
+        let probe = reducer::apply_events(base.clone(), candidate.clone(), probe_horizon);
+        let next_clock =
+            compute_contiguous_safe_clock(&base.vector_clock, &candidate, &probe.outcomes);
+        if next_clock == safe_clock {
+            break;
+        }
+        safe_clock = next_clock;
+    }
+    let mut compactable = Vec::new();
+    let mut uncompacted_ids = Vec::new();
+    for ev in events {
+        if is_in_clock_prefix(&base.vector_clock, &safe_clock, &ev) {
+            compactable.push(ev);
+        } else {
+            uncompacted_ids.push(ev.id);
+        }
+    }
+    uncompacted_ids.sort();
+    (safe_clock, compactable, uncompacted_ids)
+}
+
+fn is_in_clock_prefix(base: &VectorClock, safe: &VectorClock, ev: &Event) -> bool {
+    let base_seq = base.get(&ev.device_id).copied().unwrap_or(0);
+    let safe_seq = safe.get(&ev.device_id).copied().unwrap_or(0);
+    ev.origin_seq <= base_seq || ev.origin_seq <= safe_seq
+}
+
+fn compute_contiguous_safe_clock(
+    base_clock: &VectorClock,
+    events: &[Event],
+    outcomes: &BTreeMap<String, EventOutcome>,
+) -> VectorClock {
+    let mut by_device: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
+    for ev in events {
+        by_device.entry(ev.device_id.as_str()).or_default().push(ev);
+    }
+    let mut safe_clock = base_clock.clone();
+    for (device_id, mut list) in by_device {
+        list.sort_by_key(|ev| ev.origin_seq);
+        let mut head = safe_clock.get(device_id).copied().unwrap_or(0);
+        for ev in list {
+            if ev.origin_seq <= head {
+                continue;
+            }
+            if ev.origin_seq != head + 1
+                || matches!(ev.action, EventAction::Unknown)
+                || reducer::is_unresolved_dependency(outcomes.get(&ev.id))
+            {
+                break;
+            }
+            head = ev.origin_seq;
+        }
+        if head > 0 {
+            safe_clock.insert(device_id.to_owned(), head);
+        }
+    }
+    safe_clock
 }

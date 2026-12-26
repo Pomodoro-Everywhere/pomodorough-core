@@ -7,7 +7,7 @@ use crate::sync_projection::{DURATION_PHASES, is_canonical_task_identity, is_val
 
 use super::model::{
     Event, EventAction, EventLogSnapshot, MAX_OPEN_ENDED_MS, MAX_PLAN_MS, MAX_SAFE_INTEGER,
-    MIN_PLAN_MS, SNAPSHOT_VERSION,
+    MIN_PLAN_MS, SNAPSHOT_VERSION, SnapshotSession,
 };
 
 const MIN_ID_LEN: usize = 1;
@@ -34,7 +34,72 @@ pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreE
         ));
     }
     validate_vector_clock(&snapshot.vector_clock)?;
-    validate_snapshot_durations(snapshot)
+    validate_snapshot_durations(snapshot)?;
+    validate_snapshot_sessions(&snapshot.sessions)
+}
+
+fn validate_snapshot_sessions(
+    sessions: &BTreeMap<String, SnapshotSession>,
+) -> Result<(), CoreError> {
+    for (timer_id, session) in sessions {
+        validate_id(timer_id, "snapshot session key")?;
+        validate_id(&session.timer_id, "snapshot session timerId")?;
+        if session.timer_id != *timer_id {
+            return Err(CoreError::InvalidInput(
+                "mismatched snapshot session timerId".into(),
+            ));
+        }
+        validate_snapshot_session_timing(session)?;
+    }
+    Ok(())
+}
+
+fn validate_snapshot_session_timing(session: &SnapshotSession) -> Result<(), CoreError> {
+    if !DURATION_PHASES.contains(&session.phase.as_str()) {
+        return Err(CoreError::InvalidInput(
+            "invalid snapshot session phase".into(),
+        ));
+    }
+    if !matches!(
+        session.status.as_str(),
+        "running" | "paused" | "completed" | "cancelled" | "superseded"
+    ) {
+        return Err(CoreError::InvalidInput(
+            "invalid snapshot session status".into(),
+        ));
+    }
+    if !(MIN_PLAN_MS..=MAX_PLAN_MS).contains(&session.planned_duration_ms) {
+        return Err(CoreError::InvalidInput(
+            "invalid snapshot session plannedDurationMs".into(),
+        ));
+    }
+    if session.open_ended && session.phase != "focus" {
+        return Err(CoreError::InvalidInput(
+            "invalid openEnded snapshot session".into(),
+        ));
+    }
+    let limit = session.elapsed_limit_ms();
+    if !(0..=limit).contains(&session.elapsed_at_anchor_ms) {
+        return Err(CoreError::InvalidInput(
+            "invalid snapshot session elapsedAtAnchorMs".into(),
+        ));
+    }
+    validate_timestamp_ms(session.started_at_ms, "snapshot session startedAtMs")?;
+    validate_timestamp_ms(session.anchor_at_ms, "snapshot session anchorAtMs")?;
+    if let Some(ended) = session.ended_at_ms {
+        validate_timestamp_ms(ended, "snapshot session endedAtMs")?;
+    }
+    if let Some(pre_anchor) = session.pre_auto_anchor_at_ms {
+        validate_timestamp_ms(pre_anchor, "snapshot session preAutoAnchorAtMs")?;
+    }
+    if let Some(pre_elapsed) = session.pre_auto_elapsed_ms {
+        if !(0..=limit).contains(&pre_elapsed) {
+            return Err(CoreError::InvalidInput(
+                "invalid snapshot session preAutoElapsedMs".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_vector_clock(clock: &BTreeMap<String, i64>) -> Result<(), CoreError> {

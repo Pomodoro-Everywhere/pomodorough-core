@@ -108,6 +108,6 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
 ## 6. Core Dispatch Operations
 
 - `eventLog.reduce.v1`: `{ snapshot?, events, nowMs } -> ReducedState`
-- `eventLog.compact.v1`: `{ snapshot?, events, compactedUpToSeq, nowMs } -> { snapshot }`
+- `eventLog.compact.v1`: `{ snapshot?, events, compactedUpToSeq, nowMs } -> { snapshot, uncompactedEventIds }` (advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events, and rejects snapshots exceeding the 12 MiB reopenable checkpoint bound)
 - `eventLog.mergeSnapshots.v1`: `{ left, right } -> { snapshot }`
-- `eventLog.planPeerDelta.v1`: `{ localClock, localCompactedClock, remoteClock, remoteCompactedClock } -> { sendSnapshot, pullFrom }`
+- `eventLog.planPeerDelta.v1`: `{ localClock, localCompactedClock, remoteClock, remoteCompactedClock } -> { sendSnapshot, sendAfter, requestSnapshot }`

@@ -7,6 +7,7 @@ use crate::timer::{CanonicalTimer, HistoryItem};
 
 pub(crate) const SNAPSHOT_VERSION: u32 = 1;
 pub(crate) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+pub(crate) const MAX_SNAPSHOT_BYTES: usize = 12 * 1024 * 1024;
 pub(crate) const MIN_PLAN_MS: i64 = 60_000;
 pub(crate) const MAX_PLAN_MS: i64 = 14_400_000;
 pub(crate) const MAX_OPEN_ENDED_MS: i64 = 86_400_000;
@@ -126,6 +127,8 @@ pub(crate) struct EventLogSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) current_timer_id: Option<String>,
     #[serde(default)]
+    pub(crate) current_timer_version: VersionKey,
+    #[serde(default)]
     pub(crate) current_cleared_version: VersionKey,
     #[serde(default)]
     pub(crate) sessions: BTreeMap<String, SnapshotSession>,
@@ -153,6 +156,7 @@ impl Default for EventLogSnapshot {
             compacted_at_ms: 0,
             vector_clock: BTreeMap::new(),
             current_timer_id: None,
+            current_timer_version: VersionKey::default(),
             current_cleared_version: VersionKey::default(),
             sessions: BTreeMap::new(),
             tasks: BTreeMap::new(),
@@ -216,7 +220,15 @@ pub(crate) struct SnapshotSession {
     pub(crate) superseded_by_timer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_intent_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pre_auto_anchor_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pre_auto_elapsed_ms: Option<i64>,
     pub(crate) started_version: VersionKey,
+    #[serde(default)]
+    pub(crate) last_activation_version: VersionKey,
+    #[serde(default)]
+    pub(crate) task_version: VersionKey,
     pub(crate) last_version: VersionKey,
 }
 
@@ -378,6 +390,8 @@ pub(crate) struct CompactInput {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CompactOutput {
     pub(crate) snapshot: EventLogSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) uncompacted_event_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]

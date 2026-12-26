@@ -1,39 +1,41 @@
 use std::collections::BTreeMap;
 
 use super::model::{
-    EventLogSnapshot, PlanPeerDeltaInput, PlanPeerDeltaOutput, SNAPSHOT_VERSION, SnapshotSession,
-    VectorClock, VersionKey,
+    EventLogSnapshot, PlanPeerDeltaInput, PlanPeerDeltaOutput, SNAPSHOT_VERSION,
+    SnapshotSelectedTask, SnapshotSession, VectorClock, VersionKey,
 };
+use super::reducer::{effective_activation_version, effective_task_version, resolve_rename_target};
 
 /// Commutative, associative, idempotent CRDT join of two compacted snapshots.
 pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -> EventLogSnapshot {
     let vector_clock = merge_clocks(&left.vector_clock, &right.vector_clock);
     let sessions = merge_sessions(left.sessions, right.sessions);
+    let renames = merge_lww_map(left.renames, right.renames, |item| &item.version);
     let current_cleared_version = left
         .current_cleared_version
         .max(right.current_cleared_version);
-    let current_timer_id = select_current_timer(
-        left.current_timer_id,
-        right.current_timer_id,
+    let (current_timer_id, current_timer_version) = select_current_timer(
+        (left.current_timer_id, left.current_timer_version),
+        (right.current_timer_id, right.current_timer_version),
         &sessions,
         &current_cleared_version,
     );
+    let selected_task = merge_selected_task(left.selected_task, right.selected_task, &renames);
     EventLogSnapshot {
         version: SNAPSHOT_VERSION,
         compacted_up_to_seq: left.compacted_up_to_seq.max(right.compacted_up_to_seq),
         compacted_at_ms: left.compacted_at_ms.max(right.compacted_at_ms),
         vector_clock,
         current_timer_id,
+        current_timer_version,
         current_cleared_version,
         tasks: merge_lww_map(left.tasks, right.tasks, |item| &item.version),
-        renames: merge_lww_map(left.renames, right.renames, |item| &item.version),
+        renames,
         completions: merge_lww_map(left.completions, right.completions, |item| &item.version),
         plans: merge_lww_map(left.plans, right.plans, |item| &item.version),
         durations: merge_lww_map(left.durations, right.durations, |item| &item.version),
         auto_start: pick_newer(left.auto_start, right.auto_start, |item| &item.version),
-        selected_task: pick_newer(left.selected_task, right.selected_task, |item| {
-            &item.version
-        }),
+        selected_task,
         sessions,
     }
 }
@@ -72,6 +74,26 @@ pub(crate) fn plan_peer_delta(input: PlanPeerDeltaInput) -> PlanPeerDeltaOutput 
         send_after,
         request_snapshot,
     }
+}
+
+fn merge_selected_task(
+    left: SnapshotSelectedTask,
+    right: SnapshotSelectedTask,
+    renames: &BTreeMap<String, super::model::SnapshotRename>,
+) -> SnapshotSelectedTask {
+    let mut winner = if right.version > left.version {
+        right
+    } else if left.version > right.version {
+        left
+    } else if right.task_id > left.task_id {
+        right
+    } else {
+        left
+    };
+    if let Some(id) = winner.task_id.as_deref() {
+        winner.task_id = Some(resolve_rename_target(renames, id).to_owned());
+    }
+    winner
 }
 
 fn merge_clocks(left: &VectorClock, right: &VectorClock) -> VectorClock {
@@ -114,14 +136,37 @@ fn merge_sessions(
     right: BTreeMap<String, SnapshotSession>,
 ) -> BTreeMap<String, SnapshotSession> {
     for (timer_id, candidate) in right {
-        let replace = left
-            .get(&timer_id)
-            .is_none_or(|existing| session_rank(&candidate) > session_rank(existing));
-        if replace {
-            left.insert(timer_id, candidate);
-        }
+        let merged = match left.remove(&timer_id) {
+            Some(existing) => join_session_pair(existing, candidate),
+            None => candidate,
+        };
+        left.insert(timer_id, merged);
     }
     left
+}
+
+fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotSession {
+    let left_task_ver = effective_task_version(&left);
+    let right_task_ver = effective_task_version(&right);
+    let (task_id, task_version) = if right_task_ver > left_task_ver {
+        (right.task_id.clone(), right_task_ver)
+    } else if left_task_ver > right_task_ver {
+        (left.task_id.clone(), left_task_ver)
+    } else if right.task_id > left.task_id {
+        (right.task_id.clone(), right_task_ver)
+    } else {
+        (left.task_id.clone(), left_task_ver)
+    };
+    let max_act = effective_activation_version(&left).max(effective_activation_version(&right));
+    let mut winner = if session_rank(&right) > session_rank(&left) {
+        right
+    } else {
+        left
+    };
+    winner.task_id = task_id;
+    winner.task_version = task_version;
+    winner.last_activation_version = max_act;
+    winner
 }
 
 fn session_rank(session: &SnapshotSession) -> (&VersionKey, u8, i64) {
@@ -139,18 +184,28 @@ fn session_rank(session: &SnapshotSession) -> (&VersionKey, u8, i64) {
 }
 
 fn select_current_timer(
-    left_id: Option<String>,
-    right_id: Option<String>,
+    left: (Option<String>, VersionKey),
+    right: (Option<String>, VersionKey),
     sessions: &BTreeMap<String, SnapshotSession>,
     cleared_version: &VersionKey,
-) -> Option<String> {
-    [left_id, right_id]
+) -> (Option<String>, VersionKey) {
+    let resolve =
+        |(id, explicit_ver): (Option<String>, VersionKey)| -> Option<(VersionKey, String)> {
+            let id = id?;
+            let session = sessions.get(&id)?;
+            let ver = if explicit_ver.is_empty() {
+                session.last_version.clone()
+            } else {
+                explicit_ver
+            };
+            (ver > *cleared_version).then_some((ver, id))
+        };
+    match [resolve(left), resolve(right)]
         .into_iter()
         .flatten()
-        .filter_map(|id| {
-            let session = sessions.get(&id)?;
-            (session.last_version > *cleared_version).then_some((session.last_version.clone(), id))
-        })
         .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-        .map(|(_, id)| id)
+    {
+        Some((ver, id)) => (Some(id), ver),
+        None => (None, VersionKey::default()),
+    }
 }

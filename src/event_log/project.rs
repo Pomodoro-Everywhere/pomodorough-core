@@ -9,6 +9,7 @@ use crate::timer::{CanonicalTimer, HistoryItem, Intent};
 
 use super::model::{
     EventLogSnapshot, ProjectedTaskCompletion, ProjectedTaskPlan, ReduceOutput, SnapshotSession,
+    VersionKey,
 };
 use super::reducer::{ReducedLog, resolve_rename_target};
 
@@ -179,60 +180,64 @@ fn project_completions(
     state: &EventLogSnapshot,
     active_task_ids: &BTreeSet<&str>,
 ) -> Vec<ProjectedTaskCompletion> {
-    let mut by_task: BTreeMap<String, ProjectedTaskCompletion> = BTreeMap::new();
+    let mut by_task: BTreeMap<String, (&VersionKey, ProjectedTaskCompletion)> = BTreeMap::new();
     for (task_id, item) in &state.completions {
         let resolved = resolve_rename_target(&state.renames, task_id);
         if !active_task_ids.contains(resolved) {
             continue;
         }
-        let replace = by_task.get(resolved).is_none_or(|existing| {
-            (item.version.at_ms, item.version.id.as_str())
-                > (existing.updated_at_ms, existing.edit_id.as_str())
-        });
+        let replace = by_task
+            .get(resolved)
+            .is_none_or(|(existing_ver, _)| item.version > **existing_ver);
         if replace {
             by_task.insert(
                 resolved.to_owned(),
-                ProjectedTaskCompletion {
-                    task_id: resolved.to_owned(),
-                    done: item.done,
-                    edit_id: item.version.id.clone(),
-                    updated_at_ms: item.version.at_ms,
-                },
+                (
+                    &item.version,
+                    ProjectedTaskCompletion {
+                        task_id: resolved.to_owned(),
+                        done: item.done,
+                        edit_id: item.version.id.clone(),
+                        updated_at_ms: item.version.at_ms,
+                    },
+                ),
             );
         }
     }
-    by_task.into_values().collect()
+    by_task.into_values().map(|(_, item)| item).collect()
 }
 
 fn project_plans(
     state: &EventLogSnapshot,
     active_task_ids: &BTreeSet<&str>,
 ) -> Vec<ProjectedTaskPlan> {
-    let mut by_task: BTreeMap<String, ProjectedTaskPlan> = BTreeMap::new();
+    let mut by_task: BTreeMap<String, (&VersionKey, ProjectedTaskPlan)> = BTreeMap::new();
     for (task_id, item) in &state.plans {
         let resolved = resolve_rename_target(&state.renames, task_id);
         if !active_task_ids.contains(resolved) {
             continue;
         }
-        let replace = by_task.get(resolved).is_none_or(|existing| {
-            (item.version.at_ms, item.version.id.as_str())
-                > (existing.updated_at_ms, existing.edit_id.as_str())
-        });
+        let replace = by_task
+            .get(resolved)
+            .is_none_or(|(existing_ver, _)| item.version > **existing_ver);
         if replace {
             by_task.insert(
                 resolved.to_owned(),
-                ProjectedTaskPlan {
-                    task_id: resolved.to_owned(),
-                    day: item.day.clone(),
-                    rank: item.rank,
-                    estimate: item.estimate,
-                    edit_id: item.version.id.clone(),
-                    updated_at_ms: item.version.at_ms,
-                },
+                (
+                    &item.version,
+                    ProjectedTaskPlan {
+                        task_id: resolved.to_owned(),
+                        day: item.day.clone(),
+                        rank: item.rank,
+                        estimate: item.estimate,
+                        edit_id: item.version.id.clone(),
+                        updated_at_ms: item.version.at_ms,
+                    },
+                ),
             );
         }
     }
-    by_task.into_values().collect()
+    by_task.into_values().map(|(_, item)| item).collect()
 }
 
 fn format_ms(ms: i64) -> Result<String, CoreError> {
