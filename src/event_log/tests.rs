@@ -151,6 +151,89 @@ fn fingerprint_survives_clock_skew_compaction_and_duplicate_delivery() {
     );
 }
 
+fn focus_start(id: &str, time: i64) -> Value {
+    ev(
+        id,
+        id,
+        1,
+        BASE_MS + time,
+        json!({"type":"timer.start","timerId":id,"phase":"focus","plannedDurationMs":60000}),
+    )
+}
+
+#[test]
+fn earlier_finish_restores_other_timer_across_partitions() {
+    let now = BASE_MS + 30000;
+    let x = focus_start("x", 0);
+    let y = focus_start("y", 15000);
+    let finish = ev(
+        "early",
+        "e",
+        1,
+        BASE_MS + 10000,
+        json!({"type":"timer.finish","timerId":"x"}),
+    );
+    let late = ev(
+        "late",
+        "l",
+        1,
+        now,
+        json!({"type":"timer.finish","timerId":"x"}),
+    );
+    let resume = ev(
+        "resume",
+        "r",
+        1,
+        BASE_MS + 20000,
+        json!({"type":"timer.resume","timerId":"x","observedElapsedMs":5000}),
+    );
+    let a = compact(None, &[x.clone(), late], 2, now);
+    let b = compact(None, &[x.clone(), finish.clone()], 2, now);
+    let c = compact(None, std::slice::from_ref(&y), 1, now);
+    let prior = compact(None, &[x, y, resume], 3, now);
+    let tail = compact(Some(&prior), &[finish], 4, now);
+    for snapshot in [
+        merge_snaps(&merge_snaps(&a, &c), &b),
+        merge_snaps(&merge_snaps(&a, &b), &c),
+        tail,
+    ] {
+        let result = reduce(Some(&snapshot), &[], now);
+        assert_eq!(result["canonicalTimer"]["id"], "y");
+        assert_eq!(result["canonicalTimer"]["status"], "running");
+    }
+}
+
+#[test]
+fn finish_preserves_stopped_elapsed() {
+    let x = focus_start("x", 0);
+    let y = focus_start("y", 5000);
+    let cancel = ev(
+        "cancel",
+        "c",
+        1,
+        BASE_MS + 4000,
+        json!({"type":"timer.cancel","timerId":"x","observedElapsedMs":3000}),
+    );
+    let now = BASE_MS + 10000;
+    let finish = ev(
+        "finish",
+        "f",
+        1,
+        now,
+        json!({"type":"timer.finish","timerId":"x"}),
+    );
+    for (stop, elapsed) in [(cancel, 3000), (y, 5000)] {
+        let result = reduce(None, &[x.clone(), stop, finish.clone()], now);
+        let row = result["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "x")
+            .unwrap();
+        assert_eq!(row["elapsedMs"], elapsed);
+    }
+}
+
 #[test]
 fn first_finish_closes_session_across_partitions() {
     let start = ev(
@@ -243,13 +326,7 @@ fn reused_timer_keeps_controls_after_restart() {
 
 #[test]
 fn legacy_finish_survives_later_peer_pause() {
-    let start = ev(
-        "start",
-        "a",
-        1,
-        BASE_MS,
-        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
-    );
+    let start = focus_start("focus", 0);
     let pause = |id, time| {
         ev(
             id,
@@ -261,7 +338,7 @@ fn legacy_finish_survives_later_peer_pause() {
     };
     let finish = ev(
         "finish",
-        "a",
+        "focus",
         2,
         BASE_MS + 10000,
         json!({"type":"timer.finish","timerId":"focus"}),
