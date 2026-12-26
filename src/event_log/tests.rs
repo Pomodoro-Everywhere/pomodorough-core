@@ -228,7 +228,7 @@ fn reused_timer_keeps_controls_after_restart() {
     for action in [
         json!({"type":"timer.finish","timerId":"focus"}),
         json!({"type":"timer.pause","timerId":"focus","observedElapsedMs":2000}),
-        json!({"type":"timer.cancel","timerId":"focus"}),
+        json!({"type":"timer.cancel","timerId":"focus","observedElapsedMs":2000}),
     ] {
         let control = ev("control", "a", 2, BASE_MS + 10000, action);
         let old = compact(None, &[start.clone(), control.clone()], 2, now);
@@ -273,11 +273,6 @@ fn legacy_finish_survives_later_peer_pause() {
         .unwrap()
         .remove("observations");
     let late = compact(None, &[start.clone(), pause("late", 20000)], 2, now);
-    let joined = merge_snaps(&old, &late);
-    assert_eq!(
-        reduce(Some(&joined), &[], now)["history"][0]["elapsedMs"],
-        3000
-    );
     let resume = ev(
         "resume",
         "b",
@@ -286,7 +281,11 @@ fn legacy_finish_survives_later_peer_pause() {
         json!({"type":"timer.resume","timerId":"focus","observedElapsedMs":1500}),
     );
     let early = compact(None, &[start, resume.clone()], 2, now);
-    for joined in [merge_snaps(&old, &early), merge_snaps(&early, &old)] {
+    for joined in [
+        merge_snaps(&old, &late),
+        merge_snaps(&old, &early),
+        merge_snaps(&early, &old),
+    ] {
         assert_eq!(
             reduce(Some(&joined), &[], now)["history"][0]["elapsedMs"],
             3000

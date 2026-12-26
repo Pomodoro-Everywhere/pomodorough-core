@@ -145,10 +145,35 @@ fn merge_sessions(
     left
 }
 
-fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotSession {
+fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
+    if old.last_version <= start.started_version {
+        return;
+    }
+    old.started_version = start.started_version.clone();
+    old.started_at_ms = start.started_at_ms;
+    old.started_by_device_id
+        .clone_from(&start.started_by_device_id);
+    old.phase.clone_from(&start.phase);
+    old.planned_duration_ms = start.planned_duration_ms;
+    old.open_ended = start.open_ended;
+    old.observations = std::mem::take(&mut old.observations)
+        .into_iter()
+        .filter(|(key, _, _)| key > &start.started_version)
+        .map(|(key, elapsed, running)| (key, elapsed.min(start.elapsed_limit_ms()), running))
+        .collect();
+    old.elapsed_at_anchor_ms = old.elapsed_at_anchor_ms.min(start.elapsed_limit_ms());
+    if old.last_activation_version < start.started_version {
+        old.last_activation_version = start.started_version.clone();
+    }
+    if old.explicitly_finished() {
+        old.resolve_finish();
+    }
+}
+
+fn join_session_pair(mut left: SnapshotSession, mut right: SnapshotSession) -> SnapshotSession {
     match left.started_version.cmp(&right.started_version) {
-        std::cmp::Ordering::Greater => return left,
-        std::cmp::Ordering::Less => return right,
+        std::cmp::Ordering::Greater => rebase_controls(&mut right, &left),
+        std::cmp::Ordering::Less => rebase_controls(&mut left, &right),
         std::cmp::Ordering::Equal => {}
     }
     let left_task_ver = effective_task_version(&left);
@@ -163,7 +188,8 @@ fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotS
         (left.task_id.clone(), left_task_ver)
     };
     let max_act = effective_activation_version(&left).max(effective_activation_version(&right));
-    let right_wins = if left.explicitly_finished()
+    let right_wins = if left.started_version == right.started_version
+        && left.explicitly_finished()
         && right.explicitly_finished()
         && left.last_version != right.last_version
     {
@@ -182,6 +208,14 @@ fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotS
         winner.retain_legacy_anchor();
         other.retain_legacy_anchor();
     }
+    merge_observations(&mut winner, other, max_act);
+    winner
+}
+
+fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_act: VersionKey) {
+    if winner.started_version != other.started_version {
+        return;
+    }
     winner.observations.extend(other.observations);
     if !winner.explicitly_finished() {
         winner.last_activation_version = max_act;
@@ -190,11 +224,10 @@ fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotS
             .observations
             .retain(|(key, _, _)| *key < winner.last_version);
         if winner.observations.is_empty() {
-            return winner;
+            return;
         }
         winner.resolve_finish();
     }
-    winner
 }
 
 fn session_rank(session: &SnapshotSession) -> (&VersionKey, bool, &VersionKey, u8, i64) {

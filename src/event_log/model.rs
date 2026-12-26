@@ -270,6 +270,11 @@ impl SnapshotSession {
             .find(|(key, _, _)| *key < self.last_version && *key > self.started_version)
             .cloned()
             .unwrap_or((self.started_version.clone(), 0, true));
+        // Legacy snapshots retained the activation version but omitted its observation.
+        if anchor < self.last_activation_version && self.last_activation_version < self.last_version
+        {
+            return;
+        }
         let delta = if running {
             self.last_version.at_ms.saturating_sub(anchor.at_ms)
         } else {
