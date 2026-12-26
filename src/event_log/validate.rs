@@ -1,0 +1,293 @@
+use std::collections::BTreeMap;
+
+use chrono::NaiveDate;
+
+use crate::CoreError;
+use crate::sync_projection::{DURATION_PHASES, is_canonical_task_identity, is_valid_duration};
+
+use super::model::{
+    Event, EventAction, EventLogSnapshot, MAX_OPEN_ENDED_MS, MAX_PLAN_MS, MAX_SAFE_INTEGER,
+    MIN_PLAN_MS, SNAPSHOT_VERSION,
+};
+
+const MIN_ID_LEN: usize = 1;
+const MAX_ID_LEN: usize = 128;
+
+pub(crate) fn validate_timestamp_ms(ms: i64, field: &str) -> Result<(), CoreError> {
+    if !(1..=MAX_SAFE_INTEGER).contains(&ms) {
+        return Err(CoreError::InvalidInput(format!("invalid {field}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreError> {
+    if snapshot.version != SNAPSHOT_VERSION {
+        return Err(CoreError::InvalidInput(
+            "unsupported event log snapshot version".into(),
+        ));
+    }
+    if !(0..=MAX_SAFE_INTEGER).contains(&snapshot.compacted_up_to_seq)
+        || !(0..=MAX_SAFE_INTEGER).contains(&snapshot.compacted_at_ms)
+    {
+        return Err(CoreError::InvalidInput(
+            "invalid event log snapshot cursor".into(),
+        ));
+    }
+    validate_vector_clock(&snapshot.vector_clock)?;
+    validate_snapshot_durations(snapshot)
+}
+
+pub(crate) fn validate_vector_clock(clock: &BTreeMap<String, i64>) -> Result<(), CoreError> {
+    for (device_id, &seq) in clock {
+        validate_id(device_id, "vectorClock deviceId")?;
+        if !(0..=MAX_SAFE_INTEGER).contains(&seq) {
+            return Err(CoreError::InvalidInput(
+                "invalid vectorClock sequence".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_snapshot_durations(snapshot: &EventLogSnapshot) -> Result<(), CoreError> {
+    for phase in DURATION_PHASES {
+        let Some(duration) = snapshot.durations.get(phase) else {
+            return Err(CoreError::InvalidInput(
+                "missing duration phase in snapshot".into(),
+            ));
+        };
+        if !is_valid_duration(phase, duration.duration_ms) {
+            return Err(CoreError::InvalidInput(
+                "invalid duration in snapshot".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_and_dedup_events(events: Vec<Event>) -> Result<Vec<Event>, CoreError> {
+    let mut by_id: BTreeMap<String, Event> = BTreeMap::new();
+    for event in events {
+        validate_event(&event)?;
+        if let Some(existing) = by_id.get(&event.id) {
+            if !same_canonical_event(existing, &event) {
+                return Err(CoreError::InvalidInput(
+                    "conflicting duplicate event id".into(),
+                ));
+            }
+            continue;
+        }
+        by_id.insert(event.id.clone(), event);
+    }
+    Ok(by_id.into_values().collect())
+}
+
+fn same_canonical_event(left: &Event, right: &Event) -> bool {
+    left.id == right.id
+        && left.device_id == right.device_id
+        && left.origin_seq == right.origin_seq
+        && left.at_ms == right.at_ms
+        && left.action == right.action
+}
+
+pub(crate) fn validate_event(event: &Event) -> Result<(), CoreError> {
+    validate_id(&event.id, "event.id")?;
+    validate_id(&event.device_id, "event.deviceId")?;
+    if !(1..=MAX_SAFE_INTEGER).contains(&event.origin_seq) {
+        return Err(CoreError::InvalidInput("invalid event.originSeq".into()));
+    }
+    validate_timestamp_ms(event.at_ms, "event.atMs")?;
+    if let Some(seq) = event.seq {
+        if !(1..=MAX_SAFE_INTEGER).contains(&seq) {
+            return Err(CoreError::InvalidInput("invalid event.seq".into()));
+        }
+    }
+    validate_action(&event.action)
+}
+
+fn validate_action(action: &EventAction) -> Result<(), CoreError> {
+    match action {
+        EventAction::TimerStart { .. }
+        | EventAction::TimerPause { .. }
+        | EventAction::TimerResume { .. }
+        | EventAction::TimerFinish { .. }
+        | EventAction::TimerCancel { .. }
+        | EventAction::TimerClear { .. }
+        | EventAction::TimerRetarget { .. } => validate_timer_action(action),
+        EventAction::TaskUpsert { .. }
+        | EventAction::TaskRename { .. }
+        | EventAction::TaskDelete { .. }
+        | EventAction::TaskComplete { .. }
+        | EventAction::TaskPlan { .. } => validate_task_action(action),
+        EventAction::PrefDuration { phase, duration_ms } => {
+            validate_pref_duration(phase, *duration_ms)
+        }
+        EventAction::PrefAutoStart { .. } | EventAction::Unknown => Ok(()),
+        EventAction::PrefSelectedTask { task_id } => {
+            validate_optional_id(task_id.as_deref(), "taskId")
+        }
+    }
+}
+
+fn validate_timer_action(action: &EventAction) -> Result<(), CoreError> {
+    match action {
+        EventAction::TimerStart {
+            timer_id,
+            phase,
+            planned_duration_ms,
+            task_id,
+            open_ended,
+            after_timer_id,
+        } => validate_timer_start(
+            timer_id,
+            phase,
+            *planned_duration_ms,
+            task_id.as_deref(),
+            *open_ended,
+            after_timer_id.as_deref(),
+        ),
+        EventAction::TimerPause {
+            timer_id,
+            observed_elapsed_ms,
+        }
+        | EventAction::TimerResume {
+            timer_id,
+            observed_elapsed_ms,
+        }
+        | EventAction::TimerCancel {
+            timer_id,
+            observed_elapsed_ms,
+        } => {
+            validate_id(timer_id, "timerId")?;
+            validate_elapsed(*observed_elapsed_ms)
+        }
+        EventAction::TimerFinish { timer_id } | EventAction::TimerClear { timer_id } => {
+            validate_id(timer_id, "timerId")
+        }
+        EventAction::TimerRetarget { timer_id, task_id } => {
+            validate_id(timer_id, "timerId")?;
+            validate_optional_id(task_id.as_deref(), "taskId")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_task_action(action: &EventAction) -> Result<(), CoreError> {
+    match action {
+        EventAction::TaskUpsert { task_id, title } => validate_task_upsert(task_id, title),
+        EventAction::TaskRename {
+            task_id,
+            new_task_id,
+            title,
+        } => validate_task_rename(task_id, new_task_id, title),
+        EventAction::TaskDelete { task_id } | EventAction::TaskComplete { task_id, .. } => {
+            validate_id(task_id, "taskId")
+        }
+        EventAction::TaskPlan {
+            task_id,
+            day,
+            rank,
+            estimate,
+        } => validate_task_plan(task_id, day.as_deref(), *rank, *estimate),
+        _ => Ok(()),
+    }
+}
+
+fn validate_timer_start(
+    timer_id: &str,
+    phase: &str,
+    planned_duration_ms: i64,
+    task_id: Option<&str>,
+    open_ended: bool,
+    after_timer_id: Option<&str>,
+) -> Result<(), CoreError> {
+    validate_id(timer_id, "timerId")?;
+    if !DURATION_PHASES.contains(&phase) {
+        return Err(CoreError::InvalidInput("invalid timer phase".into()));
+    }
+    if !(MIN_PLAN_MS..=MAX_PLAN_MS).contains(&planned_duration_ms) {
+        return Err(CoreError::InvalidInput("invalid plannedDurationMs".into()));
+    }
+    if open_ended && phase != "focus" {
+        return Err(CoreError::InvalidInput(
+            "only focus sessions may be open-ended".into(),
+        ));
+    }
+    validate_optional_id(task_id, "taskId")?;
+    validate_optional_id(after_timer_id, "afterTimerId")
+}
+
+fn validate_task_upsert(task_id: &str, title: &str) -> Result<(), CoreError> {
+    validate_id(task_id, "taskId")?;
+    if !is_canonical_task_identity(task_id, title)? {
+        return Err(CoreError::InvalidInput(
+            "invalid task identity or title".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_task_rename(task_id: &str, new_task_id: &str, title: &str) -> Result<(), CoreError> {
+    validate_id(task_id, "taskId")?;
+    validate_id(new_task_id, "newTaskId")?;
+    if task_id == new_task_id || !is_canonical_task_identity(new_task_id, title)? {
+        return Err(CoreError::InvalidInput("invalid task rename".into()));
+    }
+    Ok(())
+}
+
+fn validate_task_plan(
+    task_id: &str,
+    day: Option<&str>,
+    rank: i64,
+    estimate: Option<u8>,
+) -> Result<(), CoreError> {
+    validate_id(task_id, "taskId")?;
+    if let Some(day) = day {
+        let valid = day.len() == 10
+            && NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                .is_ok_and(|parsed| parsed.format("%Y-%m-%d").to_string() == day);
+        if !valid {
+            return Err(CoreError::InvalidInput("invalid plan day".into()));
+        }
+    } else if rank != 0 {
+        return Err(CoreError::InvalidInput("invalid plan rank".into()));
+    }
+    if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&rank) {
+        return Err(CoreError::InvalidInput("invalid plan rank".into()));
+    }
+    if estimate.is_some_and(|value| !(1..=12).contains(&value)) {
+        return Err(CoreError::InvalidInput("invalid plan estimate".into()));
+    }
+    Ok(())
+}
+
+fn validate_pref_duration(phase: &str, duration_ms: i64) -> Result<(), CoreError> {
+    if !is_valid_duration(phase, duration_ms) {
+        return Err(CoreError::InvalidInput(
+            "invalid duration preference".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_elapsed(elapsed_ms: i64) -> Result<(), CoreError> {
+    if !(0..=MAX_OPEN_ENDED_MS).contains(&elapsed_ms) {
+        return Err(CoreError::InvalidInput("invalid observedElapsedMs".into()));
+    }
+    Ok(())
+}
+
+fn validate_id(value: &str, field: &str) -> Result<(), CoreError> {
+    if !(MIN_ID_LEN..=MAX_ID_LEN).contains(&value.len()) || value.trim() != value {
+        return Err(CoreError::InvalidInput(format!("invalid {field}")));
+    }
+    Ok(())
+}
+
+fn validate_optional_id(value: Option<&str>, field: &str) -> Result<(), CoreError> {
+    match value {
+        Some(id) => validate_id(id, field),
+        None => Ok(()),
+    }
+}
