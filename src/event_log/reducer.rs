@@ -232,10 +232,10 @@ fn apply_timer_activation(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer does not exist");
     };
-    restore_natural_completion_if_earlier(existing, version.at_ms);
     if existing.last_version >= version {
         return EventOutcome::ignored("stale timer transition");
     }
+    restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
     let limit = target.elapsed_limit_ms();
@@ -267,10 +267,10 @@ fn apply_timer_finish(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
     };
-    restore_natural_completion_if_earlier(existing, version.at_ms);
     if existing.last_version >= version {
         return EventOutcome::ignored("stale timer finish");
     }
+    restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
     if target.status == "running" {
@@ -298,10 +298,10 @@ fn apply_timer_cancel(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
     };
-    restore_natural_completion_if_earlier(existing, version.at_ms);
     if existing.last_version >= version {
         return EventOutcome::ignored("stale timer cancel");
     }
+    restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
     let limit = target.elapsed_limit_ms();
@@ -324,16 +324,11 @@ fn apply_timer_clear(
     timer_id: String,
 ) -> EventOutcome {
     auto_complete_all(state, version.at_ms);
-    let Some(target) = state.sessions.get_mut(&timer_id) else {
+    let Some(target) = state.sessions.get(&timer_id) else {
         return EventOutcome::ignored("timer cannot be cleared");
     };
-    let newer_than_session = target.last_version < version;
-    if newer_than_session {
-        target.last_intent_type = Some("clear".to_owned());
-        target.last_version = version.clone();
-    }
     let clear_reaches_current = state.current_timer_id.as_deref() == Some(timer_id.as_str())
-        && newer_than_session
+        && target.last_version < version
         && version >= state.current_timer_version
         && version > state.current_cleared_version;
     if clear_reaches_current {
@@ -643,14 +638,20 @@ fn maybe_promote_current(state: &mut EventLogSnapshot, timer_id: &str, version: 
 }
 
 fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
-    let starts: Vec<(VersionKey, String)> = state
-        .sessions
-        .values()
-        .map(|session| (session.started_version.clone(), session.timer_id.clone()))
-        .collect();
+    let mut boundaries: Vec<(VersionKey, String)> = Vec::new();
+    for session in state.sessions.values() {
+        boundaries.push((session.started_version.clone(), session.timer_id.clone()));
+        let act = effective_activation_version(session);
+        if act > session.started_version {
+            boundaries.push((act, session.timer_id.clone()));
+        }
+        if session.terminal_event_id.is_some() && session.superseded_by_timer_id.is_none() {
+            boundaries.push((session.last_version.clone(), session.timer_id.clone()));
+        }
+    }
     for session in state.sessions.values_mut() {
         let act_ver = effective_activation_version(session);
-        let next = starts
+        let next = boundaries
             .iter()
             .filter(|(ver, id)| *id != session.timer_id && *ver > act_ver)
             .min_by(|a, b| a.0.cmp(&b.0));

@@ -1100,3 +1100,83 @@ fn compact_retains_cross_device_transition_depending_on_gapped_start() {
     assert_eq!(reduced["history"].as_array().unwrap().len(), 1);
     assert_eq!(reduced["history"][0]["elapsedMs"], 14_000);
 }
+
+#[test]
+fn review_b2_and_b3_clear_does_not_block_early_cancel_and_resume_supersedes_late_overlap() {
+    // B2: start(1s, 60s), clear(62s) compacted before late offline cancel(10s, 9s).
+    let start = ev(
+        "b2-s",
+        "dev-a",
+        1,
+        BASE_MS + 1_000,
+        json!({"type": "timer.start", "timerId": "tm-b2", "phase": "focus", "plannedDurationMs": 60_000}),
+    );
+    let cancel = ev(
+        "b2-c",
+        "dev-a",
+        2,
+        BASE_MS + 10_000,
+        json!({"type": "timer.cancel", "timerId": "tm-b2", "observedElapsedMs": 9_000}),
+    );
+    let clear = ev(
+        "b2-cl",
+        "dev-b",
+        1,
+        BASE_MS + 62_000,
+        json!({"type": "timer.clear", "timerId": "tm-b2"}),
+    );
+    let now = BASE_MS + 80_000;
+    let oracle_b2 = reduce(None, &[start.clone(), cancel.clone(), clear.clone()], now);
+    let snap_clear = compact(None, &[start.clone(), clear.clone()], 2, now);
+    let from_compacted_b2 = reduce(Some(&snap_clear), std::slice::from_ref(&cancel), now);
+    let snap_cancel = compact(None, &[start, cancel], 2, now);
+    let merged_b2 = reduce(Some(&merge_snaps(&snap_clear, &snap_cancel)), &[], now);
+    assert_eq!(oracle_b2["history"][0]["status"], "cancelled");
+    assert_eq!(oracle_b2["history"][0]["elapsedMs"], 9_000);
+    assert_eq!(from_compacted_b2["history"], oracle_b2["history"]);
+    assert_eq!(merged_b2["history"], oracle_b2["history"]);
+    assert_eq!(from_compacted_b2["currentTimer"], Value::Null);
+    assert_eq!(merged_b2["currentTimer"], Value::Null);
+
+    // B3: start(tm-a, 1s), resume(tm-a, 21s) compacted before late offline start(tm-b, 11s).
+    let start_a = ev(
+        "b3-sa",
+        "dev-a",
+        1,
+        BASE_MS + 1_000,
+        json!({"type": "timer.start", "timerId": "tm-a", "phase": "focus", "plannedDurationMs": 60_000}),
+    );
+    let resume_a = ev(
+        "b3-ra",
+        "dev-a",
+        2,
+        BASE_MS + 21_000,
+        json!({"type": "timer.resume", "timerId": "tm-a", "observedElapsedMs": 15_000}),
+    );
+    let start_b = ev(
+        "b3-sb",
+        "dev-b",
+        1,
+        BASE_MS + 11_000,
+        json!({"type": "timer.start", "timerId": "tm-b", "phase": "focus", "plannedDurationMs": 60_000}),
+    );
+    let oracle_b3 = reduce(
+        None,
+        &[start_a.clone(), resume_a.clone(), start_b.clone()],
+        now,
+    );
+    let snap_a = compact(None, &[start_a, resume_a], 2, now);
+    let from_compacted_b3 = reduce(Some(&snap_a), std::slice::from_ref(&start_b), now);
+    let snap_b = compact(None, &[start_b], 1, now);
+    let merged_b3 = reduce(Some(&merge_snaps(&snap_a, &snap_b)), &[], now);
+    assert_eq!(from_compacted_b3["history"], oracle_b3["history"]);
+    assert_eq!(merged_b3["history"], oracle_b3["history"]);
+    let tm_b_hist = oracle_b3["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "tm-b")
+        .expect("tm-b in history");
+    assert_eq!(tm_b_hist["status"], "superseded");
+    assert_eq!(tm_b_hist["elapsedMs"], 10_000);
+}
