@@ -239,6 +239,7 @@ fn apply_timer_activation(
     if existing.explicitly_finished() && version >= existing.last_version {
         return EventOutcome::ignored("timer already finished");
     }
+    existing.retain_legacy_anchor();
     let observed_elapsed_ms = observed_elapsed_ms.clamp(0, existing.elapsed_limit_ms());
     existing
         .observations
@@ -286,6 +287,7 @@ fn apply_timer_finish(
     {
         return EventOutcome::ignored("stale timer finish");
     }
+    existing.retain_legacy_anchor();
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
@@ -319,6 +321,7 @@ fn apply_timer_cancel(
     if existing.explicitly_finished() || existing.last_version >= version {
         return EventOutcome::ignored("stale timer cancel");
     }
+    existing.retain_legacy_anchor();
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");

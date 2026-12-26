@@ -158,16 +158,21 @@ fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotS
         (left.task_id.clone(), left_task_ver)
     };
     let max_act = effective_activation_version(&left).max(effective_activation_version(&right));
-    let (mut winner, other) = if session_rank(&right) > session_rank(&left) {
+    let (mut winner, mut other) = if session_rank(&right) > session_rank(&left) {
         (right, left)
     } else {
         (left, right)
     };
     winner.task_id = task_id;
     winner.task_version = task_version;
-    winner.last_activation_version = max_act;
+    if winner.last_version != other.last_version {
+        winner.retain_legacy_anchor();
+        other.retain_legacy_anchor();
+    }
     winner.observations.extend(other.observations);
-    if winner.explicitly_finished() {
+    if !winner.explicitly_finished() {
+        winner.last_activation_version = max_act;
+    } else if !winner.observations.is_empty() {
         winner.resolve_finish();
     }
     winner

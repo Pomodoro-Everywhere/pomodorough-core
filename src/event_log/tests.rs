@@ -149,7 +149,7 @@ fn pre_observation_snapshot_preserves_paused_elapsed() {
             .remove("observations");
     }
     assert_eq!(merge_snaps(&finished, &finished), finished);
-    let result = reduce(Some(&paused), &[finish.clone()], now);
+    let result = reduce(Some(&paused), std::slice::from_ref(&finish), now);
     assert_eq!(result["history"][0]["elapsedMs"], 3000);
     let other = compact(None, &[start, finish], 2, now);
     let joined = merge_snaps(&paused, &other);

@@ -240,6 +240,18 @@ impl SnapshotSession {
         self.last_intent_type.as_deref() == Some("finish")
     }
 
+    pub(crate) fn retain_legacy_anchor(&mut self) {
+        if self.observations.is_empty()
+            && matches!(self.last_intent_type.as_deref(), Some("pause" | "resume"))
+        {
+            self.observations.insert((
+                self.last_version.clone(),
+                self.pre_auto_elapsed_ms.unwrap_or(self.elapsed_at_anchor_ms),
+                self.last_intent_type.as_deref() == Some("resume"),
+            ));
+        }
+    }
+
     pub(crate) fn resolve_finish(&mut self) {
         let (anchor, elapsed, running) = self
             .observations
