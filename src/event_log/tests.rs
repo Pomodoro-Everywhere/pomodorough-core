@@ -260,6 +260,33 @@ fn timer_partitions_match_full_replay() {
 }
 
 #[test]
+fn late_finish_removes_interruption_from_finished_peer() {
+    let now = BASE_MS + 30000;
+    let mut resume = control("resume", 15000, 5000);
+    resume["action"]["timerId"] = json!("y");
+    let prior = compact(
+        None,
+        &[
+            focus_start("y", 0),
+            focus_start("x", 10000),
+            resume,
+            control("finish", 20000, 0),
+        ],
+        4,
+        now,
+    );
+    let finish = ev(
+        "fy",
+        "fy",
+        1,
+        BASE_MS + 5000,
+        json!({"type":"timer.finish","timerId":"y"}),
+    );
+    let result = compact(Some(&prior), &[finish], 5, now);
+    assert_eq!(result["sessions"]["x"]["elapsedAtAnchorMs"], 10000);
+}
+
+#[test]
 fn earlier_finish_restores_before_next_action() {
     let now = BASE_MS + 30000;
     let prior = compact(
