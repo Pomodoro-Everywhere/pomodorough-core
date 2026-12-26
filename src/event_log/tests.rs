@@ -260,6 +260,18 @@ fn timer_partitions_match_full_replay() {
 }
 
 #[test]
+fn restart_preserves_first_interruption_of_peer() {
+    let now = BASE_MS + 30000;
+    let a = compact(None, &[focus_start("y", 0)], 1, now);
+    let starts = [focus_start("x", 10000), restart("b", 25000, 60000)];
+    let b = compact(None, &starts, 2, now);
+    for snapshot in [compact(Some(&a), &starts, 3, now), merge_snaps(&a, &b)] {
+        let result = reduce(Some(&snapshot), &[], now);
+        assert_eq!(result["history"][0]["elapsedMs"], 10000);
+    }
+}
+
+#[test]
 fn late_finish_removes_interruption_from_finished_peer() {
     let now = BASE_MS + 30000;
     let mut resume = control("resume", 15000, 5000);
