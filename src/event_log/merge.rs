@@ -163,7 +163,15 @@ fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotS
         (left.task_id.clone(), left_task_ver)
     };
     let max_act = effective_activation_version(&left).max(effective_activation_version(&right));
-    let (mut winner, mut other) = if session_rank(&right) > session_rank(&left) {
+    let right_wins = if left.explicitly_finished()
+        && right.explicitly_finished()
+        && left.last_version != right.last_version
+    {
+        right.last_version < left.last_version
+    } else {
+        session_rank(&right) > session_rank(&left)
+    };
+    let (mut winner, mut other) = if right_wins {
         (right, left)
     } else {
         (left, right)

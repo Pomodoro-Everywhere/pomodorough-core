@@ -60,7 +60,8 @@ the task and selection untouched. A newer task or selection in a snapshot
 can survive the start; the outcome is then `partial`. All readers must
 understand this action before writers enable it.
 
-An explicit finish wins over pause, resume or cancellation for that session.
+The earliest explicit finish in event order closes the session. Later finishes
+cannot extend it. An explicit finish wins over pause, resume or cancellation.
 The last observation before the finish determines elapsed time. Snapshots
 retain those observations so that a late finish can use the same anchor.
 

@@ -333,7 +333,7 @@ fn apply_timer_finish(
         return EventOutcome::ignored("timer is not active");
     };
     if version <= existing.started_version
-        || (existing.explicitly_finished() && existing.last_version >= version)
+        || (existing.explicitly_finished() && existing.last_version <= version)
     {
         return EventOutcome::ignored("stale timer finish");
     }
@@ -350,6 +350,7 @@ fn apply_timer_finish(
     target.pre_auto_elapsed_ms = None;
     target.last_intent_type = Some("finish".to_owned());
     target.last_version = version.clone();
+    target.observations.retain(|(key, _, _)| *key < version);
     target.resolve_finish();
     if state.current_timer_id.as_deref() == Some(&timer_id) {
         state.current_timer_version = version.clone();
