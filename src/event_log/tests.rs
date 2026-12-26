@@ -152,6 +152,69 @@ fn fingerprint_survives_clock_skew_compaction_and_duplicate_delivery() {
 }
 
 #[test]
+fn reused_timer_id_does_not_inherit_old_observations() {
+    let action =
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000});
+    let start = ev("start", "a", 1, BASE_MS, action.clone());
+    let pause = ev(
+        "pause",
+        "a",
+        2,
+        BASE_MS + 4000,
+        json!({"type":"timer.pause","timerId":"focus","observedElapsedMs":3000}),
+    );
+    let restart = ev("restart", "b", 1, BASE_MS + 5000, action);
+    let now = BASE_MS + 20000;
+    let old = compact(None, &[start, pause], 2, now);
+    let new = compact(None, &[restart], 1, now);
+    let joined = merge_snaps(&old, &new);
+    assert_eq!(joined["sessions"], new["sessions"]);
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["canonicalTimer"]["status"],
+        "running"
+    );
+}
+
+#[test]
+fn legacy_finish_survives_later_peer_pause() {
+    let start = ev(
+        "start",
+        "a",
+        1,
+        BASE_MS,
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
+    );
+    let pause = |id, time| {
+        ev(
+            id,
+            id,
+            1,
+            BASE_MS + time,
+            json!({"type":"timer.pause","timerId":"focus","observedElapsedMs":3000}),
+        )
+    };
+    let finish = ev(
+        "finish",
+        "a",
+        2,
+        BASE_MS + 10000,
+        json!({"type":"timer.finish","timerId":"focus"}),
+    );
+    let now = BASE_MS + 30000;
+    let mut old = compact(None, &[start.clone(), pause("early", 4000), finish], 3, now);
+    old["sessions"]["focus"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observations");
+    let late = compact(None, &[start, pause("late", 20000)], 2, now);
+    let joined = merge_snaps(&old, &late);
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["history"][0]["elapsedMs"],
+        3000
+    );
+}
+
+#[test]
 fn pre_observation_snapshot_preserves_paused_elapsed() {
     let start = ev(
         "start",
