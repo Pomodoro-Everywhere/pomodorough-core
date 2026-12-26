@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 
 use super::{CoreError, Input, Plan, Profile, evidence, invalid};
+use crate::timer::break_length;
 
 struct Context<'a> {
     input: &'a Input,
@@ -326,7 +327,9 @@ fn pending_generated(
     edge["sourceDayStart"] = bounds["sourceDayStart"].clone();
     edge["sourceDayEnd"] = bounds["sourceDayEnd"].clone();
     let phase = evidence::expected_phase(projection, source, &bounds)?;
-    if frozen_payload_requires_decision(context, parent, child, &phase) {
+    let duration =
+        break_length::after_row(&phase, &input.workspace["base"]["durationsMs"], source)?;
+    if frozen_payload_requires_decision(context, parent, child, (&phase, duration)) {
         unresolved(
             plan,
             child,
@@ -344,7 +347,7 @@ fn frozen_payload_requires_decision(
     context: &Context<'_>,
     source: &Value,
     start: &Value,
-    phase: &str,
+    expected: (&str, i64),
 ) -> bool {
     let batch = generated_batch(context, source, start);
     // A Finish preserves the Start's target payload, not every batch member.
@@ -355,12 +358,7 @@ fn frozen_payload_requires_decision(
             start["plannedDurationMs"].as_i64().unwrap(),
         )
     } else {
-        (
-            phase,
-            context.input.workspace["base"]["durationsMs"][phase]
-                .as_i64()
-                .unwrap(),
-        )
+        expected
     };
     batch.iter().any(|row| {
         !evidence::never_sent(context.input, "commands", row["id"].as_str().unwrap())
@@ -519,8 +517,9 @@ fn discharge(
         return Ok(());
     };
     let phase = evidence::expected_phase(&input.workspace["base"], source, &bounds)?;
+    let durations = &input.workspace["base"]["durationsMs"];
     if child["phase"] != phase
-        || child["plannedDurationMs"] != input.workspace["base"]["durationsMs"][&phase]
+        || child["plannedDurationMs"] != break_length::after_row(&phase, durations, source)?
     {
         unresolved(
             plan,

@@ -9,10 +9,15 @@ pub(crate) const SELECTION: Shape = Shape::Record(&[
     Field::required("explicit", Shape::Boolean),
 ]);
 
+const START_OPTIONS: &[Field] = &[
+    Field::optional("plannedDurationMs", Shape::Integer),
+    Field::optional("openEnded", Shape::Boolean),
+];
+
 const ACTIONS: &[Variant] = &[
     Variant {
         name: "start",
-        fields: &[],
+        fields: START_OPTIONS,
     },
     Variant {
         name: "pause",
@@ -36,7 +41,7 @@ const ACTIONS: &[Variant] = &[
     },
     Variant {
         name: "restart",
-        fields: &[],
+        fields: START_OPTIONS,
     },
     Variant {
         name: "selectPhase",

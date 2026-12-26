@@ -275,6 +275,8 @@ fn android_history(input: &Install, finish: &SentCommand) -> Vec<HistoryItem> {
             ended_at: Some(timer.anchor_at.clone()),
             task_id: timer.task_id.clone(),
             elapsed_ms: Some(timer.elapsed_at_anchor_ms),
+            started_at: timer.started_at.clone(),
+            open_ended: timer.open_ended,
         });
     }
     history

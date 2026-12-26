@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use chrono::{DateTime, Utc};
 
 use crate::CoreError;
-use crate::timer::WireCommand;
+use crate::timer::break_length::{self, Worked};
+use crate::timer::{CanonicalTimer, WireCommand};
 
 use super::{CanonicalResponse, TimerDependency};
 
@@ -389,7 +390,15 @@ impl GeneratedBreakContext<'_> {
         } else {
             "short_break"
         };
-        Ok((phase.to_owned(), self.response.durations_ms[phase]))
+        let focus = self
+            .response
+            .history
+            .iter()
+            .find(|row| row.timer_id == self.source().timer_id)
+            .map(Worked::from)
+            .or_else(|| exact_completed_timer(self.response, self.source()).map(Worked::from));
+        let duration_ms = break_length::after(phase, &self.response.durations_ms, focus);
+        Ok((phase.to_owned(), duration_ms))
     }
 
     fn normalize(
@@ -603,7 +612,17 @@ fn exact_focus_completion_time(
             .map(crate::timer::parse_time)
             .transpose();
     }
-    let exact_timer = response.canonical_timer.0.as_ref().filter(|timer| {
+    exact_completed_timer(response, source)
+        .map(|timer| crate::timer::parse_time(&timer.anchor_at))
+        .transpose()
+}
+
+/// The canonical timer when it is the focus that exactly this Finish completed.
+fn exact_completed_timer<'a>(
+    response: &'a CanonicalResponse,
+    source: &WireCommand,
+) -> Option<&'a CanonicalTimer> {
+    response.canonical_timer.0.as_ref().filter(|timer| {
         timer.id == source.timer_id
             && timer.phase == "focus"
             && timer.status == "completed"
@@ -611,10 +630,7 @@ fn exact_focus_completion_time(
                 .last_intent
                 .as_ref()
                 .is_some_and(|intent| intent.kind == "finish" && intent.command_id == source.id)
-    });
-    exact_timer
-        .map(|timer| crate::timer::parse_time(&timer.anchor_at))
-        .transpose()
+    })
 }
 
 fn completed_focus_count(

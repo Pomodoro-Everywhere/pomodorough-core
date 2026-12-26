@@ -398,10 +398,16 @@ fn effects(
             "pause" => "pauseAlarm",
             _ => "cancelAlarm",
         };
+        let remaining = command["plannedDurationMs"].as_i64().unwrap()
+            - command["observedElapsedMs"].as_i64().unwrap();
+        // Only an open-ended focus can pass its plan, and its alarm already rang.
+        let kind = if kind == "resumeAlarm" && remaining < 0 {
+            "cancelAlarm"
+        } else {
+            kind
+        };
         let mut effect = json!({"kind": kind, "timerId": command["timerId"]});
         if matches!(kind, "scheduleAlarm" | "resumeAlarm") {
-            let remaining = command["plannedDurationMs"].as_i64().unwrap()
-                - command["observedElapsedMs"].as_i64().unwrap();
             effect["durationMs"] = json!(remaining.max(1000));
             effect["phase"] = command["phase"].clone();
         }

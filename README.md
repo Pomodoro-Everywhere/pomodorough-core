@@ -52,6 +52,20 @@ overlap only as a validated terminal pair ([workspace terminal contract](WORKSPA
 The [dial definition](DIAL.md) holds the dial geometry and brand colours that every
 client draws, and the script that writes them for each platform.
 
+The [open-ended focus contract](OPEN_ENDED_FOCUS.md) defines `openEnded` starts
+that count past their plan, the recorded session start, one-off start lengths,
+and `timer.breakLength.v1`.
+
+The [typed start contract](START_TEXT.md) defines `start.parse.v1`, which reads
+lines such as `50 taxes`, `flow taxes` and `break 10` for every client.
+
+The [landscape contract](LANDSCAPE.md) defines `history.landscape.v1`, which turns
+finished sessions into the mountains every client draws.
+
+[`fixtures/today-v1.json`](fixtures/today-v1.json) holds raw inputs and exact answers
+for open-ended focus, break length, typed start, the day plan and the landscape.
+Clients and the server can decode it to prove they read those answers correctly.
+
 The [task rename contract](TASK_RENAME.md) defines the `rename` task operation
 and `task.carryHistory.v1`, which move finished history to a renamed task.
 
@@ -90,3 +104,9 @@ Local completion migration uses timestamp zero only for completed tasks.
 An explicit reopen is retained even when the task has no prior completion.
 The greatest (timestamp, lowercase edit UUID) wins per active task. Output is
 an array ordered by task UUID. Future edits beyond five minutes fail the batch.
+
+### Day plan
+
+`task.plans.v1` merges which day each task is planned for, its place in that day and
+its estimate, by the same rules as task completions. `task.planDay.v1` applies one user
+action and returns the lists every client shows. See [`DAY_PLAN.md`](DAY_PLAN.md).

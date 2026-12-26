@@ -21,6 +21,7 @@ const COMMAND: Shape = Shape::Fields(&[
     optional("hlcWallMs"),
     optional("hlcCounter"),
     optional("observedElapsedMs"),
+    optional("openEnded"),
     Field::optional("dependsOnCommandId", Shape::Nullable(&Shape::String)),
     Field::optional(
         "generatedByFinishCommandId",

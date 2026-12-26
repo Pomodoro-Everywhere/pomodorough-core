@@ -1,7 +1,7 @@
 //! Balanced integration test shard 1 of 4.
 //!
-//! Splitting the 112 integration modules across 4 binaries lets rustc run
-//! frontends in parallel across CPU cores while avoiding 112 redundant links.
+//! Splitting the 120 integration modules across 4 binaries lets rustc run
+//! frontends in parallel across CPU cores while avoiding 120 redundant links.
 //! Four externally referenced targets remain standalone in `Cargo.toml`.
 
 mod bootstrap_workspace_validation;
@@ -9,6 +9,7 @@ mod c2_round5_recursive_json_validation;
 mod completion_lifecycle;
 mod completion_plan;
 mod convergence;
+mod day_plan;
 mod dispatch;
 mod hlc_head;
 mod input_bounds;
@@ -29,6 +30,7 @@ mod reconciliation_clock_boundaries;
 mod reconciliation_duration_map;
 mod reconciliation_terminal_provenance;
 mod retarget_and_replay_pages;
+mod start_parse;
 mod trusted_clock;
 mod unit_negative;
 mod unit_positive;

@@ -124,9 +124,11 @@ fn restore_session(wire: WireSession) -> Result<Session, CoreError> {
         phase: wire.phase,
         status: wire.status,
         planned_duration_ms: wire.planned_duration_ms,
+        open_ended: wire.open_ended,
         elapsed_at_anchor_ms: wire.elapsed_at_anchor_ms,
         anchor_at: parse_time(&wire.anchor_at)?,
         started_at: parse_time(&wire.started_at)?,
+        start_recorded: !wire.start_estimated,
         started_by_device_id: wire.started_by_device_id,
         ended_at: wire.ended_at.as_deref().map(parse_time).transpose()?,
         last_command_id: wire.last_command_id,
@@ -139,7 +141,7 @@ fn restore_session(wire: WireSession) -> Result<Session, CoreError> {
         intent.device_id = None;
     }
     validate_canonical_timer(&canonical(&session))?;
-    if !(0..=session.planned_duration_ms).contains(&session.elapsed_at_anchor_ms) {
+    if !(0..=session.elapsed_limit_ms()).contains(&session.elapsed_at_anchor_ms) {
         return Err(CoreError::InvalidInput("invalid canonical timer".into()));
     }
     let terminal = !is_active(&session);

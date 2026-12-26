@@ -8,12 +8,14 @@ mod completion_plan;
 mod completion_schema;
 mod fixture_projection;
 mod history_carry;
+mod landscape;
 mod legacy_dependencies;
 mod legacy_preferences;
 mod ownership_plan;
 mod projection;
 mod read_model;
 mod reconciliation;
+mod start_text;
 mod strict_json;
 mod sync_projection;
 mod task;
@@ -258,7 +260,10 @@ fn dispatch_operation(operation: &str, input: &str) -> Result<String, CoreError>
         "projection.checkpointDelta.v1" => projection::delta::checkpoint_delta_json(input),
         "task.reduce.v1" => sync_projection::reduce_tasks_v1_json(input),
         "task.completions.v1" => task::completions::reduce_json(input),
+        "task.plans.v1" => task::plans::reduce_json(input),
+        "task.planDay.v1" => task::day_plan::plan_day_json(input),
         "task.identity.v1" => task::identity_json(input),
+        "start.parse.v1" => start_text::parse_json(input),
         "task.carryHistory.v1" => history_carry::carry_history_json(input),
         "duration.reduce.v1" => sync_projection::reduce_durations_v1_json(input),
         "autoStart.reduce.v1" => sync_projection::reduce_auto_start_v1_json(input),
@@ -281,7 +286,9 @@ fn dispatch_operation(operation: &str, input: &str) -> Result<String, CoreError>
         "bootstrap.workspacePlan.v1" => bootstrap::workspace::plan_json(input),
         "sync.batchPlan.v1" => batch_plan::plan_json(input),
         "timer.completionPlan.v1" => completion_plan::plan_v1_json(input),
+        "timer.breakLength.v1" => timer::break_length::plan_v1_json(input),
         "timer.completionState.v1" => completion_plan::state::plan_json(input),
+        "history.landscape.v1" => landscape::plan_v1_json(input),
         "hlc.head.v1" => clock::head_json(input),
         "clock.observe.v1" => trusted_clock::observe_json(input),
         "hlc.tick.v1" => clock::tick_json(input),

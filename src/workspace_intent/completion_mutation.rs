@@ -321,7 +321,7 @@ fn validate_boundary_retry(request: &Request) -> Result<(), CoreError> {
         || original > physical
         || observed.signed_duration_since(original).num_milliseconds() != 10
         || observed.signed_duration_since(original) != chrono::Duration::milliseconds(10)
-        || retry.measured_elapsed_ms < request.requested_timer.planned_duration_ms
+        || retry.measured_elapsed_ms < request.requested_timer.elapsed_limit_ms()
     {
         return Err(invalid("invalid Apple millisecond boundary retry"));
     }
@@ -414,6 +414,7 @@ fn stale(request: &Request, timer: &Value) -> Result<bool, CoreError> {
         "status",
         "phase",
         "plannedDurationMs",
+        "openEnded",
         "anchorAt",
         "elapsedAtAnchorMs",
         "taskId",

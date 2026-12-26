@@ -83,6 +83,13 @@ export function assertSelectionPreservation(cases, expected) {
   // workspace.completionMutation.v1, plus pwa-display-boolean and
   // pwa-display-false-wrapper of workspace.intent.v1. Every other envelope is
   // byte-identical.
-  assert.equal(JSON.stringify(preservationMetadata(cases, expected)), JSON.stringify(fixture("pwa-selection-preservation-v7")),
-    "The complete 2151 prior inputs and envelopes must remain preserved.");
+  //
+  // v8 supersedes v7 for recorded session starts and open-ended focus. The v7
+  // file stays immutable. All 2151 v7 cases keep their identity. 122 success
+  // envelopes change, only by gaining the `startedAt` of a session whose start
+  // is known, and 34 chained inputs change because they carry such a return.
+  // 28 structural rejections are added for the new `startedAt` and
+  // `openEnded` scalars. No error envelope of a retained case changes.
+  assert.equal(JSON.stringify(preservationMetadata(cases, expected)), JSON.stringify(fixture("pwa-selection-preservation-v8")),
+    "The complete 2179 prior inputs and envelopes must remain preserved.");
 }

@@ -319,6 +319,21 @@ fn canonical_only_source_keeps_reconciliation_fallback_but_not_planner_eligibili
 }
 
 #[test]
+fn a_break_grows_with_a_focus_that_only_the_canonical_timer_records() {
+    let mut case = ordinary();
+    case.history.truncate(2);
+    let mut input = reconcile_input(&case);
+    let timer = &mut input["response"]["canonicalTimer"];
+    timer["openEnded"] = json!(true);
+    timer["elapsedAtAnchorMs"] = json!(120_000);
+    let output = dispatch_envelope_json("reconcile.rebase.v3", &input.to_string());
+    let output: Value = serde_json::from_str(&output).unwrap();
+    let pending = &output["value"]["pending"][0];
+    assert_eq!(pending["phase"], "short_break");
+    assert_eq!(pending["plannedDurationMs"], 180_000);
+}
+
+#[test]
 fn out_of_day_source_preserves_each_operations_existing_boundary() {
     let case = ordinary();
     for (start, end) in [

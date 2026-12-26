@@ -41,7 +41,7 @@
       "expectedWorkspace": {
         "canonicalTimer": {"id": "timer-a", "phase": "focus", "status": "running",
           "plannedDurationMs": 60000, "elapsedAtAnchorMs": 0, "anchorAt": "2026-07-20T12:00:00Z",
-          "startedByDeviceId": "device-a",
+          "startedAt": "2026-07-20T12:00:00Z", "startedByDeviceId": "device-a",
            "lastIntent": {"type": "start", "commandId": "start", "occurredAt": "2026-07-20T12:00:00Z", "deviceId": "device-a"}},
         "history": [], "tasks": [],
         "durationsMs": {"focus": 1800000, "short_break": 300000, "long_break": 900000},

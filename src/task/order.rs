@@ -137,6 +137,11 @@ fn fold_case(character: char) -> FoldedChars {
     character.to_uppercase().flat_map(char::to_lowercase)
 }
 
+/// A title without letter case, for comparing what the user typed.
+pub(crate) fn fold_title(title: &str) -> String {
+    title.chars().flat_map(fold_case).collect()
+}
+
 /// A title's tokens as bytes whose bytewise order is the token order: a title
 /// whose tokens are a prefix of another's lists first. Titles with equal keys
 /// differ only in leading zeros or case; the raw title must break that tie.

@@ -65,6 +65,18 @@ pub(crate) fn decode_object<T: DeserializeOwned>(
     Ok(serde_json::from_str(input)?)
 }
 
+/// Decode the request of an operation that has no older callers: duplicate,
+/// missing, unknown and mistyped fields all fail.
+pub(crate) fn decode_record<T: DeserializeOwned>(
+    input: &str,
+    record: &shape::Shape,
+) -> Result<T, CoreError> {
+    crate::check_input_len(input)?;
+    let value = parse(input)?;
+    shape::validate(&value, record, "")?;
+    Ok(serde_json::from_value(value)?)
+}
+
 pub(crate) fn object_field<'a>(
     parent: &'a Map<String, Value>,
     field: &str,
