@@ -145,6 +145,7 @@ fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
     if old.last_version <= start.started_version {
         return;
     }
+    old.retain_legacy_anchor();
     old.started_version = start.started_version.clone();
     old.started_at_ms = start.started_at_ms;
     old.started_by_device_id
@@ -152,21 +153,31 @@ fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.phase.clone_from(&start.phase);
     old.planned_duration_ms = start.planned_duration_ms;
     old.open_ended = start.open_ended;
-    old.observations = std::mem::take(&mut old.observations)
-        .into_iter()
-        .filter(|(key, _, _)| key > &start.started_version)
-        .map(|(key, elapsed, running)| (key, elapsed.min(start.elapsed_limit_ms()), running))
-        .collect();
-    old.elapsed_at_anchor_ms = old.elapsed_at_anchor_ms.min(start.elapsed_limit_ms());
+    old.observations
+        .retain(|(key, _, _)| key > &start.started_version);
     if old.last_activation_version < start.started_version {
         old.last_activation_version = start.started_version.clone();
     }
     if old.explicitly_finished() {
         old.resolve_finish();
+    } else if old.status == "cancelled" {
+        old.elapsed_at_anchor_ms = old
+            .observations
+            .iter()
+            .next_back()
+            .map_or(old.elapsed_at_anchor_ms, |(_, elapsed, _)| *elapsed)
+            .min(old.elapsed_limit_ms());
+    } else {
+        old.pre_auto_anchor_at_ms = None;
+        old.pre_auto_elapsed_ms = None;
+        super::reducer::restore_displaced(old);
     }
 }
 
-fn join_session_pair(mut left: SnapshotSession, mut right: SnapshotSession) -> SnapshotSession {
+pub(super) fn join_session_pair(
+    mut left: SnapshotSession,
+    mut right: SnapshotSession,
+) -> SnapshotSession {
     match left.started_version.cmp(&right.started_version) {
         std::cmp::Ordering::Greater => rebase_controls(&mut right, &left),
         std::cmp::Ordering::Less => rebase_controls(&mut left, &right),

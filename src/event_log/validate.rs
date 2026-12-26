@@ -54,9 +54,7 @@ fn validate_snapshot_sessions(
             validate_id(&key.id, "observation id")?;
             validate_id(&key.device_id, "observation deviceId")?;
             validate_timestamp_ms(key.at_ms, "observation atMs")?;
-            if key <= &session.started_version
-                || !(0..=session.elapsed_limit_ms()).contains(elapsed)
-            {
+            if key <= &session.started_version || !(0..=MAX_OPEN_ENDED_MS).contains(elapsed) {
                 return Err(CoreError::InvalidInput("invalid timer observation".into()));
             }
         }

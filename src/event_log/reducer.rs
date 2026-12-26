@@ -197,15 +197,13 @@ fn start_task_focus(
             after_timer_id: None,
         },
     );
-    if outcome.status != "applied" {
-        return outcome;
-    }
     let task = apply_task_upsert(state, version.clone(), task_id.clone(), title);
     let selection = apply_pref_selected_task(state, version, Some(task_id));
-    if task.status != "applied" || selection.status != "applied" {
+    let applied = [&outcome, &task, &selection].map(|part| part.status == "applied");
+    if applied.contains(&true) && applied.contains(&false) {
         return EventOutcome {
             status: "partial",
-            reason: Some("focus started; newer task or selection retained"),
+            reason: Some("newer timer, task or selection retained"),
         };
     }
     outcome
@@ -235,12 +233,15 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
     if state
         .sessions
         .get(&args.timer_id)
-        .is_some_and(|existing| existing.last_version >= args.version)
+        .is_some_and(|existing| existing.started_version >= args.version)
     {
         return EventOutcome::ignored("stale timer start");
     }
     supersede_active_before(state, &args.timer_id, &args.version);
-    let session = new_started_session(&args);
+    let mut session = new_started_session(&args);
+    if let Some(prior) = state.sessions.remove(&args.timer_id) {
+        session = super::merge::join_session_pair(session, prior);
+    }
     state.sessions.insert(args.timer_id.clone(), session);
     maybe_promote_current(state, &args.timer_id, &args.version);
     EventOutcome::applied()
@@ -290,7 +291,6 @@ fn apply_timer_activation(
         return EventOutcome::ignored("timer already finished");
     }
     existing.retain_legacy_anchor();
-    let observed_elapsed_ms = observed_elapsed_ms.clamp(0, existing.elapsed_limit_ms());
     existing
         .observations
         .insert((version.clone(), observed_elapsed_ms, status == "running"));
@@ -305,7 +305,7 @@ fn apply_timer_activation(
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
     target.status = status.to_owned();
-    target.elapsed_at_anchor_ms = observed_elapsed_ms;
+    target.elapsed_at_anchor_ms = observed_elapsed_ms.clamp(0, target.elapsed_limit_ms());
     target.anchor_at_ms = version.at_ms;
     target.ended_at_ms = None;
     target.terminal_event_id = None;
@@ -374,11 +374,9 @@ fn apply_timer_cancel(
     }
     existing.retain_legacy_anchor();
     if !existing.explicitly_finished() || version < existing.last_version {
-        existing.observations.insert((
-            version.clone(),
-            observed_elapsed_ms.clamp(0, existing.elapsed_limit_ms()),
-            false,
-        ));
+        existing
+            .observations
+            .insert((version.clone(), observed_elapsed_ms, false));
     }
     if existing.explicitly_finished() {
         existing.resolve_finish();
@@ -413,12 +411,13 @@ fn apply_timer_clear(
     let Some(target) = state.sessions.get(&timer_id) else {
         return EventOutcome::ignored("timer cannot be cleared");
     };
-    let clear_reaches_current = state.current_timer_id.as_deref() == Some(timer_id.as_str())
-        && target.last_version < version
-        && version >= state.current_timer_version
-        && version > state.current_cleared_version;
-    if clear_reaches_current {
-        state.current_timer_id = None;
+    if state.current_timer_id.as_deref() == Some(timer_id.as_str())
+        && target.started_version < version
+        && version > state.current_cleared_version
+    {
+        if target.last_version < version {
+            state.current_timer_id = None;
+        }
         state.current_cleared_version = version;
     }
     EventOutcome::applied()
@@ -700,6 +699,7 @@ fn supersede_active_before(state: &mut EventLogSnapshot, incoming_id: &str, vers
 }
 
 fn supersede_session(session: &mut SnapshotSession, version: &VersionKey, replacement_id: &str) {
+    session.retain_legacy_anchor();
     if session.status == "running" {
         session.elapsed_at_anchor_ms = elapsed_at_ms(session, version.at_ms);
     }
@@ -723,7 +723,8 @@ fn maybe_promote_current(state: &mut EventLogSnapshot, timer_id: &str, version: 
     }
 }
 
-fn restore_displaced(session: &mut SnapshotSession) {
+pub(super) fn restore_displaced(session: &mut SnapshotSession) {
+    session.retain_legacy_anchor();
     let activation = effective_activation_version(session);
     let (_, elapsed, running) = session
         .observations
@@ -732,7 +733,7 @@ fn restore_displaced(session: &mut SnapshotSession) {
         .cloned()
         .unwrap_or((activation.clone(), 0, true));
     session.status = if running { "running" } else { "paused" }.to_owned();
-    session.elapsed_at_anchor_ms = elapsed;
+    session.elapsed_at_anchor_ms = elapsed.min(session.elapsed_limit_ms());
     session.anchor_at_ms = activation.at_ms;
     session.last_version = activation;
     session.ended_at_ms = None;
@@ -759,7 +760,7 @@ fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
             .filter(|(ver, id)| *id != session.timer_id && *ver > act_ver)
             .min_by(|a, b| a.0.cmp(&b.0));
         if session.status == "superseded"
-            && next.is_none()
+            && next.is_none_or(|(version, _)| version != &session.last_version)
             && session.superseded_by_timer_id.as_ref().is_some_and(|id| {
                 boundaries
                     .iter()

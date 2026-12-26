@@ -55,9 +55,9 @@ All domain mutations live in one tagged enum (`action.type`):
 Unknown `action.type` values are ignored cleanly (forward compatibility).
 
 Core 0.64.0 uses the event ID as the intent ID for `task.startFocus`.
-Persist this one event before confirming the action. A stale timer start leaves
-the task and selection untouched. A newer task or selection in a snapshot
-can survive the start; the outcome is then `partial`. All readers must
+Persist this one event before confirming the action. Each field retains the
+newest change, so a later timer restart preserves the original task and
+selection. A mixed outcome is `partial`. All readers must
 understand this action before writers enable it.
 
 The earliest explicit finish in event order closes the session. Later finishes

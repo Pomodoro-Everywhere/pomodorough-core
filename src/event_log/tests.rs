@@ -83,7 +83,7 @@ fn plan_delta(
 }
 
 #[test]
-fn task_focus_has_one_outcome_and_stale_start_leaves_no_task() {
+fn task_focus_has_one_outcome_and_matches_replay_after_restart() {
     let task = task_id_for("Draft");
     let intent = ev(
         "intent",
@@ -114,9 +114,10 @@ fn task_focus_has_one_outcome_and_stale_start_leaves_no_task() {
     let snapshot = compact(None, &[newer], 1, now);
     let result = reduce(Some(&snapshot), &[intent], now);
     assert_eq!(result["tasks"], replay["tasks"]);
-    assert_eq!(result["outcomes"]["intent"]["status"], "ignored");
-    assert_eq!(result["tasks"], json!([]));
-    assert!(result["selectedTaskId"].is_null());
+    assert_eq!(result["outcomes"]["intent"]["status"], "partial");
+    assert_eq!(result["tasks"][0]["title"], "Draft");
+    assert_eq!(result["selectedTaskId"], task);
+    assert_eq!(result["canonicalTimer"], replay["canonicalTimer"]);
 }
 
 #[test]

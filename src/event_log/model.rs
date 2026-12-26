@@ -251,14 +251,26 @@ impl SnapshotSession {
 
     pub(crate) fn retain_legacy_anchor(&mut self) {
         if self.observations.is_empty()
-            && matches!(self.last_intent_type.as_deref(), Some("pause" | "resume"))
+            && matches!(
+                self.last_intent_type.as_deref(),
+                Some("pause" | "resume" | "cancel")
+            )
         {
-            self.observations.insert((
-                self.last_version.clone(),
-                self.pre_auto_elapsed_ms
-                    .unwrap_or(self.elapsed_at_anchor_ms),
-                self.last_intent_type.as_deref() == Some("resume"),
-            ));
+            let running = self.last_intent_type.as_deref() == Some("resume");
+            let mut elapsed = self
+                .pre_auto_elapsed_ms
+                .unwrap_or(self.elapsed_at_anchor_ms);
+            let mut key = self.last_version.clone();
+            if self.status == "superseded" {
+                key = self.last_activation_version.clone();
+                if key.is_empty() {
+                    return;
+                }
+                if running {
+                    elapsed = (elapsed - (self.anchor_at_ms - key.at_ms)).max(0);
+                }
+            }
+            self.observations.insert((key, elapsed, running));
         }
     }
 
