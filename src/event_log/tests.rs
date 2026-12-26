@@ -218,6 +218,30 @@ fn reused_timer_id_does_not_inherit_old_observations() {
 }
 
 #[test]
+fn reused_timer_keeps_controls_after_restart() {
+    let action =
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000});
+    let start = ev("start", "a", 1, BASE_MS, action.clone());
+    let restart = ev("restart", "b", 1, BASE_MS + 5000, action);
+    let now = BASE_MS + 20000;
+    let new = compact(None, std::slice::from_ref(&restart), 1, now);
+    for action in [
+        json!({"type":"timer.finish","timerId":"focus"}),
+        json!({"type":"timer.pause","timerId":"focus","observedElapsedMs":2000}),
+        json!({"type":"timer.cancel","timerId":"focus"}),
+    ] {
+        let control = ev("control", "a", 2, BASE_MS + 10000, action);
+        let old = compact(None, &[start.clone(), control.clone()], 2, now);
+        let expected = reduce(None, &[start.clone(), restart.clone(), control], now);
+        for joined in [merge_snaps(&old, &new), merge_snaps(&new, &old)] {
+            let actual = reduce(Some(&joined), &[], now);
+            assert_eq!(actual["canonicalTimer"], expected["canonicalTimer"]);
+            assert_eq!(actual["history"], expected["history"]);
+        }
+    }
+}
+
+#[test]
 fn legacy_finish_survives_later_peer_pause() {
     let start = ev(
         "start",
@@ -248,10 +272,28 @@ fn legacy_finish_survives_later_peer_pause() {
         .as_object_mut()
         .unwrap()
         .remove("observations");
-    let late = compact(None, &[start, pause("late", 20000)], 2, now);
+    let late = compact(None, &[start.clone(), pause("late", 20000)], 2, now);
     let joined = merge_snaps(&old, &late);
     assert_eq!(
         reduce(Some(&joined), &[], now)["history"][0]["elapsedMs"],
+        3000
+    );
+    let resume = ev(
+        "resume",
+        "b",
+        1,
+        BASE_MS + 2000,
+        json!({"type":"timer.resume","timerId":"focus","observedElapsedMs":1500}),
+    );
+    let early = compact(None, &[start, resume.clone()], 2, now);
+    for joined in [merge_snaps(&old, &early), merge_snaps(&early, &old)] {
+        assert_eq!(
+            reduce(Some(&joined), &[], now)["history"][0]["elapsedMs"],
+            3000
+        );
+    }
+    assert_eq!(
+        reduce(Some(&old), &[resume], now)["history"][0]["elapsedMs"],
         3000
     );
 }
