@@ -1,0 +1,113 @@
+# Sync v2: Unified Append-Only Event Log & Compaction
+
+Sync v2 replaces the 7-table, snapshot-reconciliation v1 sync pipeline with a
+**single append-only event log** shared across:
+
+- `pomodorough-core` (authoritative deterministic reducer, compactor, CRDT snapshot join)
+- `server` (SQLite `sync_events` + `log_compaction` + `POST /api/v2/sync` + SSE `headSeq`)
+- Iroh P2P rooms (identical event records + per-origin vector-clock delta exchange + CRDT snapshot join)
+- All clients (Web PWA, Desktop, Android, Apple)
+
+## 1. Event Envelope
+
+Every domain mutation is one immutable event:
+
+```json
+{
+  "id": "0195f1a2-7c00-7000-8000-000000000001",
+  "deviceId": "dev-apple-01",
+  "originSeq": 14,
+  "atMs": 1766728800000,
+  "action": { "type": "timer.start", "timerId": "t-1", "phase": "focus", "plannedDurationMs": 1500000 }
+}
+```
+
+- `id`: globally unique client-generated ID (8..=128 ASCII chars). Idempotency key.
+- `deviceId`: originating device ID (8..=128 ASCII chars).
+- `originSeq`: strictly positive monotonic integer (`1..=MAX_SAFE_INTEGER`) per `deviceId`. Drives Iroh vector-clock delta sync and post-compaction duplicate detection.
+- `atMs`: monotonic logical wall timestamp in UTC milliseconds (`1..=MAX_SAFE_INTEGER`), generated locally as `max(localWallNowMs, maxSeenAtMs + 1)`.
+- Total deterministic order: `(atMs, deviceId, id)`.
+- Server adds one monotonic cursor column on insert: `seq` (`1, 2, 3, ...`).
+
+## 2. Action Union
+
+All domain mutations live in one tagged enum (`action.type`):
+
+| Domain | `action.type` | Fields |
+| --- | --- | --- |
+| Timer | `timer.start` | `timerId`, `phase`, `plannedDurationMs`, `taskId?`, `openEnded?`, `afterTimerId?` |
+| Timer | `timer.pause` | `timerId`, `observedElapsedMs` |
+| Timer | `timer.resume` | `timerId`, `observedElapsedMs` |
+| Timer | `timer.finish` | `timerId` |
+| Timer | `timer.cancel` | `timerId`, `observedElapsedMs` |
+| Timer | `timer.clear` | `timerId` |
+| Timer | `timer.retarget` | `timerId`, `taskId` (`string \| null`) |
+| Task | `task.upsert` | `taskId`, `title` |
+| Task | `task.rename` | `taskId`, `newTaskId`, `title` |
+| Task | `task.delete` | `taskId` |
+| Task | `task.complete` | `taskId`, `done` |
+| Task | `task.plan` | `taskId`, `day` (`YYYY-MM-DD \| null`), `rank`, `estimate` (`1..=12 \| null`) |
+| Pref | `pref.duration` | `phase`, `durationMs` |
+| Pref | `pref.autoStart` | `enabled` |
+| Pref | `pref.selectedTask` | `taskId` (`string \| null`) |
+
+Unknown `action.type` values are ignored cleanly (forward compatibility).
+
+## 3. Server Delta Protocol (`POST /api/v2/sync`)
+
+Request:
+
+```json
+{
+  "deviceId": "dev-apple-01",
+  "afterSeq": 41,
+  "expectedLogEpoch": 1,
+  "limit": 500,
+  "push": [ ... ]
+}
+```
+
+Response:
+
+```json
+{
+  "serverTimeMs": 1766728900000,
+  "logEpoch": 1,
+  "reset": false,
+  "headSeq": 45,
+  "baseSeq": 0,
+  "hasMore": false,
+  "snapshot": null,
+  "acks": [ { "id": "...", "status": "accepted", "seq": 43 } ],
+  "events": [ { "seq": 42, "id": "...", "deviceId": "...", "originSeq": 10, "atMs": ..., "action": ... } ]
+}
+```
+
+- Normal delta sync returns only `events` with `seq > afterSeq` (`snapshot: null`).
+- If `afterSeq < compactedSeq` (a long-offline client catching up after log shrinkage) or `expectedLogEpoch != logEpoch`, the server returns `snapshot` + `baseSeq = compactedSeq` + tail `events` with `seq > compactedSeq`, while still accepting and appending any offline `push` events first.
+- Bootstrap `replace_remote` uses `POST /api/v2/sync/reset`, which increments `logEpoch`, clears `sync_events` and `log_compaction`, and inserts the replacement events atomically.
+
+## 4. Log Shrinkage (Compaction) & Long-Offline Safety
+
+Both the server and Iroh peers compact old events into an `EventLogSnapshot`:
+
+- Every LWW register (`tasks` including tombstones, `renames`, `completions`, `plans`, `durations`, `autoStart`, `selectedTask`) retains its winning `VersionKey = (atMs, deviceId, id)`.
+- Every timer session retains `startedVersion`, `lastVersion`, and terminal state.
+- `vectorClock` tracks `{ deviceId -> maxCompactedOriginSeq }` so retried pre-compaction events are recognized as duplicates even after their rows are deleted.
+- Compaction prefers `min(last_synced_seq)` across active devices (seen within 30 days) minus a retained tail, and enforces a hard cap (`maxUncompactedEvents`) so an abandoned offline device never blocks database shrinkage.
+- When a long-offline device reconnects after compaction, its offline events replay cleanly on top of the compacted snapshot without clobbering newer edits or resurrecting deleted tasks.
+
+## 5. Iroh P2P Sync
+
+Iroh uses the exact same `Event` and `EventLogSnapshot` types:
+
+- Peers exchange `{ deviceId, vectorClock, compactedClock }`.
+- Core's `eventLog.planPeerDelta.v1` decides whether the remote peer needs the local compacted snapshot and computes the exact `(deviceId, afterOriginSeq)` delta ranges to send.
+- When both peers have independently compacted, Core's `eventLog.mergeSnapshots.v1` performs a commutative, associative, idempotent CRDT join of their snapshots before applying the delta events.
+
+## 6. Core Dispatch Operations
+
+- `eventLog.reduce.v1`: `{ snapshot?, events, nowMs } -> ReducedState`
+- `eventLog.compact.v1`: `{ snapshot?, events, compactedUpToSeq, nowMs } -> { snapshot, uncompactedEventIds }` (advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events, and rejects snapshots exceeding the 12 MiB reopenable checkpoint bound)
+- `eventLog.mergeSnapshots.v1`: `{ left, right } -> { snapshot }`
+- `eventLog.planPeerDelta.v1`: `{ localClock, localCompactedClock, remoteClock, remoteCompactedClock } -> { sendSnapshot, sendAfter, requestSnapshot }`

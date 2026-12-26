@@ -6,6 +6,7 @@ mod bootstrap;
 mod clock;
 mod completion_plan;
 mod completion_schema;
+mod event_log;
 mod fixture_projection;
 mod history_carry;
 mod landscape;
@@ -289,6 +290,10 @@ fn dispatch_operation(operation: &str, input: &str) -> Result<String, CoreError>
         "timer.breakLength.v1" => timer::break_length::plan_v1_json(input),
         "timer.completionState.v1" => completion_plan::state::plan_json(input),
         "history.landscape.v1" => landscape::plan_v1_json(input),
+        "eventLog.reduce.v1" => event_log::reduce_v1_json(input),
+        "eventLog.compact.v1" => event_log::compact_v1_json(input),
+        "eventLog.mergeSnapshots.v1" => event_log::merge_snapshots_v1_json(input),
+        "eventLog.planPeerDelta.v1" => event_log::plan_peer_delta_v1_json(input),
         "hlc.head.v1" => clock::head_json(input),
         "clock.observe.v1" => trusted_clock::observe_json(input),
         "hlc.tick.v1" => clock::tick_json(input),

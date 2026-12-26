@@ -1,0 +1,437 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::timer::{CanonicalTimer, HistoryItem};
+
+pub(crate) const SNAPSHOT_VERSION: u32 = 1;
+pub(crate) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+pub(crate) const MAX_SNAPSHOT_BYTES: usize = 12 * 1024 * 1024;
+pub(crate) const MIN_PLAN_MS: i64 = 60_000;
+pub(crate) const MAX_PLAN_MS: i64 = 14_400_000;
+pub(crate) const MAX_OPEN_ENDED_MS: i64 = 86_400_000;
+
+pub(crate) type VectorClock = BTreeMap<String, i64>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VersionKey {
+    pub(crate) at_ms: i64,
+    pub(crate) device_id: String,
+    pub(crate) id: String,
+}
+
+impl VersionKey {
+    pub(crate) fn from_event(event: &Event) -> Self {
+        Self {
+            at_ms: event.at_ms,
+            device_id: event.device_id.clone(),
+            id: event.id.clone(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.at_ms == 0 && self.device_id.is_empty() && self.id.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Event {
+    pub(crate) id: String,
+    pub(crate) device_id: String,
+    pub(crate) origin_seq: i64,
+    pub(crate) at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) seq: Option<i64>,
+    pub(crate) action: EventAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type")]
+pub(crate) enum EventAction {
+    #[serde(rename = "timer.start", rename_all = "camelCase")]
+    TimerStart {
+        timer_id: String,
+        phase: String,
+        planned_duration_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        open_ended: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_timer_id: Option<String>,
+    },
+    #[serde(rename = "timer.pause", rename_all = "camelCase")]
+    TimerPause {
+        timer_id: String,
+        observed_elapsed_ms: i64,
+    },
+    #[serde(rename = "timer.resume", rename_all = "camelCase")]
+    TimerResume {
+        timer_id: String,
+        observed_elapsed_ms: i64,
+    },
+    #[serde(rename = "timer.finish", rename_all = "camelCase")]
+    TimerFinish { timer_id: String },
+    #[serde(rename = "timer.cancel", rename_all = "camelCase")]
+    TimerCancel {
+        timer_id: String,
+        observed_elapsed_ms: i64,
+    },
+    #[serde(rename = "timer.clear", rename_all = "camelCase")]
+    TimerClear { timer_id: String },
+    #[serde(rename = "timer.retarget", rename_all = "camelCase")]
+    TimerRetarget {
+        timer_id: String,
+        task_id: Option<String>,
+    },
+    #[serde(rename = "task.upsert", rename_all = "camelCase")]
+    TaskUpsert { task_id: String, title: String },
+    #[serde(rename = "task.rename", rename_all = "camelCase")]
+    TaskRename {
+        task_id: String,
+        new_task_id: String,
+        title: String,
+    },
+    #[serde(rename = "task.delete", rename_all = "camelCase")]
+    TaskDelete { task_id: String },
+    #[serde(rename = "task.complete", rename_all = "camelCase")]
+    TaskComplete { task_id: String, done: bool },
+    #[serde(rename = "task.plan", rename_all = "camelCase")]
+    TaskPlan {
+        task_id: String,
+        day: Option<String>,
+        rank: i64,
+        estimate: Option<u8>,
+    },
+    #[serde(rename = "pref.duration", rename_all = "camelCase")]
+    PrefDuration { phase: String, duration_ms: i64 },
+    #[serde(rename = "pref.autoStart", rename_all = "camelCase")]
+    PrefAutoStart { enabled: bool },
+    #[serde(rename = "pref.selectedTask", rename_all = "camelCase")]
+    PrefSelectedTask { task_id: Option<String> },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EventLogSnapshot {
+    pub(crate) version: u32,
+    pub(crate) compacted_up_to_seq: i64,
+    pub(crate) compacted_at_ms: i64,
+    #[serde(default)]
+    pub(crate) vector_clock: VectorClock,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) current_timer_id: Option<String>,
+    #[serde(default)]
+    pub(crate) current_timer_version: VersionKey,
+    #[serde(default)]
+    pub(crate) current_cleared_version: VersionKey,
+    #[serde(default)]
+    pub(crate) sessions: BTreeMap<String, SnapshotSession>,
+    #[serde(default)]
+    pub(crate) tasks: BTreeMap<String, SnapshotTask>,
+    #[serde(default)]
+    pub(crate) renames: BTreeMap<String, SnapshotRename>,
+    #[serde(default)]
+    pub(crate) completions: BTreeMap<String, SnapshotCompletion>,
+    #[serde(default)]
+    pub(crate) plans: BTreeMap<String, SnapshotPlan>,
+    #[serde(default = "default_durations")]
+    pub(crate) durations: BTreeMap<String, SnapshotDuration>,
+    #[serde(default)]
+    pub(crate) auto_start: SnapshotAutoStart,
+    #[serde(default)]
+    pub(crate) selected_task: SnapshotSelectedTask,
+}
+
+impl Default for EventLogSnapshot {
+    fn default() -> Self {
+        Self {
+            version: SNAPSHOT_VERSION,
+            compacted_up_to_seq: 0,
+            compacted_at_ms: 0,
+            vector_clock: BTreeMap::new(),
+            current_timer_id: None,
+            current_timer_version: VersionKey::default(),
+            current_cleared_version: VersionKey::default(),
+            sessions: BTreeMap::new(),
+            tasks: BTreeMap::new(),
+            renames: BTreeMap::new(),
+            completions: BTreeMap::new(),
+            plans: BTreeMap::new(),
+            durations: default_durations(),
+            auto_start: SnapshotAutoStart::default(),
+            selected_task: SnapshotSelectedTask::default(),
+        }
+    }
+}
+
+pub(crate) fn default_durations() -> BTreeMap<String, SnapshotDuration> {
+    BTreeMap::from([
+        (
+            "focus".to_owned(),
+            SnapshotDuration {
+                duration_ms: 1_500_000,
+                version: VersionKey::default(),
+            },
+        ),
+        (
+            "short_break".to_owned(),
+            SnapshotDuration {
+                duration_ms: 300_000,
+                version: VersionKey::default(),
+            },
+        ),
+        (
+            "long_break".to_owned(),
+            SnapshotDuration {
+                duration_ms: 900_000,
+                version: VersionKey::default(),
+            },
+        ),
+    ])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotSession {
+    pub(crate) timer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_id: Option<String>,
+    pub(crate) phase: String,
+    pub(crate) status: String,
+    pub(crate) planned_duration_ms: i64,
+    pub(crate) elapsed_at_anchor_ms: i64,
+    pub(crate) anchor_at_ms: i64,
+    pub(crate) started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) open_ended: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) started_by_device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ended_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) superseded_by_timer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_intent_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pre_auto_anchor_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pre_auto_elapsed_ms: Option<i64>,
+    pub(crate) started_version: VersionKey,
+    #[serde(default)]
+    pub(crate) last_activation_version: VersionKey,
+    #[serde(default)]
+    pub(crate) task_version: VersionKey,
+    pub(crate) last_version: VersionKey,
+}
+
+impl SnapshotSession {
+    pub(crate) fn elapsed_limit_ms(&self) -> i64 {
+        if self.open_ended {
+            MAX_OPEN_ENDED_MS
+        } else {
+            self.planned_duration_ms
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "paused")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotTask {
+    pub(crate) title: String,
+    pub(crate) deleted: bool,
+    pub(crate) version: VersionKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotRename {
+    pub(crate) target_task_id: String,
+    pub(crate) version: VersionKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotCompletion {
+    pub(crate) done: bool,
+    pub(crate) version: VersionKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotPlan {
+    pub(crate) day: Option<String>,
+    pub(crate) rank: i64,
+    pub(crate) estimate: Option<u8>,
+    pub(crate) version: VersionKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotDuration {
+    pub(crate) duration_ms: i64,
+    pub(crate) version: VersionKey,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotAutoStart {
+    pub(crate) enabled: bool,
+    pub(crate) version: VersionKey,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotSelectedTask {
+    pub(crate) task_id: Option<String>,
+    pub(crate) version: VersionKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EventOutcome {
+    pub(crate) status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<&'static str>,
+}
+
+impl EventOutcome {
+    pub(crate) fn applied() -> Self {
+        Self {
+            status: "applied",
+            reason: None,
+        }
+    }
+
+    pub(crate) fn duplicate(reason: &'static str) -> Self {
+        Self {
+            status: "duplicate",
+            reason: Some(reason),
+        }
+    }
+
+    pub(crate) fn ignored(reason: &'static str) -> Self {
+        Self {
+            status: "ignored",
+            reason: Some(reason),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectedTaskCompletion {
+    pub(crate) task_id: String,
+    pub(crate) done: bool,
+    pub(crate) edit_id: String,
+    pub(crate) updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectedTaskPlan {
+    pub(crate) task_id: String,
+    pub(crate) day: Option<String>,
+    pub(crate) rank: i64,
+    pub(crate) estimate: Option<u8>,
+    pub(crate) edit_id: String,
+    pub(crate) updated_at_ms: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReduceOutput {
+    pub(crate) canonical_timer: Option<CanonicalTimer>,
+    pub(crate) history: Vec<HistoryItem>,
+    pub(crate) tasks: Vec<crate::sync_projection::Task>,
+    pub(crate) task_completions: Vec<ProjectedTaskCompletion>,
+    pub(crate) task_plans: Vec<ProjectedTaskPlan>,
+    pub(crate) durations_ms: BTreeMap<String, i64>,
+    pub(crate) auto_start_breaks: bool,
+    pub(crate) selected_task_id: Option<String>,
+    pub(crate) vector_clock: VectorClock,
+    pub(crate) max_at_ms: i64,
+    pub(crate) outcomes: BTreeMap<String, EventOutcome>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReduceInput {
+    #[serde(default)]
+    pub(crate) snapshot: Option<EventLogSnapshot>,
+    #[serde(default)]
+    pub(crate) events: Vec<Event>,
+    pub(crate) now_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CompactInput {
+    #[serde(default)]
+    pub(crate) snapshot: Option<EventLogSnapshot>,
+    #[serde(default)]
+    pub(crate) events: Vec<Event>,
+    pub(crate) compacted_up_to_seq: i64,
+    pub(crate) now_ms: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CompactOutput {
+    pub(crate) snapshot: EventLogSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) uncompacted_event_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct MergeSnapshotsInput {
+    pub(crate) left: EventLogSnapshot,
+    pub(crate) right: EventLogSnapshot,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PlanPeerDeltaInput {
+    #[serde(default)]
+    pub(crate) local_clock: VectorClock,
+    #[serde(default)]
+    pub(crate) local_compacted_clock: VectorClock,
+    #[serde(default)]
+    pub(crate) remote_clock: VectorClock,
+    #[serde(default)]
+    pub(crate) remote_compacted_clock: VectorClock,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlanPeerDeltaOutput {
+    pub(crate) send_snapshot: bool,
+    pub(crate) send_after: VectorClock,
+    pub(crate) request_snapshot: bool,
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[allow(dead_code)]
+pub(crate) fn validate_raw_action_object(value: &Value) -> bool {
+    value
+        .as_object()
+        .and_then(|map| map.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| !kind.is_empty())
+}
