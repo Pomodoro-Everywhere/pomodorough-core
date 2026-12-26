@@ -110,8 +110,10 @@ fn task_focus_has_one_outcome_and_stale_start_leaves_no_task() {
             "type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000
         }),
     );
+    let replay = reduce(None, &[intent.clone(), newer.clone()], now);
     let snapshot = compact(None, &[newer], 1, now);
     let result = reduce(Some(&snapshot), &[intent], now);
+    assert_eq!(result["tasks"], replay["tasks"]);
     assert_eq!(result["outcomes"]["intent"]["status"], "ignored");
     assert_eq!(result["tasks"], json!([]));
     assert!(result["selectedTaskId"].is_null());
@@ -159,6 +161,100 @@ fn focus_start(id: &str, time: i64) -> Value {
         BASE_MS + time,
         json!({"type":"timer.start","timerId":id,"phase":"focus","plannedDurationMs":60000}),
     )
+}
+
+fn control(kind: &str, time: i64, elapsed: i64) -> Value {
+    let mut action = json!({"type":format!("timer.{kind}"),"timerId":"x"});
+    if matches!(kind, "resume" | "pause" | "cancel") {
+        action["observedElapsedMs"] = json!(elapsed);
+    }
+    ev(kind, kind, 1, BASE_MS + time, action)
+}
+
+fn restart(id: &str, time: i64, plan: i64) -> Value {
+    let mut event = focus_start(id, time);
+    event["action"]["timerId"] = json!("x");
+    event["action"]["plannedDurationMs"] = json!(plan);
+    event
+}
+
+#[test]
+fn late_restart_rebases_finished_timer() {
+    let now = BASE_MS + 20000;
+    let prior = compact(
+        None,
+        &[focus_start("x", 0), control("finish", 10000, 0)],
+        2,
+        now,
+    );
+    let result = reduce(Some(&prior), &[restart("b", 5000, 60000)], now);
+    assert_eq!(result["history"][0]["elapsedMs"], 5000);
+}
+
+#[test]
+fn restart_join_preserves_raw_observation() {
+    let now = BASE_MS + 20000;
+    let a = compact(
+        None,
+        &[restart("a", 0, 120000), control("pause", 10000, 80000)],
+        2,
+        now,
+    );
+    let b = compact(None, &[restart("b", 5000, 60000)], 1, now);
+    let c = compact(None, &[restart("c", 8000, 120000)], 1, now);
+    let joined = merge_snaps(&merge_snaps(&a, &b), &c);
+    assert_eq!(joined["sessions"]["x"]["elapsedAtAnchorMs"], 80000);
+    assert_eq!(joined, merge_snaps(&a, &merge_snaps(&b, &c)));
+}
+
+#[test]
+fn legacy_cancel_preserves_elapsed() {
+    let now = BASE_MS + 20000;
+    let mut prior = compact(
+        None,
+        &[focus_start("x", 0), control("cancel", 4000, 3000)],
+        2,
+        now,
+    );
+    prior["version"] = json!(1);
+    prior["sessions"]["x"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observations");
+    let result = reduce(Some(&prior), &[control("finish", 10000, 0)], now);
+    assert_eq!(result["history"][0]["elapsedMs"], 3000);
+}
+
+#[test]
+fn displaced_session_rechecks_next_boundary() {
+    let now = BASE_MS + 90000;
+    let prior = compact(
+        None,
+        &[
+            focus_start("x", 0),
+            focus_start("y", 15000),
+            control("resume", 20000, 5000),
+            focus_start("z", 80000),
+        ],
+        4,
+        now,
+    );
+    let result = compact(Some(&prior), &[control("finish", 10000, 0)], 5, now);
+    assert_eq!(result["sessions"]["y"]["status"], "completed");
+}
+
+#[test]
+fn clear_survives_earlier_finish() {
+    let now = BASE_MS + 30000;
+    let prior = compact(
+        None,
+        &[focus_start("x", 0), control("resume", 20000, 5000)],
+        2,
+        now,
+    );
+    let cleared = compact(Some(&prior), &[control("clear", 15000, 0)], 3, now);
+    let result = reduce(Some(&cleared), &[control("finish", 10000, 0)], now);
+    assert!(result["canonicalTimer"].is_null());
 }
 
 #[test]
