@@ -43,6 +43,7 @@ All domain mutations live in one tagged enum (`action.type`):
 | Timer | `timer.clear` | `timerId` |
 | Timer | `timer.retarget` | `timerId`, `taskId` (`string \| null`) |
 | Task | `task.upsert` | `taskId`, `title` |
+| Task | `task.startFocus` | `timerId`, `taskId`, `title`, `plannedDurationMs`, `openEnded?` |
 | Task | `task.rename` | `taskId`, `newTaskId`, `title` |
 | Task | `task.delete` | `taskId` |
 | Task | `task.complete` | `taskId`, `done` |
@@ -52,6 +53,21 @@ All domain mutations live in one tagged enum (`action.type`):
 | Pref | `pref.selectedTask` | `taskId` (`string \| null`) |
 
 Unknown `action.type` values are ignored cleanly (forward compatibility).
+
+Core 0.64.0 uses the event ID as the intent ID for `task.startFocus`.
+Persist this one event before confirming the action. A stale timer start leaves
+the task and selection untouched. A newer task or selection in a snapshot
+can survive the start; the outcome is then `partial`. All readers must
+understand this action before writers enable it.
+
+An explicit finish wins over pause, resume or cancellation for that session.
+The last observation before the finish determines elapsed time. Snapshots
+retain those observations so that a late finish can use the same anchor.
+
+Set `includeFingerprint: true` on `eventLog.reduce.v1` to compare confirmed
+projections. Compare only matching Core versions, epochs and complete frontiers.
+The version-prefixed SHA-256 covers the projection at the latest event time,
+excluding delivery outcomes. Keep pending events separate during comparison.
 
 ## 3. Server Delta Protocol (`POST /api/v2/sync`)
 
@@ -84,7 +100,7 @@ Response:
 ```
 
 - Normal delta sync returns only `events` with `seq > afterSeq` (`snapshot: null`).
-- If `afterSeq < compactedSeq` (a long-offline client catching up after log shrinkage) or `expectedLogEpoch != logEpoch`, the server returns `snapshot` + `baseSeq = compactedSeq` + tail `events` with `seq > compactedSeq`, while still accepting and appending any offline `push` events first.
+- If `afterSeq < compactedSeq`, the server returns the snapshot, `baseSeq = compactedSeq` and tail events. A mismatched positive `expectedLogEpoch` rejects the push and returns replacement state. Keep rejected edits available for recovery.
 - Bootstrap `replace_remote` uses `POST /api/v2/sync/reset`, which increments `logEpoch`, clears `sync_events` and `log_compaction`, and inserts the replacement events atomically.
 
 ## 4. Log Shrinkage (Compaction) & Long-Offline Safety
