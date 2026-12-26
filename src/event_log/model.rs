@@ -224,6 +224,9 @@ pub(crate) struct SnapshotSession {
     pub(crate) pre_auto_anchor_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pre_auto_elapsed_ms: Option<i64>,
+    // Late offline finishes need the last observation before their timestamp.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) observations: std::collections::BTreeSet<(VersionKey, i64, bool)>,
     pub(crate) started_version: VersionKey,
     #[serde(default)]
     pub(crate) last_activation_version: VersionKey,
@@ -233,6 +236,29 @@ pub(crate) struct SnapshotSession {
 }
 
 impl SnapshotSession {
+    pub(crate) fn explicitly_finished(&self) -> bool {
+        self.last_intent_type.as_deref() == Some("finish")
+    }
+
+    pub(crate) fn resolve_finish(&mut self) {
+        let (anchor, elapsed, running) = self
+            .observations
+            .iter()
+            .rev()
+            .find(|(key, _, _)| *key < self.last_version && *key > self.started_version)
+            .cloned()
+            .unwrap_or((self.started_version.clone(), 0, true));
+        let delta = if running {
+            self.last_version.at_ms.saturating_sub(anchor.at_ms)
+        } else {
+            0
+        };
+        self.elapsed_at_anchor_ms = elapsed
+            .saturating_add(delta)
+            .clamp(0, self.elapsed_limit_ms());
+        self.last_activation_version = anchor;
+    }
+
     pub(crate) fn elapsed_limit_ms(&self) -> i64 {
         if self.open_ended {
             MAX_OPEN_ENDED_MS

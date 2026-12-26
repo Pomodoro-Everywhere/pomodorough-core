@@ -158,18 +158,22 @@ fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotS
         (left.task_id.clone(), left_task_ver)
     };
     let max_act = effective_activation_version(&left).max(effective_activation_version(&right));
-    let mut winner = if session_rank(&right) > session_rank(&left) {
-        right
+    let (mut winner, other) = if session_rank(&right) > session_rank(&left) {
+        (right, left)
     } else {
-        left
+        (left, right)
     };
     winner.task_id = task_id;
     winner.task_version = task_version;
     winner.last_activation_version = max_act;
+    winner.observations.extend(other.observations);
+    if winner.explicitly_finished() {
+        winner.resolve_finish();
+    }
     winner
 }
 
-fn session_rank(session: &SnapshotSession) -> (&VersionKey, u8, i64) {
+fn session_rank(session: &SnapshotSession) -> (&VersionKey, bool, &VersionKey, u8, i64) {
     let terminal_rank = match session.status.as_str() {
         "completed" => 3,
         "cancelled" => 2,
@@ -177,6 +181,8 @@ fn session_rank(session: &SnapshotSession) -> (&VersionKey, u8, i64) {
         _ => 0,
     };
     (
+        &session.started_version,
+        session.explicitly_finished(),
         &session.last_version,
         terminal_rank,
         session.elapsed_at_anchor_ms,
@@ -193,7 +199,7 @@ fn select_current_timer(
         |(id, explicit_ver): (Option<String>, VersionKey)| -> Option<(VersionKey, String)> {
             let id = id?;
             let session = sessions.get(&id)?;
-            let ver = if explicit_ver.is_empty() {
+            let ver = if explicit_ver.is_empty() || session.explicitly_finished() {
                 session.last_version.clone()
             } else {
                 explicit_ver

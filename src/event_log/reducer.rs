@@ -214,6 +214,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         last_intent_type: Some("start".to_owned()),
         pre_auto_anchor_at_ms: None,
         pre_auto_elapsed_ms: None,
+        observations: BTreeSet::new(),
         started_version: args.version.clone(),
         last_activation_version: args.version.clone(),
         task_version: args.version.clone(),
@@ -232,15 +233,28 @@ fn apply_timer_activation(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer does not exist");
     };
+    if version <= existing.started_version {
+        return EventOutcome::ignored("stale timer transition");
+    }
+    if existing.explicitly_finished() && version >= existing.last_version {
+        return EventOutcome::ignored("timer already finished");
+    }
+    let observed_elapsed_ms = observed_elapsed_ms.clamp(0, existing.elapsed_limit_ms());
+    existing
+        .observations
+        .insert((version.clone(), observed_elapsed_ms, status == "running"));
+    if existing.explicitly_finished() {
+        existing.resolve_finish();
+        return EventOutcome::applied();
+    }
     if existing.last_version >= version {
         return EventOutcome::ignored("stale timer transition");
     }
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
-    let limit = target.elapsed_limit_ms();
     target.status = status.to_owned();
-    target.elapsed_at_anchor_ms = observed_elapsed_ms.clamp(0, limit);
+    target.elapsed_at_anchor_ms = observed_elapsed_ms;
     target.anchor_at_ms = version.at_ms;
     target.ended_at_ms = None;
     target.terminal_event_id = None;
@@ -267,15 +281,15 @@ fn apply_timer_finish(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
     };
-    if existing.last_version >= version {
+    if version <= existing.started_version
+        || (existing.explicitly_finished() && existing.last_version >= version)
+    {
         return EventOutcome::ignored("stale timer finish");
     }
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
-    if target.status == "running" {
-        target.elapsed_at_anchor_ms = elapsed_at_ms(target, version.at_ms);
-    }
+    target.superseded_by_timer_id = None;
     target.status = "completed".to_owned();
     target.anchor_at_ms = version.at_ms;
     target.ended_at_ms = Some(version.at_ms);
@@ -284,6 +298,10 @@ fn apply_timer_finish(
     target.pre_auto_elapsed_ms = None;
     target.last_intent_type = Some("finish".to_owned());
     target.last_version = version.clone();
+    target.resolve_finish();
+    if state.current_timer_id.as_deref() == Some(&timer_id) {
+        state.current_timer_version = version.clone();
+    }
     maybe_promote_current(state, &timer_id, &version);
     EventOutcome::applied()
 }
@@ -298,7 +316,7 @@ fn apply_timer_cancel(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
     };
-    if existing.last_version >= version {
+    if existing.explicitly_finished() || existing.last_version >= version {
         return EventOutcome::ignored("stale timer cancel");
     }
     restore_natural_completion_if_earlier(existing, version.at_ms);
