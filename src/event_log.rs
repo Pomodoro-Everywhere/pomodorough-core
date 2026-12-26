@@ -80,6 +80,7 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
         .unwrap_or(base.compacted_at_ms)
         .max(base.compacted_at_ms);
     let mut reduced = reducer::apply_events(base, compactable, compaction_horizon);
+    reduced.state.version = model::SNAPSHOT_VERSION;
     reduced.state.vector_clock = safe_clock;
     reduced.state.compacted_up_to_seq = reduced
         .state

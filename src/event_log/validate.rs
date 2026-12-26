@@ -21,7 +21,7 @@ pub(crate) fn validate_timestamp_ms(ms: i64, field: &str) -> Result<(), CoreErro
 }
 
 pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreError> {
-    if snapshot.version != SNAPSHOT_VERSION {
+    if !matches!(snapshot.version, 1 | SNAPSHOT_VERSION) {
         return Err(CoreError::InvalidInput(
             "unsupported event log snapshot version".into(),
         ));

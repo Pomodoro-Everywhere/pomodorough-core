@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::timer::{CanonicalTimer, HistoryItem};
 
-pub(crate) const SNAPSHOT_VERSION: u32 = 1;
+pub(crate) const SNAPSHOT_VERSION: u32 = 2;
 pub(crate) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 12 * 1024 * 1024;
 pub(crate) const MIN_PLAN_MS: i64 = 60_000;
