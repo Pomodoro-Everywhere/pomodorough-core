@@ -266,6 +266,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         pre_auto_anchor_at_ms: None,
         pre_auto_elapsed_ms: None,
         observations: BTreeSet::new(),
+        cleared_at: None,
         started_version: args.version.clone(),
         last_activation_version: args.version.clone(),
         task_version: args.version.clone(),
@@ -298,6 +299,9 @@ fn apply_timer_activation(
         existing.resolve_finish();
         return EventOutcome::applied();
     }
+    if existing.status == "superseded" && version > effective_activation_version(existing) {
+        restore_displaced(existing);
+    }
     if existing.last_version >= version {
         return EventOutcome::ignored("stale timer transition");
     }
@@ -312,11 +316,12 @@ fn apply_timer_activation(
     target.superseded_by_timer_id = None;
     target.pre_auto_anchor_at_ms = None;
     target.pre_auto_elapsed_ms = None;
-    target.last_intent_type = Some(if status == "paused" {
-        "pause".to_owned()
+    let intent = if status == "paused" {
+        "pause"
     } else {
-        "resume".to_owned()
-    });
+        "resume"
+    };
+    target.last_intent_type = Some(intent.to_owned());
     target.last_activation_version = version.clone();
     target.last_version = version.clone();
     maybe_promote_current(state, &timer_id, &version);
@@ -338,6 +343,7 @@ fn apply_timer_finish(
         return EventOutcome::ignored("stale timer finish");
     }
     existing.retain_legacy_anchor();
+    let invalidates_activation = version < effective_activation_version(existing);
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
@@ -356,6 +362,9 @@ fn apply_timer_finish(
         state.current_timer_version = version.clone();
     }
     maybe_promote_current(state, &timer_id, &version);
+    if invalidates_activation {
+        reconcile_late_overlapping_sessions(state);
+    }
     EventOutcome::applied()
 }
 
@@ -390,6 +399,7 @@ fn apply_timer_cancel(
     let target = state.sessions.get_mut(&timer_id).expect("checked");
     let limit = target.elapsed_limit_ms();
     target.status = "cancelled".to_owned();
+    target.superseded_by_timer_id = None;
     target.elapsed_at_anchor_ms = observed_elapsed_ms.clamp(0, limit);
     target.anchor_at_ms = version.at_ms;
     target.ended_at_ms = Some(version.at_ms);
@@ -408,17 +418,14 @@ fn apply_timer_clear(
     timer_id: String,
 ) -> EventOutcome {
     auto_complete_all(state, version.at_ms);
-    let Some(target) = state.sessions.get(&timer_id) else {
+    let Some(target) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer cannot be cleared");
     };
-    if state.current_timer_id.as_deref() == Some(timer_id.as_str())
-        && target.started_version < version
-        && version > state.current_cleared_version
-    {
-        if target.last_version < version {
+    if target.started_version < version {
+        if state.current_timer_id.as_ref() == Some(&timer_id) && target.last_version < version {
             state.current_timer_id = None;
         }
-        state.current_cleared_version = version;
+        target.cleared_at = target.cleared_at.take().max(Some(version));
     }
     EventOutcome::applied()
 }
@@ -733,6 +740,16 @@ pub(super) fn restore_displaced(session: &mut SnapshotSession) {
         .cloned()
         .unwrap_or((activation.clone(), 0, true));
     session.status = if running { "running" } else { "paused" }.to_owned();
+    session.last_intent_type = Some(
+        if activation == session.started_version {
+            "start"
+        } else if running {
+            "resume"
+        } else {
+            "pause"
+        }
+        .to_owned(),
+    );
     session.elapsed_at_anchor_ms = elapsed.min(session.elapsed_limit_ms());
     session.anchor_at_ms = activation.at_ms;
     session.last_version = activation;
@@ -759,22 +776,19 @@ fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
             .iter()
             .filter(|(ver, id)| *id != session.timer_id && *ver > act_ver)
             .min_by(|a, b| a.0.cmp(&b.0));
-        if session.status == "superseded"
-            && next.is_none_or(|(version, _)| version != &session.last_version)
-            && session.superseded_by_timer_id.as_ref().is_some_and(|id| {
-                boundaries
-                    .iter()
-                    .any(|(v, other)| other == id && v < &session.last_version)
-            })
-        {
+        if session.status == "superseded" {
             restore_displaced(session);
+        }
+        if session.explicitly_finished() {
+            let end = next.map_or(session.last_version.at_ms, |(v, _)| {
+                v.at_ms.min(session.last_version.at_ms)
+            });
+            session.resolve_finish_at(end);
+            continue;
         }
         let Some((next_ver, next_id)) = next else {
             continue;
         };
-        if session.explicitly_finished() && next_ver < &session.last_version {
-            session.resolve_finish_at(next_ver.at_ms);
-        }
         restore_natural_completion_if_earlier(session, next_ver.at_ms);
         if !session.is_active() {
             continue;

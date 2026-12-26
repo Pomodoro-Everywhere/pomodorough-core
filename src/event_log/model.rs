@@ -236,6 +236,8 @@ pub(crate) struct SnapshotSession {
     // Late offline finishes need the last observation before their timestamp.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) observations: std::collections::BTreeSet<(VersionKey, i64, bool)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cleared_at: Option<VersionKey>,
     pub(crate) started_version: VersionKey,
     #[serde(default)]
     pub(crate) last_activation_version: VersionKey,
@@ -263,7 +265,7 @@ impl SnapshotSession {
             let mut key = self.last_version.clone();
             if self.status == "superseded" {
                 key = self.last_activation_version.clone();
-                if key.is_empty() {
+                if key <= self.started_version {
                     return;
                 }
                 if running {
@@ -289,6 +291,7 @@ impl SnapshotSession {
         // Legacy snapshots retained the activation version but omitted its observation.
         if anchor < self.last_activation_version && self.last_activation_version < self.last_version
         {
+            self.elapsed_at_anchor_ms = self.elapsed_at_anchor_ms.min(self.elapsed_limit_ms());
             return;
         }
         let delta = if running {

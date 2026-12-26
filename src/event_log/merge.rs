@@ -157,6 +157,9 @@ fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
         .retain(|(key, _, _)| key > &start.started_version);
     if old.last_activation_version < start.started_version {
         old.last_activation_version = start.started_version.clone();
+        if old.status == "superseded" {
+            old.last_intent_type = Some("start".to_owned());
+        }
     }
     if old.explicitly_finished() {
         old.resolve_finish();
@@ -220,6 +223,7 @@ pub(super) fn join_session_pair(
 }
 
 fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_act: VersionKey) {
+    winner.cleared_at = winner.cleared_at.take().max(other.cleared_at);
     if winner.started_version != other.started_version {
         return;
     }
@@ -263,7 +267,12 @@ pub(crate) fn select_current_timer(
         .filter(|(_, s)| s.status != "superseded" && s.last_version > *cleared_version)
         .map(|(id, s)| (s.last_version.clone(), id.clone()))
         .max()
-    {
+        .filter(|(ver, id)| {
+            sessions[id]
+                .cleared_at
+                .as_ref()
+                .is_none_or(|clear| ver > clear)
+        }) {
         Some((ver, id)) => (Some(id), ver),
         None => (None, VersionKey::default()),
     }
