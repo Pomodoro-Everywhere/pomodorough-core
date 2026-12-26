@@ -228,7 +228,7 @@ fn finish_preserves_stopped_elapsed() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["id"] == "x")
+            .find(|row| row["timerId"] == "x")
             .unwrap();
         assert_eq!(row["elapsedMs"], elapsed);
     }
