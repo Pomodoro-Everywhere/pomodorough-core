@@ -142,6 +142,7 @@ fn merge_sessions(
 }
 
 fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
+    old.prior_starts.insert(old.started_version.clone());
     if old.last_version <= start.started_version {
         return;
     }
@@ -223,6 +224,7 @@ pub(super) fn join_session_pair(
 }
 
 fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_act: VersionKey) {
+    winner.prior_starts.extend(other.prior_starts);
     winner.cleared_at = winner.cleared_at.take().max(other.cleared_at);
     if winner.started_version != other.started_version {
         return;

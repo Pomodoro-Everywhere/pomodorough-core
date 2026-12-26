@@ -230,12 +230,14 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
             return EventOutcome::ignored("source timer did not complete");
         }
     }
-    if state
-        .sessions
-        .get(&args.timer_id)
-        .is_some_and(|existing| existing.started_version >= args.version)
-    {
-        return EventOutcome::ignored("stale timer start");
+    if let Some(existing) = state.sessions.get_mut(&args.timer_id) {
+        if existing.started_version > args.version {
+            existing.prior_starts.insert(args.version);
+            return EventOutcome::ignored("stale timer start");
+        }
+        if existing.started_version == args.version {
+            return EventOutcome::ignored("stale timer start");
+        }
     }
     supersede_active_before(state, &args.timer_id, &args.version);
     let mut session = new_started_session(&args);
@@ -267,6 +269,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         pre_auto_elapsed_ms: None,
         observations: BTreeSet::new(),
         cleared_at: None,
+        prior_starts: BTreeSet::new(),
         started_version: args.version.clone(),
         last_activation_version: args.version.clone(),
         task_version: args.version.clone(),
@@ -316,16 +319,19 @@ fn apply_timer_activation(
     target.superseded_by_timer_id = None;
     target.pre_auto_anchor_at_ms = None;
     target.pre_auto_elapsed_ms = None;
-    let intent = if status == "paused" {
-        "pause"
-    } else {
-        "resume"
-    };
-    target.last_intent_type = Some(intent.to_owned());
+    target.last_intent_type = Some(activation_intent(status).to_owned());
     target.last_activation_version = version.clone();
     target.last_version = version.clone();
     maybe_promote_current(state, &timer_id, &version);
     EventOutcome::applied()
+}
+
+fn activation_intent(status: &str) -> &'static str {
+    if status == "paused" {
+        "pause"
+    } else {
+        "resume"
+    }
 }
 
 fn apply_timer_finish(
@@ -761,6 +767,9 @@ pub(super) fn restore_displaced(session: &mut SnapshotSession) {
 fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
     let mut boundaries: Vec<(VersionKey, String)> = Vec::new();
     for session in state.sessions.values() {
+        for start in &session.prior_starts {
+            boundaries.push((start.clone(), session.timer_id.clone()));
+        }
         boundaries.push((session.started_version.clone(), session.timer_id.clone()));
         let act = effective_activation_version(session);
         if act > session.started_version {

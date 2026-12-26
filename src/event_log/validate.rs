@@ -50,6 +50,14 @@ fn validate_snapshot_sessions(
             ));
         }
         validate_snapshot_session_timing(session)?;
+        for key in &session.prior_starts {
+            validate_id(&key.id, "prior start id")?;
+            validate_id(&key.device_id, "prior start deviceId")?;
+            validate_timestamp_ms(key.at_ms, "prior start atMs")?;
+            if key >= &session.started_version {
+                return Err(CoreError::InvalidInput("invalid prior start".into()));
+            }
+        }
         for (key, elapsed, _) in &session.observations {
             validate_id(&key.id, "observation id")?;
             validate_id(&key.device_id, "observation deviceId")?;

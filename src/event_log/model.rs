@@ -238,6 +238,9 @@ pub(crate) struct SnapshotSession {
     pub(crate) observations: std::collections::BTreeSet<(VersionKey, i64, bool)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cleared_at: Option<VersionKey>,
+    // Reusing this ID must not move the moment it interrupted another timer.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) prior_starts: std::collections::BTreeSet<VersionKey>,
     pub(crate) started_version: VersionKey,
     #[serde(default)]
     pub(crate) last_activation_version: VersionKey,
