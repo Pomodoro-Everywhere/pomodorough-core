@@ -652,3 +652,28 @@ fn multi_device_server_and_iroh_convergence_under_repeated_compaction() {
     assert_eq!(iroh_reduced["selectedTaskId"], oracle["selectedTaskId"]);
     assert_eq!(iroh_reduced["vectorClock"], oracle["vectorClock"]);
 }
+
+#[test]
+fn compaction_splitting_running_timer_preserves_exact_early_finish_elapsed() {
+    // Regression test: compaction must not prematurely auto-complete a running
+    // timer at `nowMs` when its early `timer.finish` still sits in the uncompacted tail.
+    let start = ev(
+        "s1",
+        "dev-a",
+        1,
+        BASE_MS + 2_000,
+        json!({"type": "timer.start", "timerId": "tm-split", "phase": "focus", "plannedDurationMs": 60_000}),
+    );
+    let finish = ev(
+        "f1",
+        "dev-a",
+        2,
+        BASE_MS + 60_000,
+        json!({"type": "timer.finish", "timerId": "tm-split"}),
+    );
+    let snap = compact(None, std::slice::from_ref(&start), 1, BASE_MS + 75_000);
+    let from_compacted = reduce(Some(&snap), std::slice::from_ref(&finish), BASE_MS + 90_000);
+    let from_full = reduce(None, &[start, finish], BASE_MS + 90_000);
+    assert_eq!(from_compacted["history"], from_full["history"]);
+    assert_eq!(from_compacted["history"][0]["elapsedMs"], 58_000);
+}

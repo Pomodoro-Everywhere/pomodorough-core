@@ -46,12 +46,18 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
         None => EventLogSnapshot::default(),
     };
     let events = validate::validate_and_dedup_events(input.events)?;
-    let mut reduced = reducer::apply_events(base, events, input.now_ms);
+    let compaction_horizon = events
+        .iter()
+        .map(|ev| ev.at_ms)
+        .max()
+        .unwrap_or(base.compacted_at_ms)
+        .max(base.compacted_at_ms);
+    let mut reduced = reducer::apply_events(base, events, compaction_horizon);
     reduced.state.compacted_up_to_seq = reduced
         .state
         .compacted_up_to_seq
         .max(input.compacted_up_to_seq);
-    reduced.state.compacted_at_ms = reduced.state.compacted_at_ms.max(reduced.max_at_ms);
+    reduced.state.compacted_at_ms = reduced.state.compacted_at_ms.max(compaction_horizon);
     Ok(serde_json::to_string(&CompactOutput {
         snapshot: reduced.state,
     })?)
