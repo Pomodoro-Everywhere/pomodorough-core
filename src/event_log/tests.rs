@@ -83,6 +83,264 @@ fn plan_delta(
 }
 
 #[test]
+fn task_focus_has_one_outcome_and_stale_start_leaves_no_task() {
+    let task = task_id_for("Draft");
+    let intent = ev(
+        "intent",
+        "dev-a",
+        1,
+        BASE_MS,
+        json!({
+            "type":"task.startFocus", "timerId":"focus", "taskId":task,
+            "title":"Draft", "plannedDurationMs":60000
+        }),
+    );
+    let now = BASE_MS + 2000;
+    let result = reduce(None, &[intent.clone(), intent.clone()], now);
+    assert_eq!(result["outcomes"]["intent"]["status"], "applied");
+    assert_eq!(result["canonicalTimer"]["taskId"], task);
+    assert_eq!(result["selectedTaskId"], task);
+    assert_eq!(result["tasks"][0]["title"], "Draft");
+    let newer = ev(
+        "other",
+        "dev-b",
+        1,
+        BASE_MS + 1000,
+        json!({
+            "type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000
+        }),
+    );
+    let snapshot = compact(None, &[newer], 1, now);
+    let result = reduce(Some(&snapshot), &[intent], now);
+    assert_eq!(result["outcomes"]["intent"]["status"], "ignored");
+    assert_eq!(result["tasks"], json!([]));
+    assert!(result["selectedTaskId"].is_null());
+}
+
+#[test]
+fn fingerprint_survives_clock_skew_compaction_and_duplicate_delivery() {
+    let start = ev(
+        "start",
+        "dev-a",
+        1,
+        BASE_MS,
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
+    );
+    let now = BASE_MS + 90000;
+    let snapshot = compact(None, std::slice::from_ref(&start), 1, now);
+    let fingerprint = |request: Value| {
+        let raw = dispatch_json("eventLog.reduce.v1", &request.to_string()).unwrap();
+        let result: Value = serde_json::from_str(&raw).unwrap();
+        result["fingerprint"].as_str().unwrap().to_owned()
+    };
+    let before = fingerprint(json!({"events":[start],"nowMs":BASE_MS,"includeFingerprint":true}));
+    let after = fingerprint(
+        json!({"snapshot":snapshot,"events":[start],"nowMs":now,"includeFingerprint":true}),
+    );
+    assert_eq!(before, after);
+    let mut changed = start;
+    changed["action"]["plannedDurationMs"] = json!(120000);
+    assert_ne!(
+        before,
+        fingerprint(json!({"events":[changed],"nowMs":now,"includeFingerprint":true}))
+    );
+    assert!(
+        reduce(Some(&snapshot), &[], now)
+            .get("fingerprint")
+            .is_none()
+    );
+}
+
+#[test]
+fn first_finish_closes_session_across_partitions() {
+    let start = ev(
+        "start",
+        "a",
+        1,
+        BASE_MS,
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
+    );
+    let finish = |id, time| {
+        ev(
+            id,
+            id,
+            1,
+            BASE_MS + time,
+            json!({"type":"timer.finish","timerId":"focus"}),
+        )
+    };
+    let pause = ev(
+        "pause",
+        "p",
+        1,
+        BASE_MS + 15000,
+        json!({"type":"timer.pause","timerId":"focus","observedElapsedMs":13000}),
+    );
+    let now = BASE_MS + 30000;
+    let branch = |event| compact(None, &[start.clone(), event], 2, now);
+    let first = branch(finish("early", 10000));
+    let middle = branch(pause.clone());
+    let last = branch(finish("late", 20000));
+    let expected = reduce(Some(&first), &[], now)["history"].clone();
+    for joined in [
+        merge_snaps(&merge_snaps(&first, &middle), &last),
+        merge_snaps(&first, &merge_snaps(&middle, &last)),
+        compact(Some(&last), &[finish("early", 10000)], 3, now),
+    ] {
+        assert_eq!(reduce(Some(&joined), &[], now)["history"], expected);
+    }
+    let all = [start, finish("early", 10000), pause, finish("late", 20000)];
+    assert_eq!(reduce(None, &all, now)["history"], expected);
+}
+
+#[test]
+fn reused_timer_id_does_not_inherit_old_observations() {
+    let action =
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000});
+    let start = ev("start", "a", 1, BASE_MS, action.clone());
+    let pause = ev(
+        "pause",
+        "a",
+        2,
+        BASE_MS + 4000,
+        json!({"type":"timer.pause","timerId":"focus","observedElapsedMs":3000}),
+    );
+    let restart = ev("restart", "b", 1, BASE_MS + 5000, action);
+    let now = BASE_MS + 20000;
+    let old = compact(None, &[start, pause], 2, now);
+    let new = compact(None, &[restart], 1, now);
+    let joined = merge_snaps(&old, &new);
+    assert_eq!(joined["sessions"], new["sessions"]);
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["canonicalTimer"]["status"],
+        "running"
+    );
+}
+
+#[test]
+fn legacy_finish_survives_later_peer_pause() {
+    let start = ev(
+        "start",
+        "a",
+        1,
+        BASE_MS,
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
+    );
+    let pause = |id, time| {
+        ev(
+            id,
+            id,
+            1,
+            BASE_MS + time,
+            json!({"type":"timer.pause","timerId":"focus","observedElapsedMs":3000}),
+        )
+    };
+    let finish = ev(
+        "finish",
+        "a",
+        2,
+        BASE_MS + 10000,
+        json!({"type":"timer.finish","timerId":"focus"}),
+    );
+    let now = BASE_MS + 30000;
+    let mut old = compact(None, &[start.clone(), pause("early", 4000), finish], 3, now);
+    old["sessions"]["focus"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observations");
+    let late = compact(None, &[start, pause("late", 20000)], 2, now);
+    let joined = merge_snaps(&old, &late);
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["history"][0]["elapsedMs"],
+        3000
+    );
+}
+
+#[test]
+fn pre_observation_snapshot_preserves_paused_elapsed() {
+    let start = ev(
+        "start",
+        "dev-a",
+        1,
+        BASE_MS,
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
+    );
+    let pause = ev(
+        "pause",
+        "dev-a",
+        2,
+        BASE_MS + 4000,
+        json!({"type":"timer.pause","timerId":"focus","observedElapsedMs":3000}),
+    );
+    let finish = ev(
+        "finish",
+        "dev-b",
+        1,
+        BASE_MS + 10000,
+        json!({"type":"timer.finish","timerId":"focus"}),
+    );
+    let now = BASE_MS + 30000;
+    let mut paused = compact(None, &[start.clone(), pause.clone()], 2, now);
+    let mut finished = compact(None, &[start.clone(), pause, finish.clone()], 3, now);
+    for snapshot in [&mut paused, &mut finished] {
+        snapshot["sessions"]["focus"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observations");
+    }
+    assert_eq!(merge_snaps(&finished, &finished), finished);
+    let result = reduce(Some(&paused), std::slice::from_ref(&finish), now);
+    assert_eq!(result["history"][0]["elapsedMs"], 3000);
+    let other = compact(None, &[start, finish], 2, now);
+    let joined = merge_snaps(&paused, &other);
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["history"],
+        result["history"]
+    );
+}
+
+#[test]
+fn explicit_finish_survives_offline_controls_and_compaction() {
+    let start = ev(
+        "start",
+        "dev-a",
+        1,
+        BASE_MS,
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
+    );
+    let finish = ev(
+        "finish",
+        "dev-a",
+        2,
+        BASE_MS + 10000,
+        json!({"type":"timer.finish","timerId":"focus"}),
+    );
+    let now = BASE_MS + 30000;
+    let completed = compact(None, &[start.clone(), finish.clone()], 2, now);
+    for kind in ["timer.pause", "timer.resume", "timer.cancel"] {
+        let other = ev(
+            "other",
+            "dev-b",
+            1,
+            BASE_MS + 20000,
+            json!({"type":kind,"timerId":"focus","observedElapsedMs":20000}),
+        );
+        let remote = compact(None, &[start.clone(), other.clone()], 2, now);
+        let joined = merge_snaps(&completed, &remote);
+        assert_eq!(joined, merge_snaps(&remote, &completed));
+        for result in [
+            reduce(None, &[other.clone(), start.clone(), finish.clone()], now),
+            reduce(Some(&completed), &[other], now),
+            reduce(Some(&remote), std::slice::from_ref(&finish), now),
+            reduce(Some(&joined), &[], now),
+        ] {
+            assert_eq!(result["canonicalTimer"]["status"], "completed", "{kind}");
+            assert_eq!(result["history"][0]["elapsedMs"], 10000, "{kind}");
+        }
+    }
+}
+
+#[test]
 fn permutation_invariance_out_of_order_events_converge() {
     let t1 = task_id_for("Deep work");
     let t2 = task_id_for("Ship sync v2");

@@ -50,6 +50,16 @@ fn validate_snapshot_sessions(
             ));
         }
         validate_snapshot_session_timing(session)?;
+        for (key, elapsed, _) in &session.observations {
+            validate_id(&key.id, "observation id")?;
+            validate_id(&key.device_id, "observation deviceId")?;
+            validate_timestamp_ms(key.at_ms, "observation atMs")?;
+            if key <= &session.started_version
+                || !(0..=session.elapsed_limit_ms()).contains(elapsed)
+            {
+                return Err(CoreError::InvalidInput("invalid timer observation".into()));
+            }
+        }
     }
     Ok(())
 }
@@ -172,6 +182,23 @@ pub(crate) fn validate_event(event: &Event) -> Result<(), CoreError> {
 
 fn validate_action(action: &EventAction) -> Result<(), CoreError> {
     match action {
+        EventAction::TaskStartFocus {
+            timer_id,
+            task_id,
+            title,
+            planned_duration_ms,
+            open_ended,
+        } => {
+            validate_task_upsert(task_id, title)?;
+            validate_timer_start(
+                timer_id,
+                "focus",
+                *planned_duration_ms,
+                Some(task_id),
+                *open_ended,
+                None,
+            )
+        }
         EventAction::TimerStart { .. }
         | EventAction::TimerPause { .. }
         | EventAction::TimerResume { .. }

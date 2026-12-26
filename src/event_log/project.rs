@@ -35,6 +35,7 @@ pub(crate) fn project_reduced(reduced: ReducedLog) -> Result<ReduceOutput, CoreE
         .map(str::to_owned);
 
     Ok(ReduceOutput {
+        fingerprint: None,
         canonical_timer,
         history,
         tasks,

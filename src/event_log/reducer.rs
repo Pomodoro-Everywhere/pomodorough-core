@@ -131,6 +131,21 @@ fn apply_non_timer(
     action: EventAction,
 ) -> EventOutcome {
     match action {
+        EventAction::TaskStartFocus {
+            timer_id,
+            task_id,
+            title,
+            planned_duration_ms,
+            open_ended,
+        } => start_task_focus(
+            state,
+            version,
+            timer_id,
+            task_id,
+            title,
+            planned_duration_ms,
+            open_ended,
+        ),
         EventAction::TaskUpsert { task_id, title } => {
             apply_task_upsert(state, version, task_id, title)
         }
@@ -159,6 +174,41 @@ fn apply_non_timer(
         EventAction::Unknown => EventOutcome::ignored("unsupported action type"),
         _ => EventOutcome::ignored("unexpected action"),
     }
+}
+
+fn start_task_focus(
+    state: &mut EventLogSnapshot,
+    version: VersionKey,
+    timer_id: String,
+    task_id: String,
+    title: String,
+    planned_duration_ms: i64,
+    open_ended: bool,
+) -> EventOutcome {
+    let outcome = apply_timer_start(
+        state,
+        StartArgs {
+            version: version.clone(),
+            timer_id,
+            phase: "focus".into(),
+            planned_duration_ms,
+            task_id: Some(task_id.clone()),
+            open_ended,
+            after_timer_id: None,
+        },
+    );
+    if outcome.status != "applied" {
+        return outcome;
+    }
+    let task = apply_task_upsert(state, version.clone(), task_id.clone(), title);
+    let selection = apply_pref_selected_task(state, version, Some(task_id));
+    if task.status != "applied" || selection.status != "applied" {
+        return EventOutcome {
+            status: "partial",
+            reason: Some("focus started; newer task or selection retained"),
+        };
+    }
+    outcome
 }
 
 struct StartArgs {
@@ -214,6 +264,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         last_intent_type: Some("start".to_owned()),
         pre_auto_anchor_at_ms: None,
         pre_auto_elapsed_ms: None,
+        observations: BTreeSet::new(),
         started_version: args.version.clone(),
         last_activation_version: args.version.clone(),
         task_version: args.version.clone(),
@@ -232,15 +283,29 @@ fn apply_timer_activation(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer does not exist");
     };
+    if version <= existing.started_version {
+        return EventOutcome::ignored("stale timer transition");
+    }
+    if existing.explicitly_finished() && version >= existing.last_version {
+        return EventOutcome::ignored("timer already finished");
+    }
+    existing.retain_legacy_anchor();
+    let observed_elapsed_ms = observed_elapsed_ms.clamp(0, existing.elapsed_limit_ms());
+    existing
+        .observations
+        .insert((version.clone(), observed_elapsed_ms, status == "running"));
+    if existing.explicitly_finished() {
+        existing.resolve_finish();
+        return EventOutcome::applied();
+    }
     if existing.last_version >= version {
         return EventOutcome::ignored("stale timer transition");
     }
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
-    let limit = target.elapsed_limit_ms();
     target.status = status.to_owned();
-    target.elapsed_at_anchor_ms = observed_elapsed_ms.clamp(0, limit);
+    target.elapsed_at_anchor_ms = observed_elapsed_ms;
     target.anchor_at_ms = version.at_ms;
     target.ended_at_ms = None;
     target.terminal_event_id = None;
@@ -267,15 +332,16 @@ fn apply_timer_finish(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
     };
-    if existing.last_version >= version {
+    if version <= existing.started_version
+        || (existing.explicitly_finished() && existing.last_version <= version)
+    {
         return EventOutcome::ignored("stale timer finish");
     }
+    existing.retain_legacy_anchor();
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
-    if target.status == "running" {
-        target.elapsed_at_anchor_ms = elapsed_at_ms(target, version.at_ms);
-    }
+    target.superseded_by_timer_id = None;
     target.status = "completed".to_owned();
     target.anchor_at_ms = version.at_ms;
     target.ended_at_ms = Some(version.at_ms);
@@ -284,6 +350,11 @@ fn apply_timer_finish(
     target.pre_auto_elapsed_ms = None;
     target.last_intent_type = Some("finish".to_owned());
     target.last_version = version.clone();
+    target.observations.retain(|(key, _, _)| *key < version);
+    target.resolve_finish();
+    if state.current_timer_id.as_deref() == Some(&timer_id) {
+        state.current_timer_version = version.clone();
+    }
     maybe_promote_current(state, &timer_id, &version);
     EventOutcome::applied()
 }
@@ -298,9 +369,10 @@ fn apply_timer_cancel(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
     };
-    if existing.last_version >= version {
+    if existing.explicitly_finished() || existing.last_version >= version {
         return EventOutcome::ignored("stale timer cancel");
     }
+    existing.retain_legacy_anchor();
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
