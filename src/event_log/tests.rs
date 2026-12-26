@@ -528,7 +528,9 @@ fn reused_timer_id_does_not_inherit_old_observations() {
     let old = compact(None, &[start, pause], 2, now);
     let new = compact(None, &[restart], 1, now);
     let joined = merge_snaps(&old, &new);
-    assert_eq!(joined["sessions"], new["sessions"]);
+    let mut expected = new["sessions"].clone();
+    expected["focus"]["priorStarts"] = json!([old["sessions"]["focus"]["startedVersion"]]);
+    assert_eq!(joined["sessions"], expected);
     assert_eq!(
         reduce(Some(&joined), &[], now)["canonicalTimer"]["status"],
         "running"
