@@ -83,6 +83,49 @@ fn plan_delta(
 }
 
 #[test]
+fn pre_observation_snapshot_preserves_paused_elapsed() {
+    let start = ev(
+        "start",
+        "dev-a",
+        1,
+        BASE_MS,
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
+    );
+    let pause = ev(
+        "pause",
+        "dev-a",
+        2,
+        BASE_MS + 4000,
+        json!({"type":"timer.pause","timerId":"focus","observedElapsedMs":3000}),
+    );
+    let finish = ev(
+        "finish",
+        "dev-b",
+        1,
+        BASE_MS + 10000,
+        json!({"type":"timer.finish","timerId":"focus"}),
+    );
+    let now = BASE_MS + 30000;
+    let mut paused = compact(None, &[start.clone(), pause.clone()], 2, now);
+    let mut finished = compact(None, &[start.clone(), pause, finish.clone()], 3, now);
+    for snapshot in [&mut paused, &mut finished] {
+        snapshot["sessions"]["focus"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observations");
+    }
+    assert_eq!(merge_snaps(&finished, &finished), finished);
+    let result = reduce(Some(&paused), &[finish.clone()], now);
+    assert_eq!(result["history"][0]["elapsedMs"], 3000);
+    let other = compact(None, &[start, finish], 2, now);
+    let joined = merge_snaps(&paused, &other);
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["history"],
+        result["history"]
+    );
+}
+
+#[test]
 fn explicit_finish_survives_offline_controls_and_compaction() {
     let start = ev(
         "start",
