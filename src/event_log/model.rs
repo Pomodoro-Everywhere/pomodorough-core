@@ -378,6 +378,8 @@ pub(crate) struct ProjectedTaskPlan {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReduceOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) fingerprint: Option<String>,
     pub(crate) canonical_timer: Option<CanonicalTimer>,
     pub(crate) history: Vec<HistoryItem>,
     pub(crate) tasks: Vec<crate::sync_projection::Task>,
@@ -394,6 +396,8 @@ pub(crate) struct ReduceOutput {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ReduceInput {
+    #[serde(default)]
+    pub(crate) include_fingerprint: bool,
     #[serde(default)]
     pub(crate) snapshot: Option<EventLogSnapshot>,
     #[serde(default)]

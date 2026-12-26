@@ -83,6 +83,40 @@ fn plan_delta(
 }
 
 #[test]
+fn fingerprint_survives_clock_skew_compaction_and_duplicate_delivery() {
+    let start = ev(
+        "start",
+        "dev-a",
+        1,
+        BASE_MS,
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
+    );
+    let now = BASE_MS + 90000;
+    let snapshot = compact(None, std::slice::from_ref(&start), 1, now);
+    let fingerprint = |request: Value| {
+        let raw = dispatch_json("eventLog.reduce.v1", &request.to_string()).unwrap();
+        let result: Value = serde_json::from_str(&raw).unwrap();
+        result["fingerprint"].as_str().unwrap().to_owned()
+    };
+    let before = fingerprint(json!({"events":[start],"nowMs":BASE_MS,"includeFingerprint":true}));
+    let after = fingerprint(
+        json!({"snapshot":snapshot,"events":[start],"nowMs":now,"includeFingerprint":true}),
+    );
+    assert_eq!(before, after);
+    let mut changed = start;
+    changed["action"]["plannedDurationMs"] = json!(120000);
+    assert_ne!(
+        before,
+        fingerprint(json!({"events":[changed],"nowMs":now,"includeFingerprint":true}))
+    );
+    assert!(
+        reduce(Some(&snapshot), &[], now)
+            .get("fingerprint")
+            .is_none()
+    );
+}
+
+#[test]
 fn pre_observation_snapshot_preserves_paused_elapsed() {
     let start = ev(
         "start",

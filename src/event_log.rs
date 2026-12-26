@@ -29,9 +29,31 @@ pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
         None => EventLogSnapshot::default(),
     };
     let events = validate::validate_and_dedup_events(input.events)?;
+    let fingerprint = if input.include_fingerprint {
+        Some(projection_fingerprint(&base, &events)?)
+    } else {
+        None
+    };
     let reduced = reducer::apply_events(base, events, input.now_ms);
-    let output = project::project_reduced(reduced)?;
+    let mut output = project::project_reduced(reduced)?;
+    output.fingerprint = fingerprint;
     Ok(serde_json::to_string(&output)?)
+}
+
+fn projection_fingerprint(base: &EventLogSnapshot, events: &[Event]) -> Result<String, CoreError> {
+    use sha2::{Digest, Sha256};
+
+    // Local time can complete a timer on only one peer. Compare at the shared frontier.
+    let horizon = events
+        .iter()
+        .map(|event| event.at_ms)
+        .fold(base.compacted_at_ms, i64::max);
+    let reduced = reducer::apply_events(base.clone(), events.to_vec(), horizon);
+    let mut projection = project::project_reduced(reduced)?;
+    // A compacted peer has no per-event outcomes for its prefix.
+    projection.outcomes.clear();
+    let digest = Sha256::digest(serde_json::to_vec(&projection)?);
+    Ok(format!("{}:{digest:x}", env!("CARGO_PKG_VERSION")))
 }
 
 pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
