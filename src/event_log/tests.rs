@@ -180,6 +180,105 @@ fn restart(id: &str, time: i64, plan: i64) -> Value {
 }
 
 #[test]
+fn restart_discards_displaced_pause_and_clamps_legacy_finish() {
+    let now = BASE_MS + 20000;
+    let start = restart("a", 0, 120000);
+    let newer = restart("b", 5000, 60000);
+    let b = compact(None, std::slice::from_ref(&newer), 1, now);
+    for legacy in [false, true] {
+        let (pause, end, expected) = if legacy {
+            (
+                control("pause", 6000, 80000),
+                control("finish", 10000, 0),
+                60000,
+            )
+        } else {
+            (control("pause", 2000, 1000), focus_start("y", 10000), 5000)
+        };
+        let mut a = compact(None, &[start.clone(), pause, end], 3, now);
+        if legacy {
+            a["version"] = json!(1);
+            a["sessions"]["x"]
+                .as_object_mut()
+                .unwrap()
+                .remove("observations");
+        }
+        for snap in [
+            merge_snaps(&a, &b),
+            compact(Some(&a), std::slice::from_ref(&newer), 4, now),
+        ] {
+            let reopened = reduce(Some(&snap), &[], now);
+            assert_eq!(reopened["history"][0]["elapsedMs"], expected);
+        }
+    }
+}
+
+#[test]
+fn timer_partitions_match_full_replay() {
+    let now = BASE_MS + 80000;
+    let x = focus_start("x", 0);
+    let y = focus_start("y", 10000);
+    let mut failures = Vec::new();
+    for (name, left, right) in [
+        (
+            "cancel",
+            vec![x.clone(), y.clone()],
+            vec![x.clone(), control("cancel", 20000, 5000)],
+        ),
+        (
+            "earlier start",
+            vec![x.clone(), y.clone()],
+            vec![focus_start("z", 5000)],
+        ),
+        (
+            "pause",
+            vec![x.clone(), y.clone()],
+            vec![x.clone(), control("pause", 5000, 3000)],
+        ),
+        (
+            "clear",
+            vec![x.clone(), control("clear", 15000, 0)],
+            vec![y.clone()],
+        ),
+    ] {
+        let a = compact(None, &left, left.len() as i64, now);
+        let b = compact(None, &right, right.len() as i64, now);
+        let joined = merge_snaps(&a, &b);
+        let full = reduce(None, &[left, right.clone()].concat(), now);
+        for actual in [
+            reduce(Some(&a), &right, now),
+            reduce(Some(&joined), &[], now),
+        ] {
+            for field in ["history", "canonicalTimer"] {
+                if actual[field] != full[field] {
+                    failures.push((name, field));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn earlier_finish_restores_before_next_action() {
+    let now = BASE_MS + 30000;
+    let prior = compact(
+        None,
+        &[
+            focus_start("x", 0),
+            focus_start("y", 15000),
+            control("resume", 20000, 5000),
+        ],
+        3,
+        now,
+    );
+    let mut pause = control("pause", 18000, 3000);
+    pause["action"]["timerId"] = json!("y");
+    let result = compact(Some(&prior), &[control("finish", 10000, 0), pause], 5, now);
+    assert_eq!(result["sessions"]["y"]["status"], "paused");
+}
+
+#[test]
 fn late_restart_rebases_finished_timer() {
     let now = BASE_MS + 20000;
     let prior = compact(
