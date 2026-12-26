@@ -152,6 +152,48 @@ fn fingerprint_survives_clock_skew_compaction_and_duplicate_delivery() {
 }
 
 #[test]
+fn first_finish_closes_session_across_partitions() {
+    let start = ev(
+        "start",
+        "a",
+        1,
+        BASE_MS,
+        json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000}),
+    );
+    let finish = |id, time| {
+        ev(
+            id,
+            id,
+            1,
+            BASE_MS + time,
+            json!({"type":"timer.finish","timerId":"focus"}),
+        )
+    };
+    let pause = ev(
+        "pause",
+        "p",
+        1,
+        BASE_MS + 15000,
+        json!({"type":"timer.pause","timerId":"focus","observedElapsedMs":13000}),
+    );
+    let now = BASE_MS + 30000;
+    let branch = |event| compact(None, &[start.clone(), event], 2, now);
+    let first = branch(finish("early", 10000));
+    let middle = branch(pause.clone());
+    let last = branch(finish("late", 20000));
+    let expected = reduce(Some(&first), &[], now)["history"].clone();
+    for joined in [
+        merge_snaps(&merge_snaps(&first, &middle), &last),
+        merge_snaps(&first, &merge_snaps(&middle, &last)),
+        compact(Some(&last), &[finish("early", 10000)], 3, now),
+    ] {
+        assert_eq!(reduce(Some(&joined), &[], now)["history"], expected);
+    }
+    let all = [start, finish("early", 10000), pause, finish("late", 20000)];
+    assert_eq!(reduce(None, &all, now)["history"], expected);
+}
+
+#[test]
 fn reused_timer_id_does_not_inherit_old_observations() {
     let action =
         json!({"type":"timer.start","timerId":"focus","phase":"focus","plannedDurationMs":60000});

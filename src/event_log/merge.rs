@@ -146,6 +146,11 @@ fn merge_sessions(
 }
 
 fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotSession {
+    match left.started_version.cmp(&right.started_version) {
+        std::cmp::Ordering::Greater => return left,
+        std::cmp::Ordering::Less => return right,
+        std::cmp::Ordering::Equal => {}
+    }
     let left_task_ver = effective_task_version(&left);
     let right_task_ver = effective_task_version(&right);
     let (task_id, task_version) = if right_task_ver > left_task_ver {
@@ -172,7 +177,13 @@ fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotS
     winner.observations.extend(other.observations);
     if !winner.explicitly_finished() {
         winner.last_activation_version = max_act;
-    } else if !winner.observations.is_empty() {
+    } else {
+        winner
+            .observations
+            .retain(|(key, _, _)| *key < winner.last_version);
+        if winner.observations.is_empty() {
+            return winner;
+        }
         winner.resolve_finish();
     }
     winner
