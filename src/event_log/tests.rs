@@ -936,6 +936,62 @@ fn legacy_pause_survives_earlier_displacement_and_peer_completion() {
     }
 }
 
+fn legacy_pause_snapshot(time: i64, elapsed: i64, displaced: bool) -> Value {
+    let mut events = vec![focus_start("x", 0), control("pause", time, elapsed)];
+    if displaced {
+        events.push(focus_start("y", time + 1000));
+    }
+    let mut snapshot = compact(None, &events, events.len() as i64, BASE_MS + 20000);
+    snapshot["version"] = json!(1);
+    let x = snapshot["sessions"]["x"].as_object_mut().unwrap();
+    x.remove("observations");
+    x.remove("lastActivationVersion");
+    snapshot
+}
+
+#[test]
+fn legacy_pause_after_finish_cannot_change_history() {
+    let pause = legacy_pause_snapshot(12000, 3000, true);
+    let end = |time| {
+        compact(
+            None,
+            &[focus_start("x", 0), control("finish", time, 0)],
+            2,
+            BASE_MS + 20000,
+        )
+    };
+    let early = end(10000);
+    let late = merge_snaps(&pause, &end(15000));
+    for other in [pause, late] {
+        for joined in [merge_snaps(&early, &other), merge_snaps(&other, &early)] {
+            assert_eq!(joined["sessions"]["x"]["elapsedAtAnchorMs"], 10000);
+        }
+    }
+}
+
+#[test]
+fn distinct_legacy_pauses_converge_before_finish() {
+    let a = legacy_pause_snapshot(4000, 3000, true);
+    let b = legacy_pause_snapshot(7000, 5000, true);
+    let end = compact(
+        None,
+        &[focus_start("x", 0), control("finish", 15000, 0)],
+        2,
+        BASE_MS + 20000,
+    );
+    let first = merge_snaps(&merge_snaps(&end, &a), &b);
+    let second = merge_snaps(&merge_snaps(&end, &b), &a);
+    assert_eq!(first["sessions"]["x"]["elapsedAtAnchorMs"], 5000);
+    assert_eq!(first["sessions"]["x"], second["sessions"]["x"]);
+}
+
+#[test]
+fn legacy_pause_allows_retarget_after_planned_duration() {
+    let base = legacy_pause_snapshot(10000, 5000, false);
+    let result = reduce(Some(&base), &[draft_edit(70000)], BASE_MS + 71000);
+    assert_eq!(result["canonicalTimer"]["taskId"], task_id_for("Draft"));
+}
+
 #[test]
 fn legacy_pause_survives_repeated_finish_joins() {
     let now = BASE_MS + 20000;
