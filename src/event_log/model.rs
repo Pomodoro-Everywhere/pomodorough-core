@@ -142,6 +142,8 @@ pub(crate) struct EventLogSnapshot {
     pub(crate) current_cleared_version: VersionKey,
     #[serde(default)]
     pub(crate) sessions: BTreeMap<String, SnapshotSession>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) dependent_events: BTreeMap<String, Event>,
     #[serde(default)]
     pub(crate) tasks: BTreeMap<String, SnapshotTask>,
     #[serde(default)]
@@ -169,6 +171,7 @@ impl Default for EventLogSnapshot {
             current_timer_version: VersionKey::default(),
             current_cleared_version: VersionKey::default(),
             sessions: BTreeMap::new(),
+            dependent_events: BTreeMap::new(),
             tasks: BTreeMap::new(),
             renames: BTreeMap::new(),
             completions: BTreeMap::new(),
@@ -322,7 +325,7 @@ impl SnapshotSession {
             .cloned()
             .unwrap_or((self.started_version.clone(), 0, true));
         // Legacy snapshots retained the activation version but omitted its observation.
-        if (self.last_activation_version.is_empty() && anchor == self.started_version)
+        if self.last_activation_version.is_empty()
             || (anchor < self.last_activation_version
                 && self.last_activation_version < self.last_version)
         {

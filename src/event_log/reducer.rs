@@ -13,12 +13,22 @@ pub(crate) struct ReducedLog {
     pub(crate) outcomes: BTreeMap<String, EventOutcome>,
 }
 
-pub(crate) fn apply_events(
+pub(crate) fn apply_events(base: EventLogSnapshot, events: Vec<Event>, now_ms: i64) -> ReducedLog {
+    apply_with_dependencies(base, events, now_ms, BTreeMap::new())
+}
+
+pub(super) fn apply_with_dependencies(
     base: EventLogSnapshot,
-    mut events: Vec<Event>,
+    events: Vec<Event>,
     now_ms: i64,
+    pending: BTreeMap<String, Event>,
 ) -> ReducedLog {
-    events.sort_by(|left, right| {
+    let mut events: Vec<_> = events
+        .into_iter()
+        .map(|e| (e, false))
+        .chain(pending.into_values().map(|e| (e, true)))
+        .collect();
+    events.sort_by(|(left, _), (right, _)| {
         (left.at_ms, &left.device_id, &left.id).cmp(&(right.at_ms, &right.device_id, &right.id))
     });
     let compacted_clock = base.vector_clock.clone();
@@ -27,10 +37,10 @@ pub(crate) fn apply_events(
     let mut state = base;
     let mut outcomes = BTreeMap::new();
 
-    for event in events {
+    for (event, internal) in events {
         let covered =
             compacted_clock.get(&event.device_id).copied().unwrap_or(0) >= event.origin_seq;
-        if covered {
+        if covered && !internal {
             outcomes.insert(
                 event.id,
                 EventOutcome::duplicate("already covered by compacted snapshot"),
@@ -40,23 +50,29 @@ pub(crate) fn apply_events(
         advance_clock(&mut vector_clock, &event.device_id, event.origin_seq);
         max_at_ms = max_at_ms.max(event.at_ms);
         let outcome = apply_single(&mut state, event);
-        outcomes.insert(outcome.0, outcome.1);
+        if !internal {
+            outcomes.insert(outcome.0, outcome.1);
+        }
     }
 
     reconcile_late_overlapping_sessions(&mut state);
     auto_complete_all(&mut state, now_ms);
-    if state.sessions.values().any(|s| !s.task_edits.is_empty()) {
-        let boundaries = interruption_boundaries(&state);
-        for session in state.sessions.values_mut() {
-            resolve_task_edits(session, &boundaries);
-        }
-    }
+    resolve_all_task_edits(&mut state);
     state.vector_clock = vector_clock.clone();
     ReducedLog {
         state,
         vector_clock,
         max_at_ms,
         outcomes,
+    }
+}
+
+fn resolve_all_task_edits(state: &mut EventLogSnapshot) {
+    if state.sessions.values().any(|s| !s.task_edits.is_empty()) {
+        let boundaries = interruption_boundaries(state);
+        for session in state.sessions.values_mut() {
+            resolve_task_edits(session, &boundaries);
+        }
     }
 }
 
@@ -231,6 +247,12 @@ fn completed_before_late_control(
     child: &VersionKey,
 ) -> bool {
     let mut parent = session.clone();
+    if parent.observations.is_empty()
+        && (parent.last_activation_version != parent.started_version
+            || parent.last_intent_type.as_deref() == Some("pause"))
+    {
+        return false;
+    }
     parent.observations.retain(|(v, _, _)| v < child);
     let activation = parent
         .observations

@@ -34,6 +34,20 @@ pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreE
         ));
     }
     validate_vector_clock(&snapshot.vector_clock)?;
+    for (id, event) in &snapshot.dependent_events {
+        validate_event(event)?;
+        if id != &event.id
+            || super::dependent_timer(&event.action).is_none()
+            || event.origin_seq
+                > snapshot
+                    .vector_clock
+                    .get(&event.device_id)
+                    .copied()
+                    .unwrap_or(0)
+        {
+            return Err(CoreError::InvalidInput("invalid dependent event".into()));
+        }
+    }
     validate_snapshot_durations(snapshot)?;
     validate_snapshot_sessions(&snapshot.sessions)
 }
@@ -218,7 +232,7 @@ pub(crate) fn validate_and_dedup_events(events: Vec<Event>) -> Result<Vec<Event>
     Ok(by_id.into_values().collect())
 }
 
-fn same_canonical_event(left: &Event, right: &Event) -> bool {
+pub(super) fn same_canonical_event(left: &Event, right: &Event) -> bool {
     left.id == right.id
         && left.device_id == right.device_id
         && left.origin_seq == right.origin_seq

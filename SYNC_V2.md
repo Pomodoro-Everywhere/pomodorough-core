@@ -125,7 +125,9 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
 ## 6. Core Dispatch Operations
 
 - `eventLog.reduce.v1`: `{ snapshot?, events, nowMs } -> ReducedState`
-- `eventLog.compact.v1`: `{ snapshot?, events, compactedUpToSeq, nowMs } -> { snapshot, uncompactedEventIds }` advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events. Keep every returned uncompacted event. The output budget is 8 MiB minus 1 KiB so two checkpoints fit one 16 MiB peer merge request. If the joined checkpoint exceeds this budget, retain both inputs.
+- `eventLog.compact.v1`: `{ snapshot?, events, compactedUpToSeq, nowMs } -> { snapshot, uncompactedEventIds }` advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events. Keep every returned uncompacted event. Accepted dependent starts and their controls stay in `dependentEvents` inside the checkpoint. Reduction replays them against the parent so a late pause can invalidate an automatic break.
+- New checkpoints use an 8 MiB minus 1 KiB output budget so two fit one 16 MiB peer merge request. Upgrade larger version-1 checkpoints by compacting with an empty event array first. Inputs already above the new budget keep the 12 MiB output allowance. If the pair exceeds the 16 MiB request limit or the join exceeds its output budget, keep both inputs and recover from the authoritative log before discarding either.
+- Allocate a fresh `timerId` for every start. Controls address that ID alone. For imported histories that reused an ID, event order assigns each control to the preceding start. An offline finish cannot identify an older start across ID reuse.
   Compaction and merge read checkpoint versions 1 and 2 and write version 2.
   Upgrade all readers before publishing a new checkpoint. Older writers reject
   version 2, protecting elapsed-time observations from being silently discarded.

@@ -441,6 +441,11 @@ fn checkpoint_large_legacy_upgrade() {
     let upgraded = compact(Some(&base), &[], 0, BASE_MS);
     assert_eq!(upgraded["version"], 2);
     assert_eq!(upgraded["vectorClock"], base["vectorClock"]);
+    let empty = compact(None, &[], 0, BASE_MS);
+    assert_eq!(
+        merge_snaps(&upgraded, &empty)["vectorClock"],
+        base["vectorClock"]
+    );
 }
 
 #[test]

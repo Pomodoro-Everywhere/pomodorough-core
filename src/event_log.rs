@@ -34,7 +34,7 @@ pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
     } else {
         None
     };
-    let reduced = reducer::apply_events(base, events, input.now_ms);
+    let reduced = replay(base, events, input.now_ms);
     let mut output = project::project_reduced(reduced)?;
     output.fingerprint = fingerprint;
     Ok(serde_json::to_string(&output)?)
@@ -48,7 +48,7 @@ fn projection_fingerprint(base: &EventLogSnapshot, events: &[Event]) -> Result<S
         .iter()
         .map(|event| event.at_ms)
         .fold(base.compacted_at_ms, i64::max);
-    let reduced = reducer::apply_events(base.clone(), events.to_vec(), horizon);
+    let reduced = replay(base.clone(), events.to_vec(), horizon);
     let mut projection = project::project_reduced(reduced)?;
     // A compacted peer has no per-event outcomes for its prefix.
     projection.outcomes.clear();
@@ -75,6 +75,7 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
     events.sort_by_key(|ev| {
         ev.origin_seq - base.vector_clock.get(&ev.device_id).copied().unwrap_or(0)
     });
+    let budget = checkpoint_budget(&base)?;
     let mut limit = events.len();
     loop {
         let mut output = compact_prefix(&base, events[..limit].to_vec(), input.compacted_up_to_seq);
@@ -83,7 +84,7 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
             .extend(events[limit..].iter().map(|ev| ev.id.clone()));
         output.uncompacted_event_ids.sort();
         let encoded = serde_json::to_string(&output)?;
-        if encoded.len() <= MAX_SNAPSHOT_BYTES {
+        if encoded.len() <= budget {
             return Ok(encoded);
         }
         if limit == 0 {
@@ -91,6 +92,40 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
         }
         // A shorter prefix may reopen a sequence gap or lose a dependency.
         limit /= 2;
+    }
+}
+
+fn checkpoint_budget(base: &EventLogSnapshot) -> Result<usize, CoreError> {
+    // Do not strand a legacy checkpoint that already exceeds the peer-pair budget.
+    Ok(if serde_json::to_vec(base)?.len() > MAX_SNAPSHOT_BYTES {
+        12 * 1024 * 1024
+    } else {
+        MAX_SNAPSHOT_BYTES
+    })
+}
+
+fn replay(mut base: EventLogSnapshot, events: Vec<Event>, now: i64) -> reducer::ReducedLog {
+    if base.dependent_events.is_empty() {
+        return reducer::apply_events(base, events, now);
+    }
+    let pending = std::mem::take(&mut base.dependent_events);
+    reducer::apply_with_dependencies(base, events, now, pending)
+}
+
+fn dependent_timer(action: &EventAction) -> Option<&str> {
+    match action {
+        EventAction::TimerStart {
+            timer_id,
+            after_timer_id: Some(_),
+            ..
+        }
+        | EventAction::TimerPause { timer_id, .. }
+        | EventAction::TimerResume { timer_id, .. }
+        | EventAction::TimerFinish { timer_id }
+        | EventAction::TimerCancel { timer_id, .. }
+        | EventAction::TimerClear { timer_id }
+        | EventAction::TimerRetarget { timer_id, .. } => Some(timer_id),
+        _ => None,
     }
 }
 
@@ -103,7 +138,30 @@ fn compact_prefix(base: &EventLogSnapshot, events: Vec<Event>, up_to: i64) -> Co
         .max()
         .unwrap_or(base.compacted_at_ms)
         .max(base.compacted_at_ms);
-    let mut reduced = reducer::apply_events(base.clone(), compactable, compaction_horizon);
+    // A late parent pause can invalidate the child. Keep only its own timeline replayable.
+    let mut state = base.clone();
+    let children: std::collections::BTreeSet<_> = state
+        .dependent_events
+        .values()
+        .chain(&compactable)
+        .filter_map(|e| match &e.action {
+            EventAction::TimerStart {
+                timer_id,
+                after_timer_id: Some(_),
+                ..
+            } => Some(timer_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut independent = Vec::new();
+    for event in compactable {
+        if dependent_timer(&event.action).is_some_and(|id| children.contains(id)) {
+            state.dependent_events.insert(event.id.clone(), event);
+        } else {
+            independent.push(event);
+        }
+    }
+    let mut reduced = reducer::apply_events(state, independent, compaction_horizon);
     reduced.state.version = model::SNAPSHOT_VERSION;
     reduced.state.vector_clock = safe_clock;
     reduced.state.compacted_up_to_seq = reduced.state.compacted_up_to_seq.max(up_to);
@@ -119,11 +177,24 @@ pub(crate) fn merge_snapshots_v1_json(raw: &str) -> Result<String, CoreError> {
     let input: MergeSnapshotsInput = serde_json::from_str(raw)?;
     validate::validate_snapshot(&input.left)?;
     validate::validate_snapshot(&input.right)?;
+    for (id, event) in &input.left.dependent_events {
+        if let Some(other) = input.right.dependent_events.get(id)
+            && !validate::same_canonical_event(event, other)
+        {
+            return Err(CoreError::InvalidInput(
+                "conflicting dependent event".into(),
+            ));
+        }
+    }
+    let budget = checkpoint_budget(&input.left)?.max(checkpoint_budget(&input.right)?);
     let snapshot = merge::merge_snapshots(input.left, input.right);
-    encode_checked_compact_output(CompactOutput {
-        snapshot,
-        uncompacted_event_ids: Vec::new(),
-    })
+    encode_checked_compact_output(
+        CompactOutput {
+            snapshot,
+            uncompacted_event_ids: Vec::new(),
+        },
+        budget,
+    )
 }
 
 pub(crate) fn plan_peer_delta_v1_json(raw: &str) -> Result<String, CoreError> {
@@ -141,9 +212,12 @@ fn snapshot_size_error() -> CoreError {
     CoreError::InvalidInput("compacted snapshot exceeds maximum reopenable size".into())
 }
 
-fn encode_checked_compact_output(output: CompactOutput) -> Result<String, CoreError> {
+fn encode_checked_compact_output(
+    output: CompactOutput,
+    budget: usize,
+) -> Result<String, CoreError> {
     let encoded = serde_json::to_string(&output)?;
-    if encoded.len() > MAX_SNAPSHOT_BYTES {
+    if encoded.len() > budget {
         return Err(snapshot_size_error());
     }
     Ok(encoded)
@@ -168,7 +242,7 @@ fn partition_safe_compaction_prefix(
             .max()
             .unwrap_or(base.compacted_at_ms)
             .max(base.compacted_at_ms);
-        let probe = reducer::apply_events(base.clone(), candidate.clone(), probe_horizon);
+        let probe = replay(base.clone(), candidate.clone(), probe_horizon);
         let next_clock =
             compute_contiguous_safe_clock(&base.vector_clock, &candidate, &probe.outcomes);
         if next_clock == safe_clock {
@@ -212,8 +286,7 @@ fn compute_contiguous_safe_clock(
                 continue;
             }
             if ev.origin_seq != head + 1
-                // A late parent pause can invalidate even an accepted automatic start.
-                || matches!(ev.action, EventAction::Unknown | EventAction::TimerStart { after_timer_id: Some(_), .. })
+                || matches!(ev.action, EventAction::Unknown)
                 || reducer::is_unresolved_dependency(outcomes.get(&ev.id))
             {
                 break;

@@ -31,6 +31,11 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         auto_start: pick_newer(left.auto_start, right.auto_start, |item| &item.version),
         selected_task,
         sessions,
+        dependent_events: left
+            .dependent_events
+            .into_iter()
+            .chain(right.dependent_events)
+            .collect(),
     };
     super::reducer::reconcile_late_overlapping_sessions(&mut merged);
     merged
