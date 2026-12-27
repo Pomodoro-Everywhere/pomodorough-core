@@ -264,6 +264,9 @@ pub(super) fn join_session_pair(
     mut left: SnapshotSession,
     mut right: SnapshotSession,
 ) -> SnapshotSession {
+    if left == right {
+        return left;
+    }
     match left.started_version.cmp(&right.started_version) {
         std::cmp::Ordering::Greater => rebase_controls(&mut right, &left),
         std::cmp::Ordering::Less => rebase_controls(&mut left, &right),
@@ -311,10 +314,10 @@ fn preserve_displaced_pause(
     other: &mut SnapshotSession,
     max_act: &VersionKey,
 ) {
-    let same_legacy_finish = other.explicitly_finished()
-        && other.last_version == winner.last_version
+    let legacy_finish = other.explicitly_finished()
+        && winner.explicitly_finished()
         && other.last_activation_version.is_empty();
-    if !(other.displaced_legacy_pause() || same_legacy_finish)
+    if !(other.displaced_legacy_pause() || legacy_finish)
         || winner.started_version != other.started_version
         || winner
             .observations

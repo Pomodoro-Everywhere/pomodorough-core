@@ -957,6 +957,15 @@ fn before_terminal(session: &SnapshotSession, key: &VersionKey) -> bool {
     }
 }
 
+fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
+    let (anchor, elapsed) = match session.observations.iter().rev().find(|(v, _, _)| v < key) {
+        Some((_, _, false)) => return false,
+        Some((v, elapsed, true)) => (v, *elapsed),
+        None => (&session.started_version, 0),
+    };
+    key.at_ms.saturating_sub(anchor.at_ms) >= session.elapsed_limit_ms().saturating_sub(elapsed)
+}
+
 fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, String)]) {
     if session.task_edits.is_empty() {
         return;
@@ -968,6 +977,7 @@ fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, 
         if session.phase != "focus"
             || key < &session.started_version
             || (session.ended_at_ms.is_some() && !before_terminal(session, key))
+            || completed_before_edit(session, key)
         {
             return false;
         }
