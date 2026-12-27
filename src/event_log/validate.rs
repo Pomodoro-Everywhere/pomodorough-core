@@ -63,7 +63,7 @@ fn validate_snapshot_sessions(
                 return Err(CoreError::InvalidInput("invalid later finish".into()));
             }
         }
-        for key in &session.prior_starts {
+        for key in session.prior_starts.union(&session.prior_controls) {
             validate_id(&key.id, "prior start id")?;
             validate_id(&key.device_id, "prior start deviceId")?;
             validate_timestamp_ms(key.at_ms, "prior start atMs")?;

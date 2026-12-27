@@ -244,6 +244,8 @@ pub(crate) struct SnapshotSession {
     // Reusing this ID must not move the moment it interrupted another timer.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) prior_starts: std::collections::BTreeSet<VersionKey>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) prior_controls: std::collections::BTreeSet<VersionKey>,
     // A late restart can put a competing finish into a different session.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) later_finishes: std::collections::BTreeSet<VersionKey>,
@@ -303,7 +305,9 @@ impl SnapshotSession {
             .cloned()
             .unwrap_or((self.started_version.clone(), 0, true));
         // Legacy snapshots retained the activation version but omitted its observation.
-        if anchor < self.last_activation_version && self.last_activation_version < self.last_version
+        if (self.last_activation_version.is_empty() && anchor == self.started_version)
+            || (anchor < self.last_activation_version
+                && self.last_activation_version < self.last_version)
         {
             self.elapsed_at_anchor_ms = self.elapsed_at_anchor_ms.min(self.elapsed_limit_ms());
             return;

@@ -220,6 +220,9 @@ struct StartArgs {
 }
 
 fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutcome {
+    if args.after_timer_id.is_some() {
+        reconcile_late_overlapping_sessions(state);
+    }
     auto_complete_all(state, args.version.at_ms);
     if let Some(parent_id) = &args.after_timer_id {
         let parent_done = state
@@ -271,6 +274,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         cancellations: BTreeSet::new(),
         cleared_at: None,
         prior_starts: BTreeSet::new(),
+        prior_controls: BTreeSet::new(),
         later_finishes: BTreeSet::new(),
         started_version: args.version.clone(),
         last_activation_version: args.version.clone(),
@@ -457,6 +461,7 @@ fn apply_timer_retarget(
     timer_id: String,
     task_id: Option<String>,
 ) -> EventOutcome {
+    reconcile_late_overlapping_sessions(state);
     auto_complete_all(state, version.at_ms);
     let Some(target) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not the active focus timer");
@@ -782,7 +787,7 @@ pub(super) fn restore_displaced(session: &mut SnapshotSession) {
 fn interruption_boundaries(state: &EventLogSnapshot) -> Vec<(VersionKey, String)> {
     let mut boundaries: Vec<(VersionKey, String)> = Vec::new();
     for session in state.sessions.values() {
-        for start in &session.prior_starts {
+        for start in session.prior_starts.union(&session.prior_controls) {
             boundaries.push((start.clone(), session.timer_id.clone()));
         }
         boundaries.push((session.started_version.clone(), session.timer_id.clone()));

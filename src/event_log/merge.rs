@@ -172,8 +172,22 @@ fn restore_after_finish(old: &mut SnapshotSession, start: &SnapshotSession) {
     }
 }
 
-fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
+fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.prior_starts.insert(old.started_version.clone());
+    let finished = old.explicitly_finished();
+    for (key, _, _) in &old.observations {
+        if key >= &start.started_version || (finished && key >= &old.last_version) {
+            break;
+        }
+        old.prior_controls.insert(key.clone());
+    }
+    if finished && old.last_version < start.started_version {
+        old.prior_controls.insert(old.last_version.clone());
+    }
+}
+
+fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
+    preserve_interruptions(old, start);
     // Retargets apply only to focus sessions, even when ordered after the restart.
     if start.phase != "focus" {
         old.task_id.clone_from(&start.task_id);
@@ -267,6 +281,7 @@ fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_
     }
     winner.later_finishes.extend(other.later_finishes);
     winner.prior_starts.extend(other.prior_starts);
+    winner.prior_controls.extend(other.prior_controls);
     winner.cleared_at = winner.cleared_at.take().max(other.cleared_at);
     if winner.started_version != other.started_version {
         return;
@@ -274,7 +289,12 @@ fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_
     winner.observations.extend(other.observations);
     winner.cancellations.extend(other.cancellations);
     if !winner.explicitly_finished() {
-        winner.last_activation_version = max_act;
+        if winner.status != "superseded"
+            || !winner.last_activation_version.is_empty()
+            || max_act > winner.started_version
+        {
+            winner.last_activation_version = max_act;
+        }
     } else {
         if winner.observations.is_empty() {
             return;
@@ -296,7 +316,7 @@ fn session_rank(
         &session.started_version,
         session.explicitly_finished(),
         if session.status == "superseded" {
-            &session.last_activation_version
+            (&session.last_activation_version).max(&session.started_version)
         } else {
             &session.last_version
         },
