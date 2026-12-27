@@ -950,6 +950,59 @@ fn legacy_pause_snapshot(time: i64, elapsed: i64, displaced: bool) -> Value {
 }
 
 #[test]
+fn legacy_finish_keeps_elapsed_after_later_displacement() {
+    let mut end = compact(
+        None,
+        &[
+            focus_start("x", 0),
+            control("pause", 4000, 3000),
+            control("finish", 10000, 0),
+        ],
+        3,
+        BASE_MS + 20000,
+    );
+    end["version"] = json!(1);
+    let x = end["sessions"]["x"].as_object_mut().unwrap();
+    x.remove("observations");
+    x.remove("lastActivationVersion");
+    let other = legacy_pause_snapshot(12000, 5000, true);
+    for joined in [merge_snaps(&end, &other), merge_snaps(&other, &end)] {
+        assert_eq!(joined["sessions"]["x"]["elapsedAtAnchorMs"], 3000);
+    }
+}
+
+#[test]
+fn legacy_terminal_retains_retarget_during_pause() {
+    for terminal in [focus_start("y", 80000), control("finish", 80000, 0)] {
+        let events = [focus_start("x", 0), control("pause", 10000, 5000), terminal];
+        let mut base = compact(None, &events, 3, BASE_MS + 85000);
+        base["version"] = json!(1);
+        let x = base["sessions"]["x"].as_object_mut().unwrap();
+        x.remove("observations");
+        x.remove("lastActivationVersion");
+        let result = reduce(Some(&base), &[draft_edit(70000)], BASE_MS + 85000);
+        let history = result["history"].as_array().unwrap();
+        let row = history.iter().find(|r| r["timerId"] == "x").unwrap();
+        assert_eq!(row["taskId"], task_id_for("Draft"));
+    }
+}
+
+#[test]
+fn legacy_pauses_at_same_displacement_join_associatively() {
+    let a = legacy_pause_snapshot(4000, 3000, true);
+    let b = legacy_pause_snapshot(4000, 1000, true);
+    let end = compact(
+        None,
+        &[focus_start("x", 0), control("finish", 15000, 0)],
+        2,
+        BASE_MS + 20000,
+    );
+    let first = merge_snaps(&merge_snaps(&a, &b), &end);
+    let second = merge_snaps(&a, &merge_snaps(&b, &end));
+    assert_eq!(first["sessions"]["x"], second["sessions"]["x"]);
+}
+
+#[test]
 fn legacy_pause_after_finish_cannot_change_history() {
     let pause = legacy_pause_snapshot(12000, 3000, true);
     let end = |time| {
