@@ -363,6 +363,20 @@ fn late_pause_invalidates_dependent_break() {
 }
 
 #[test]
+fn dependent_break_precedes_late_parent_pause() {
+    let now = BASE_MS + 80000;
+    let mut child = focus_start("z", 60000);
+    child["action"]["afterTimerId"] = json!("x");
+    child["action"]["phase"] = json!("short_break");
+    let events = [focus_start("x", 0), control("pause", 70000, 30000), child];
+    let base = compact(None, &events[..2], 2, now);
+    assert_eq!(
+        reduce(Some(&base), &events[2..], now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+#[test]
 fn dependent_break_before_reused_parent_survives() {
     let now = BASE_MS + 80000;
     let mut child = focus_start("z", 35000);
