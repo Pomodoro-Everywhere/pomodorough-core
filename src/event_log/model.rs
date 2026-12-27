@@ -241,6 +241,9 @@ pub(crate) struct SnapshotSession {
     // Reusing this ID must not move the moment it interrupted another timer.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) prior_starts: std::collections::BTreeSet<VersionKey>,
+    // A late restart can put a competing finish into a different session.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) later_finishes: std::collections::BTreeSet<VersionKey>,
     pub(crate) started_version: VersionKey,
     #[serde(default)]
     pub(crate) last_activation_version: VersionKey,

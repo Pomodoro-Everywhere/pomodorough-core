@@ -50,6 +50,14 @@ fn validate_snapshot_sessions(
             ));
         }
         validate_snapshot_session_timing(session)?;
+        for key in &session.later_finishes {
+            validate_id(&key.id, "later finish id")?;
+            validate_id(&key.device_id, "later finish deviceId")?;
+            validate_timestamp_ms(key.at_ms, "later finish atMs")?;
+            if !session.explicitly_finished() || key <= &session.last_version {
+                return Err(CoreError::InvalidInput("invalid later finish".into()));
+            }
+        }
         for key in &session.prior_starts {
             validate_id(&key.id, "prior start id")?;
             validate_id(&key.device_id, "prior start deviceId")?;

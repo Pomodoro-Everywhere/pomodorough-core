@@ -270,6 +270,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         observations: BTreeSet::new(),
         cleared_at: None,
         prior_starts: BTreeSet::new(),
+        later_finishes: BTreeSet::new(),
         started_version: args.version.clone(),
         last_activation_version: args.version.clone(),
         task_version: args.version.clone(),
@@ -343,10 +344,17 @@ fn apply_timer_finish(
     let Some(existing) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
     };
-    if version <= existing.started_version
-        || (existing.explicitly_finished() && existing.last_version <= version)
-    {
+    if version <= existing.started_version || version == existing.last_version {
         return EventOutcome::ignored("stale timer finish");
+    }
+    if existing.explicitly_finished() {
+        if version > existing.last_version {
+            existing.later_finishes.insert(version);
+            return EventOutcome::ignored("stale timer finish");
+        }
+        existing
+            .later_finishes
+            .insert(existing.last_version.clone());
     }
     existing.retain_legacy_anchor();
     let invalidates_activation = version < effective_activation_version(existing);

@@ -143,6 +143,16 @@ fn merge_sessions(
 
 fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.prior_starts.insert(old.started_version.clone());
+    if old.explicitly_finished() && old.last_version <= start.started_version {
+        old.later_finishes
+            .retain(|key| key > &start.started_version);
+        if let Some(finish) = old.later_finishes.pop_first() {
+            old.anchor_at_ms = finish.at_ms;
+            old.ended_at_ms = Some(finish.at_ms);
+            old.terminal_event_id = Some(finish.id.clone());
+            old.last_version = finish;
+        }
+    }
     if old.last_version <= start.started_version {
         return;
     }
@@ -224,6 +234,10 @@ pub(super) fn join_session_pair(
 }
 
 fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_act: VersionKey) {
+    if other.explicitly_finished() && other.last_version > winner.last_version {
+        winner.later_finishes.insert(other.last_version.clone());
+    }
+    winner.later_finishes.extend(other.later_finishes);
     winner.prior_starts.extend(other.prior_starts);
     winner.cleared_at = winner.cleared_at.take().max(other.cleared_at);
     if winner.started_version != other.started_version {
