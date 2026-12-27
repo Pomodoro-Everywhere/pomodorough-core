@@ -450,7 +450,10 @@ fn legacy_wrapper_fits_upgrade_budget() {
         base["vectorClock"][key] = json!(1);
     }
     assert_eq!(base.to_string().len(), target);
-    assert_eq!(compact(Some(&base), &[], 0, BASE_MS)["version"], 2);
+    let upgraded = compact(Some(&base), &[], 0, BASE_MS);
+    assert_eq!(upgraded["version"], 2);
+    assert_eq!(compact(Some(&upgraded), &[], 0, BASE_MS), upgraded);
+    assert_eq!(merge_snaps(&upgraded, &upgraded), upgraded);
     assert_eq!(
         merge_snaps(&base, &compact(None, &[], 0, BASE_MS))["version"],
         2
@@ -926,6 +929,64 @@ fn legacy_pause_survives_earlier_displacement_and_peer_completion() {
                 assert_eq!(joined["sessions"]["x"]["status"], "superseded");
             }
         }
+    }
+}
+
+#[test]
+fn legacy_pause_survives_repeated_finish_joins() {
+    let now = BASE_MS + 20000;
+    let events = [
+        focus_start("x", 0),
+        control("pause", 4000, 3000),
+        focus_start("y", 10000),
+    ];
+    let mut base = compact(None, &events, 3, now);
+    base["version"] = json!(1);
+    let x = base["sessions"]["x"].as_object_mut().unwrap();
+    x.remove("observations");
+    x.remove("lastActivationVersion");
+    let peer = [
+        focus_start("x", 0),
+        control("finish", 15000, 0),
+        control("resume", 17000, 8000),
+    ];
+    for count in [2, 3] {
+        let other = compact(None, &peer[..count], count as i64, now);
+        let joined = merge_snaps(&base, &other);
+        assert_eq!(joined["sessions"]["x"]["elapsedAtAnchorMs"], 3000);
+        assert_eq!(merge_snaps(&joined, &other), joined);
+        assert_eq!(merge_snaps(&other, &joined), joined);
+    }
+}
+
+#[test]
+fn legacy_resume_stays_current_after_upgrade() {
+    let now = BASE_MS + 20000;
+    let mut resume = control("resume", 10000, 5000);
+    resume["action"]["timerId"] = json!("y");
+    let events = [
+        focus_start("y", 0),
+        focus_start("x", 5000),
+        control("pause", 8000, 3000),
+        resume,
+    ];
+    let mut base = compact(None, &events, 4, now);
+    base["version"] = json!(1);
+    for session in base["sessions"].as_object_mut().unwrap().values_mut() {
+        let fields = session.as_object_mut().unwrap();
+        fields.remove("observations");
+        fields.remove("lastActivationVersion");
+    }
+    for snapshot in [
+        compact(Some(&base), &[], 4, now),
+        merge_snaps(&base, &compact(None, &[], 0, now)),
+    ] {
+        assert_eq!(snapshot["sessions"]["x"]["elapsedAtAnchorMs"], 3000);
+        assert_eq!(snapshot["sessions"]["y"]["status"], "running");
+        assert_eq!(
+            reduce(Some(&snapshot), &[], now)["canonicalTimer"],
+            reduce(None, &events, now)["canonicalTimer"]
+        );
     }
 }
 
