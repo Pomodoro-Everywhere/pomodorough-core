@@ -212,7 +212,7 @@ fn oversized_observation_batch_retains_replayable_tail() {
         range
             .map(|seq| {
                 ev(
-                    &format!("{seq:0128}"),
+                    &format!("{:0128}", 50000 - seq),
                     &device,
                     seq,
                     BASE_MS + seq,
@@ -226,15 +226,142 @@ fn oversized_observation_batch_retains_replayable_tail() {
     prefix.extend(pauses(1..=32000));
     let base = compact(None, &prefix, 32001, now);
     drop(prefix);
-    let tail = pauses(32001..=42000);
+    let tail = pauses(32000..=42000);
     let (next, retained) = compact_with_retained(Some(&base), &tail, 42001, now);
     let covered = next["vectorClock"][&device].as_i64().unwrap();
     assert!(covered > 32000 && covered < 42000);
-    assert_eq!(retained, tail[(covered - 32000) as usize..]);
+    assert_eq!(retained, tail[(covered - 31999) as usize..]);
     assert_eq!(
         reduce(Some(&base), &tail, now)["canonicalTimer"],
         reduce(Some(&next), &retained, now)["canonicalTimer"]
     );
+}
+
+#[test]
+fn late_prior_controls_match_replay() {
+    let now = BASE_MS + 40000;
+    for late in ["pause", "resume", "cancel", "finish"] {
+        let events = [
+            focus_start("x", 0),
+            focus_start("y", 5000),
+            restart("again", 30000, 60000),
+            control(late, 10000, 4000),
+        ];
+        let base = compact(None, &events[..3], 3, now);
+        let replay = reduce(None, &events, now);
+        assert_eq!(
+            reduce(Some(&base), &events[3..], now)["history"],
+            replay["history"],
+            "{late}"
+        );
+    }
+}
+
+#[test]
+fn late_prior_finish_invalidates_pause() {
+    let now = BASE_MS + 40000;
+    let events = [
+        focus_start("x", 0),
+        focus_start("y", 15000),
+        control("pause", 20000, 10000),
+        restart("again", 30000, 60000),
+        control("finish", 10000, 0),
+    ];
+    let base = compact(None, &events[..4], 4, now);
+    let peer = compact(None, &[events[0].clone(), events[4].clone()], 2, now);
+    let replay = reduce(None, &events, now);
+    for result in [
+        reduce(Some(&base), &events[4..], now),
+        reduce(Some(&merge_snaps(&base, &peer)), &[], now),
+    ] {
+        assert_eq!(result["history"], replay["history"]);
+    }
+}
+
+#[test]
+fn legacy_pause_interrupts_peer_before_restart() {
+    let now = BASE_MS + 40000;
+    let events = [
+        focus_start("x", 0),
+        focus_start("y", 10000),
+        control("pause", 20000, 10000),
+        restart("again", 30000, 60000),
+    ];
+    let mut base = compact(None, &events[..3], 3, now);
+    base["version"] = json!(1);
+    base["sessions"]["x"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observations");
+    assert_eq!(
+        reduce(Some(&base), &events[3..], now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+#[test]
+fn dependent_break_cannot_use_future_completion() {
+    let now = BASE_MS + 90000;
+    let mut child = focus_start("z", 60000);
+    child["action"]["afterTimerId"] = json!("x");
+    child["action"]["phase"] = json!("short_break");
+    let events = [
+        focus_start("x", 0),
+        control("pause", 10000, 10000),
+        control("resume", 20000, 10000),
+        focus_start("other", 80000),
+        child,
+    ];
+    let base = compact(None, &events[..4], 4, now);
+    assert_eq!(
+        reduce(Some(&base), &events[4..], now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+fn draft_edit(time: i64) -> Value {
+    ev(
+        "edit",
+        "editor",
+        1,
+        BASE_MS + time,
+        json!({"type":"timer.retarget","timerId":"x","taskId":task_id_for("Draft")}),
+    )
+}
+
+#[test]
+fn focus_retarget_survives_intermediate_break() {
+    let now = BASE_MS + 40000;
+    let mut pause = restart("break", 20000, 60000);
+    pause["action"]["phase"] = json!("short_break");
+    let a = compact(None, &[focus_start("x", 0), draft_edit(35000)], 2, now);
+    let b = compact(None, &[pause], 1, now);
+    let c = compact(None, &[restart("again", 30000, 60000)], 1, now);
+    assert_eq!(
+        merge_snaps(&merge_snaps(&a, &b), &c)["sessions"],
+        merge_snaps(&a, &merge_snaps(&b, &c))["sessions"]
+    );
+}
+
+#[test]
+fn inactive_retarget_stays_ignored_after_reactivation() {
+    let now = BASE_MS + 40000;
+    for kind in ["finish", "pause"] {
+        let events = [
+            focus_start("x", 0),
+            focus_start("y", 10000),
+            control(kind, 25000, 10000),
+            draft_edit(15000),
+        ];
+        let a = compact(None, &events[..3], 3, now);
+        let b = compact(None, &[events[0].clone(), events[3].clone()], 2, now);
+        for result in [compact(Some(&a), &events[3..], 4, now), merge_snaps(&a, &b)] {
+            assert_eq!(
+                result["sessions"]["x"]["taskId"],
+                compact(None, &events, 4, now)["sessions"]["x"]["taskId"]
+            );
+        }
+    }
 }
 
 #[test]
