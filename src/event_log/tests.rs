@@ -936,6 +936,138 @@ fn legacy_pause_survives_earlier_displacement_and_peer_completion() {
     }
 }
 
+fn legacy_checkpoint(events: &[Value], activation: bool) -> Value {
+    let mut base = compact(None, events, events.len() as i64, BASE_MS + 85000);
+    base["version"] = json!(1);
+    let x = base["sessions"]["x"].as_object_mut().unwrap();
+    for key in ["observations", "taskEdits", "cancellations"] {
+        x.remove(key);
+    }
+    if !activation {
+        x.remove("lastActivationVersion");
+    }
+    base
+}
+
+#[test]
+fn equal_displacements_keep_both_activation_anchors() {
+    let start = focus_start("x", 0);
+    let displaced = focus_start("y", 5000);
+    let a = legacy_checkpoint(
+        &[
+            start.clone(),
+            control("pause", 3000, 3000),
+            displaced.clone(),
+        ],
+        true,
+    );
+    let mut pause = control("pause", 2000, 1000);
+    pause["deviceId"] = json!("peer");
+    pause["id"] = json!("earlier");
+    let b = legacy_checkpoint(&[start.clone(), pause, displaced], true);
+    let end = compact(
+        None,
+        &[start, control("finish", 2500, 0)],
+        2,
+        BASE_MS + 85000,
+    );
+    let first = merge_snaps(&merge_snaps(&a, &b), &end);
+    let second = merge_snaps(&a, &merge_snaps(&b, &end));
+    assert_eq!(first["sessions"]["x"]["elapsedAtAnchorMs"], 1000);
+    assert_eq!(first, second);
+}
+
+#[test]
+fn displaced_pause_and_resume_tie_is_commutative() {
+    let start = focus_start("x", 0);
+    let displaced = focus_start("y", 5000);
+    let a = legacy_checkpoint(
+        &[
+            start.clone(),
+            control("pause", 3000, 3000),
+            displaced.clone(),
+        ],
+        false,
+    );
+    let b = legacy_checkpoint(&[start, control("resume", 3000, 1000), displaced], false);
+    assert_eq!(merge_snaps(&a, &b), merge_snaps(&b, &a));
+}
+
+#[test]
+fn earlier_finish_matches_legacy_tail_and_join() {
+    for (controls, activation, time, expected) in [
+        (vec![], false, 4000, 4000),
+        (vec![control("pause", 4000, 3000)], true, 8000, 3000),
+        (
+            vec![control("pause", 2000, 1000), control("resume", 4000, 1000)],
+            true,
+            5000,
+            2000,
+        ),
+    ] {
+        let start = focus_start("x", 0);
+        let mut events = vec![start.clone()];
+        events.extend(controls);
+        events.push(control("finish", 10000, 0));
+        let base = legacy_checkpoint(&events, activation);
+        let mut early = control("finish", time, 0);
+        early["deviceId"] = json!("early");
+        early["id"] = json!("early");
+        let now = BASE_MS + 85000;
+        let peer = compact(None, &[start, early.clone()], 2, now);
+        for joined in [merge_snaps(&base, &peer), merge_snaps(&peer, &base)] {
+            assert_eq!(joined["sessions"]["x"]["elapsedAtAnchorMs"], expected);
+        }
+        assert_eq!(
+            reduce(Some(&base), &[early], now)["history"][0]["elapsedMs"],
+            expected
+        );
+    }
+}
+
+#[test]
+fn legacy_paused_edit_survives_terminal_and_late_control() {
+    for kind in ["finish", "cancel"] {
+        for activation in [true, false] {
+            let events = [
+                focus_start("x", 0),
+                control("pause", 10000, 5000),
+                control(kind, 80000, 5000),
+            ];
+            let base = legacy_checkpoint(&events, activation);
+            let mut late = control("pause", 90000, 5000);
+            late["deviceId"] = json!("late");
+            late["id"] = json!("late");
+            let out = reduce(Some(&base), &[draft_edit(70000), late], BASE_MS + 91000);
+            assert_eq!(out["history"][0]["taskId"], task_id_for("Draft"));
+        }
+    }
+}
+
+#[test]
+fn legacy_retarget_survives_invalidated_peer_edit() {
+    let now = BASE_MS + 85000;
+    let start = focus_start("x", 0);
+    let mut old = draft_edit(5000);
+    old["deviceId"] = json!("old");
+    old["id"] = json!("old");
+    old["action"]["taskId"] = json!(task_id_for("Old"));
+    let legacy = legacy_checkpoint(&[start.clone(), old], true);
+    let newer = compact(
+        None,
+        &[
+            start.clone(),
+            control("pause", 10000, 5000),
+            draft_edit(70000),
+        ],
+        3,
+        now,
+    );
+    let other = compact(None, &[start, focus_start("y", 20000)], 2, now);
+    let joined = merge_snaps(&merge_snaps(&newer, &legacy), &other);
+    assert_eq!(joined["sessions"]["x"]["taskId"], task_id_for("Old"));
+}
+
 fn legacy_pause_snapshot(time: i64, elapsed: i64, displaced: bool) -> Value {
     let mut events = vec![focus_start("x", 0), control("pause", time, elapsed)];
     if displaced {
