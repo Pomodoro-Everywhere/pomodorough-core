@@ -184,8 +184,11 @@ pub(crate) fn merge_snapshots_v1_json(raw: &str) -> Result<String, CoreError> {
     validate::validate_snapshot(&input.left)?;
     validate::validate_snapshot(&input.right)?;
     for (id, event) in &input.left.dependent_events {
-        if let Some(other) = input.right.dependent_events.get(id)
-            && !validate::same_canonical_event(event, other)
+        if input
+            .right
+            .dependent_events
+            .get(id)
+            .is_some_and(|other| !validate::same_canonical_event(event, other))
         {
             return Err(CoreError::InvalidInput(
                 "conflicting dependent event".into(),

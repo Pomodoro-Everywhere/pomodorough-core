@@ -959,6 +959,14 @@ fn before_terminal(session: &SnapshotSession, key: &VersionKey) -> bool {
 }
 
 fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
+    // An incomplete legacy terminal still records whether the timer ran to its limit.
+    if session.last_activation_version.is_empty()
+        && session.observations.is_empty()
+        && (session.displaced_legacy_pause() || session.explicitly_finished())
+        && session.elapsed_at_anchor_ms < session.elapsed_limit_ms()
+    {
+        return false;
+    }
     let (anchor, elapsed) = match session
         .observations
         .range(..(key.clone(), i64::MIN, false))

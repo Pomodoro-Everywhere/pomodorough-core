@@ -275,15 +275,12 @@ pub(super) fn join_session_pair(
     }
     let left_task_ver = effective_task_version(&left);
     let right_task_ver = effective_task_version(&right);
-    let (task_id, task_version) = if right_task_ver > left_task_ver {
-        (right.task_id.clone(), right_task_ver)
-    } else if left_task_ver > right_task_ver {
-        (left.task_id.clone(), left_task_ver)
-    } else if right.task_id > left.task_id {
-        (right.task_id.clone(), right_task_ver)
-    } else {
-        (left.task_id.clone(), left_task_ver)
-    };
+    let (task_id, task_version) =
+        if (&right_task_ver, &right.task_id) > (&left_task_ver, &left.task_id) {
+            (right.task_id.clone(), right_task_ver)
+        } else {
+            (left.task_id.clone(), left_task_ver)
+        };
     let max_act = effective_activation_version(&left).max(effective_activation_version(&right));
     let right_wins = if left.started_version == right.started_version
         && left.explicitly_finished()
@@ -302,7 +299,10 @@ pub(super) fn join_session_pair(
     preserve_displaced_pause(&mut winner, &mut other, &max_act);
     winner.task_id = task_id;
     winner.task_version = task_version;
-    if winner.last_version != other.last_version {
+    if winner.last_version != other.last_version
+        || winner.displaced_legacy_pause()
+        || other.displaced_legacy_pause()
+    {
         winner.retain_legacy_anchor();
         other.retain_legacy_anchor();
     }

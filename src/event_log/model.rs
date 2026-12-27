@@ -346,8 +346,14 @@ impl SnapshotSession {
                 self.last_activation_version = VersionKey::default();
                 return;
             }
-            self.last_activation_version
-                .clone_from(&self.started_version);
+            if self
+                .legacy_pauses
+                .first()
+                .is_some_and(|(key, _)| key < &self.last_version)
+            {
+                self.last_activation_version
+                    .clone_from(&self.started_version);
+            }
         }
         let (anchor, elapsed, running) = self
             .observations
