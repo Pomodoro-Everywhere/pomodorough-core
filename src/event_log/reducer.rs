@@ -1053,10 +1053,17 @@ fn restore_natural_completion_if_earlier(session: &mut SnapshotSession, at_ms: i
 }
 
 pub(crate) fn effective_activation_version(session: &SnapshotSession) -> VersionKey {
-    if session.last_activation_version.is_empty() {
-        session.started_version.clone()
-    } else {
+    if !session.last_activation_version.is_empty() {
         session.last_activation_version.clone()
+    } else if session.status != "superseded"
+        && matches!(
+            session.last_intent_type.as_deref(),
+            Some("pause" | "resume")
+        )
+    {
+        session.last_version.clone()
+    } else {
+        session.started_version.clone()
     }
 }
 

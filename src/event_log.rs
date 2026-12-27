@@ -97,8 +97,12 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
 
 fn checkpoint_budget(base: &EventLogSnapshot) -> Result<usize, CoreError> {
     // Do not strand a legacy checkpoint that already exceeds the peer-pair budget.
+    let size = serde_json::to_vec(base)?.len();
+    let needs_upgrade_space = base.version == 1
+        && serde_json::to_vec(&compact_prefix(base, Vec::new(), base.compacted_up_to_seq))?.len()
+            > MAX_SNAPSHOT_BYTES;
     Ok(
-        if base.version == 1 || serde_json::to_vec(base)?.len() > MAX_SNAPSHOT_BYTES {
+        if needs_upgrade_space || size + br#"{"snapshot":}"#.len() > MAX_SNAPSHOT_BYTES {
             12 * 1024 * 1024
         } else {
             MAX_SNAPSHOT_BYTES

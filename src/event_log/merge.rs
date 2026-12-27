@@ -311,9 +311,15 @@ fn preserve_displaced_pause(
     other: &mut SnapshotSession,
     max_act: &VersionKey,
 ) {
-    if !other.displaced_legacy_pause()
+    let same_legacy_finish = other.explicitly_finished()
+        && other.last_version == winner.last_version
+        && other.last_activation_version.is_empty();
+    if !(other.displaced_legacy_pause() || same_legacy_finish)
         || winner.started_version != other.started_version
-        || !winner.observations.is_empty()
+        || winner
+            .observations
+            .iter()
+            .any(|(key, _, _)| key < &winner.last_version)
         || max_act != &winner.started_version
     {
         return;

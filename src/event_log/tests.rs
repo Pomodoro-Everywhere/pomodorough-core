@@ -221,6 +221,10 @@ fn peer_checkpoints_fit_one_merge_request() {
     let (peer, _) = compact_with_retained(None, &events, 30001, BASE_MS + 31000);
     let merged = merge_snaps(&peer, &peer);
     assert_eq!(merged["sessions"], peer["sessions"]);
+    let mut legacy = compact(None, &[], 0, BASE_MS);
+    legacy["version"] = json!(1);
+    let (upgraded, _) = compact_with_retained(Some(&legacy), &events, 30001, BASE_MS + 31000);
+    assert_eq!(upgraded["sessions"], peer["sessions"]);
 }
 
 #[test]
