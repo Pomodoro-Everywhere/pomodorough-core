@@ -78,6 +78,17 @@ fn validate_snapshot_sessions(
 }
 
 fn validate_session_edits(session: &SnapshotSession) -> Result<(), CoreError> {
+    for (key, limit) in &session.prior_limits {
+        if !session.prior_starts.contains(key) || !(MIN_PLAN_MS..=MAX_OPEN_ENDED_MS).contains(limit)
+        {
+            return Err(CoreError::InvalidInput("invalid prior timer limit".into()));
+        }
+    }
+    for (key, elapsed) in &session.prior_resumes {
+        if !session.prior_controls.contains(key) || !(0..=MAX_OPEN_ENDED_MS).contains(elapsed) {
+            return Err(CoreError::InvalidInput("invalid prior resume".into()));
+        }
+    }
     if !session.prior_finishes.is_subset(&session.prior_controls) {
         return Err(CoreError::InvalidInput("invalid prior finish".into()));
     }

@@ -175,11 +175,16 @@ fn restore_after_finish(old: &mut SnapshotSession, start: &SnapshotSession) {
 fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.retain_legacy_anchor();
     old.prior_starts.insert(old.started_version.clone());
-    for (key, _, _) in &old.observations {
+    old.prior_limits
+        .insert((old.started_version.clone(), old.elapsed_limit_ms()));
+    for (key, elapsed, running) in &old.observations {
         if key >= &start.started_version {
             break;
         }
         old.prior_controls.insert(key.clone());
+        if *running {
+            old.prior_resumes.insert((key.clone(), *elapsed));
+        }
     }
     if old.explicitly_finished() && old.last_version < start.started_version {
         old.prior_controls.insert(old.last_version.clone());
@@ -291,6 +296,8 @@ fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_
     }
     winner.later_finishes.extend(other.later_finishes);
     winner.prior_starts.extend(other.prior_starts);
+    winner.prior_limits.extend(other.prior_limits);
+    winner.prior_resumes.extend(other.prior_resumes);
     winner.prior_controls.extend(other.prior_controls);
     winner.prior_finishes.extend(other.prior_finishes);
     winner.task_edits.extend(other.task_edits);

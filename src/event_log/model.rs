@@ -246,6 +246,10 @@ pub(crate) struct SnapshotSession {
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) prior_starts: std::collections::BTreeSet<VersionKey>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) prior_limits: std::collections::BTreeSet<(VersionKey, i64)>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) prior_resumes: std::collections::BTreeSet<(VersionKey, i64)>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) prior_controls: std::collections::BTreeSet<VersionKey>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) prior_finishes: std::collections::BTreeSet<VersionKey>,
@@ -270,7 +274,7 @@ impl SnapshotSession {
     pub(crate) fn retain_legacy_anchor(&mut self) {
         if self.last_activation_version.is_empty()
             && self.last_intent_type.as_deref() == Some("start")
-            && self.status == "running"
+            && (self.status == "running" || self.pre_auto_anchor_at_ms.is_some())
         {
             self.last_activation_version
                 .clone_from(&self.started_version);

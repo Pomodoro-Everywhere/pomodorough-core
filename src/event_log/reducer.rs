@@ -253,6 +253,43 @@ fn completed_before_late_control(
     parent.status == "completed"
 }
 
+fn prior_parent_completed(
+    state: &EventLogSnapshot,
+    session: &SnapshotSession,
+    child: &VersionKey,
+) -> bool {
+    let Some(start) = session.prior_starts.range(..child).next_back() else {
+        return false;
+    };
+    if session.prior_finishes.range(..child).next_back() > Some(start) {
+        return true;
+    }
+    let Some((_, limit)) = session.prior_limits.iter().find(|(key, _)| key == start) else {
+        return false;
+    };
+    let activation = session
+        .prior_controls
+        .range(start..child)
+        .next_back()
+        .unwrap_or(start);
+    let elapsed = if activation == start {
+        0
+    } else if let Some((_, elapsed)) = session
+        .prior_resumes
+        .iter()
+        .find(|(key, _)| key == activation)
+    {
+        *elapsed
+    } else {
+        return false;
+    };
+    let end = activation.at_ms.saturating_add((limit - elapsed).max(0));
+    end <= child.at_ms
+        && !interruption_boundaries(state)
+            .iter()
+            .any(|(key, id)| id != &session.timer_id && key > activation && key.at_ms < end)
+}
+
 fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutcome {
     if args.after_timer_id.is_some() {
         reconcile_late_overlapping_sessions(state);
@@ -261,9 +298,7 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
     if let Some(parent_id) = &args.after_timer_id {
         let parent_done = state.sessions.get(parent_id).is_some_and(|session| {
             if args.version < session.started_version {
-                let start = session.prior_starts.range(..&args.version).next_back();
-                return start.is_some()
-                    && session.prior_finishes.range(..&args.version).next_back() > start;
+                return prior_parent_completed(state, session, &args.version);
             }
             if session.last_version > args.version {
                 return completed_before_late_control(state, session, &args.version);
@@ -280,6 +315,10 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
     }
     if let Some(existing) = state.sessions.get_mut(&args.timer_id) {
         if existing.started_version > args.version {
+            existing.prior_limits.insert((
+                args.version.clone(),
+                new_started_session(&args).elapsed_limit_ms(),
+            ));
             existing.prior_starts.insert(args.version);
             return EventOutcome::ignored("stale timer start");
         }
@@ -319,6 +358,8 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         cancellations: BTreeSet::new(),
         cleared_at: None,
         prior_starts: BTreeSet::new(),
+        prior_limits: BTreeSet::new(),
+        prior_resumes: BTreeSet::new(),
         prior_controls: BTreeSet::new(),
         prior_finishes: BTreeSet::new(),
         task_edits: BTreeSet::new(),
@@ -342,7 +383,7 @@ fn apply_timer_activation(
         return EventOutcome::ignored("timer does not exist");
     };
     if version <= existing.started_version {
-        remember_prior_control(existing, version, false);
+        remember_prior_activation(existing, version, status, observed_elapsed_ms);
         return EventOutcome::ignored("stale timer transition");
     }
     existing.retain_legacy_anchor();
@@ -836,6 +877,18 @@ pub(super) fn restore_displaced(session: &mut SnapshotSession) {
     session.ended_at_ms = None;
     session.terminal_event_id = None;
     session.superseded_by_timer_id = None;
+}
+
+fn remember_prior_activation(
+    session: &mut SnapshotSession,
+    key: VersionKey,
+    status: &str,
+    elapsed: i64,
+) {
+    if key < session.started_version && status == "running" {
+        session.prior_resumes.insert((key.clone(), elapsed));
+    }
+    remember_prior_control(session, key, false);
 }
 
 fn remember_prior_control(session: &mut SnapshotSession, key: VersionKey, finish: bool) {
