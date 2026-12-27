@@ -50,6 +50,7 @@ fn validate_snapshot_sessions(
             ));
         }
         validate_snapshot_session_timing(session)?;
+        validate_session_edits(session)?;
         if let Some(key) = &session.cleared_at {
             validate_id(&key.id, "clear id")?;
             validate_id(&key.device_id, "clear deviceId")?;
@@ -72,6 +73,22 @@ fn validate_snapshot_sessions(
             }
         }
         validate_observations(session)?;
+    }
+    Ok(())
+}
+
+fn validate_session_edits(session: &SnapshotSession) -> Result<(), CoreError> {
+    if !session.prior_finishes.is_subset(&session.prior_controls) {
+        return Err(CoreError::InvalidInput("invalid prior finish".into()));
+    }
+    for (key, task_id) in &session.task_edits {
+        validate_id(&key.id, "task edit id")?;
+        validate_id(&key.device_id, "task edit deviceId")?;
+        validate_timestamp_ms(key.at_ms, "task edit atMs")?;
+        validate_optional_id(task_id.as_deref(), "taskId")?;
+        if key < &session.started_version {
+            return Err(CoreError::InvalidInput("invalid task edit".into()));
+        }
     }
     Ok(())
 }

@@ -173,16 +173,26 @@ fn restore_after_finish(old: &mut SnapshotSession, start: &SnapshotSession) {
 }
 
 fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
+    old.retain_legacy_anchor();
     old.prior_starts.insert(old.started_version.clone());
-    let finished = old.explicitly_finished();
     for (key, _, _) in &old.observations {
-        if key >= &start.started_version || (finished && key >= &old.last_version) {
+        if key >= &start.started_version {
             break;
         }
         old.prior_controls.insert(key.clone());
     }
-    if finished && old.last_version < start.started_version {
+    if old.explicitly_finished() && old.last_version < start.started_version {
         old.prior_controls.insert(old.last_version.clone());
+        old.prior_finishes.insert(old.last_version.clone());
+        for key in old.later_finishes.range(..start.started_version.clone()) {
+            old.prior_finishes.insert(key.clone());
+            old.prior_controls.insert(key.clone());
+        }
+    }
+    old.task_edits.retain(|(v, _)| v > &start.started_version);
+    if !old.task_edits.is_empty() {
+        old.task_edits
+            .insert((start.started_version.clone(), start.task_id.clone()));
     }
 }
 
@@ -282,6 +292,8 @@ fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_
     winner.later_finishes.extend(other.later_finishes);
     winner.prior_starts.extend(other.prior_starts);
     winner.prior_controls.extend(other.prior_controls);
+    winner.prior_finishes.extend(other.prior_finishes);
+    winner.task_edits.extend(other.task_edits);
     winner.cleared_at = winner.cleared_at.take().max(other.cleared_at);
     if winner.started_version != other.started_version {
         return;

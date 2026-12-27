@@ -225,10 +225,13 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
     }
     auto_complete_all(state, args.version.at_ms);
     if let Some(parent_id) = &args.after_timer_id {
-        let parent_done = state
-            .sessions
-            .get(parent_id)
-            .is_some_and(|session| session.status == "completed");
+        let parent_done = state.sessions.get(parent_id).is_some_and(|session| {
+            session.status == "completed"
+                && session
+                    .ended_at_ms
+                    .is_some_and(|end| end <= args.version.at_ms)
+                && (!session.explicitly_finished() || session.last_version < args.version)
+        });
         if !parent_done {
             return EventOutcome::ignored("source timer did not complete");
         }
@@ -275,6 +278,8 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         cleared_at: None,
         prior_starts: BTreeSet::new(),
         prior_controls: BTreeSet::new(),
+        prior_finishes: BTreeSet::new(),
+        task_edits: BTreeSet::new(),
         later_finishes: BTreeSet::new(),
         started_version: args.version.clone(),
         last_activation_version: args.version.clone(),
@@ -295,6 +300,7 @@ fn apply_timer_activation(
         return EventOutcome::ignored("timer does not exist");
     };
     if version <= existing.started_version {
+        remember_prior_control(existing, version, false);
         return EventOutcome::ignored("stale timer transition");
     }
     existing.retain_legacy_anchor();
@@ -351,6 +357,7 @@ fn apply_timer_finish(
         return EventOutcome::ignored("timer is not active");
     };
     if version <= existing.started_version || version == existing.last_version {
+        remember_prior_control(existing, version, true);
         return EventOutcome::ignored("stale timer finish");
     }
     if existing.explicitly_finished() {
@@ -399,6 +406,7 @@ fn apply_timer_cancel(
         return EventOutcome::ignored("timer is not active");
     };
     if version <= existing.started_version {
+        remember_prior_control(existing, version, false);
         return EventOutcome::ignored("stale timer cancel");
     }
     existing.retain_legacy_anchor();
@@ -469,6 +477,10 @@ fn apply_timer_retarget(
     if target.phase != "focus" || version < target.started_version {
         return EventOutcome::ignored("timer is not the active focus timer");
     }
+    target
+        .task_edits
+        .insert((effective_task_version(target), target.task_id.clone()));
+    target.task_edits.insert((version.clone(), task_id.clone()));
     let was_active_at_edit = target.is_active()
         || target
             .ended_at_ms
@@ -784,10 +796,25 @@ pub(super) fn restore_displaced(session: &mut SnapshotSession) {
     session.superseded_by_timer_id = None;
 }
 
+fn remember_prior_control(session: &mut SnapshotSession, key: VersionKey, finish: bool) {
+    if key < session.started_version && session.prior_starts.range(..&key).next().is_some() {
+        if finish {
+            session.prior_finishes.insert(key.clone());
+        }
+        session.prior_controls.insert(key);
+    }
+}
+
 fn interruption_boundaries(state: &EventLogSnapshot) -> Vec<(VersionKey, String)> {
     let mut boundaries: Vec<(VersionKey, String)> = Vec::new();
     for session in state.sessions.values() {
         for start in session.prior_starts.union(&session.prior_controls) {
+            if !session.prior_starts.contains(start)
+                && session.prior_finishes.range(..start).next_back()
+                    > session.prior_starts.range(..start).next_back()
+            {
+                continue;
+            }
             boundaries.push((start.clone(), session.timer_id.clone()));
         }
         boundaries.push((session.started_version.clone(), session.timer_id.clone()));
@@ -808,9 +835,36 @@ fn interruption_boundaries(state: &EventLogSnapshot) -> Vec<(VersionKey, String)
     boundaries
 }
 
+fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, String)]) {
+    if session.task_edits.is_empty() {
+        return;
+    }
+    let chosen = session.task_edits.iter().rev().find(|(key, _)| {
+        if key == &session.started_version {
+            return true;
+        }
+        if session.phase != "focus"
+            || key < &session.started_version
+            || session.ended_at_ms.is_some_and(|end| end <= key.at_ms)
+        {
+            return false;
+        }
+        boundaries
+            .iter()
+            .filter(|(v, _)| v < key)
+            .max_by_key(|(v, _)| v)
+            .is_some_and(|(v, id)| id == &session.timer_id && !session.cancellations.contains(v))
+    });
+    if let Some((version, id)) = chosen {
+        session.task_version.clone_from(version);
+        session.task_id.clone_from(id);
+    }
+}
+
 pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
     let boundaries = interruption_boundaries(state);
     for session in state.sessions.values_mut() {
+        resolve_task_edits(session, &boundaries);
         let act_ver = effective_activation_version(session);
         let next = boundaries
             .iter()

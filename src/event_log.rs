@@ -70,7 +70,9 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
         }
         None => EventLogSnapshot::default(),
     };
-    let events = validate::validate_and_dedup_events(input.events)?;
+    let mut events = validate::validate_and_dedup_events(input.events)?;
+    events.retain(|ev| ev.origin_seq > base.vector_clock.get(&ev.device_id).copied().unwrap_or(0));
+    events.sort_by(|a, b| (a.origin_seq, &a.device_id).cmp(&(b.origin_seq, &b.device_id)));
     let mut limit = events.len();
     loop {
         let mut output = compact_prefix(&base, events[..limit].to_vec(), input.compacted_up_to_seq);
