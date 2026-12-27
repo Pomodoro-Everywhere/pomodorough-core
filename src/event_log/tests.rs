@@ -206,6 +206,38 @@ fn restarted_break_ignores_focus_retarget() {
 }
 
 #[test]
+fn oversized_observation_batch_retains_replayable_tail() {
+    let device = "d".repeat(128);
+    let pauses = |range: std::ops::RangeInclusive<i64>| {
+        range
+            .map(|seq| {
+                ev(
+                    &format!("{seq:0128}"),
+                    &device,
+                    seq,
+                    BASE_MS + seq,
+                    json!({"type":"timer.pause","timerId":"x","observedElapsedMs":seq}),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let now = BASE_MS + 50000;
+    let mut prefix = vec![focus_start("x", 0)];
+    prefix.extend(pauses(1..=32000));
+    let base = compact(None, &prefix, 32001, now);
+    drop(prefix);
+    let tail = pauses(32001..=42000);
+    let (next, retained) = compact_with_retained(Some(&base), &tail, 42001, now);
+    let covered = next["vectorClock"][&device].as_i64().unwrap();
+    assert!(covered > 32000 && covered < 42000);
+    assert_eq!(retained, tail[(covered - 32000) as usize..]);
+    assert_eq!(
+        reduce(Some(&base), &tail, now)["canonicalTimer"],
+        reduce(Some(&next), &retained, now)["canonicalTimer"]
+    );
+}
+
+#[test]
 fn invalid_clear_key_is_rejected() {
     let now = BASE_MS + 40000;
     let mut snap = compact(None, &[focus_start("x", 0)], 1, now);
