@@ -273,6 +273,14 @@ pub(super) fn join_session_pair(
         std::cmp::Ordering::Less => rebase_controls(&mut left, &right),
         std::cmp::Ordering::Equal => {}
     }
+    for session in [&mut left, &mut right] {
+        session.retain_legacy_anchor();
+        if session.task_edits.is_empty() && session.task_version > session.started_version {
+            session
+                .task_edits
+                .insert((session.task_version.clone(), session.task_id.clone()));
+        }
+    }
     let left_task_ver = effective_task_version(&left);
     let right_task_ver = effective_task_version(&right);
     let (task_id, task_version) =
@@ -299,13 +307,6 @@ pub(super) fn join_session_pair(
     preserve_displaced_pause(&mut winner, &mut other, &max_act);
     winner.task_id = task_id;
     winner.task_version = task_version;
-    if winner.last_version != other.last_version
-        || winner.displaced_legacy_pause()
-        || other.displaced_legacy_pause()
-    {
-        winner.retain_legacy_anchor();
-        other.retain_legacy_anchor();
-    }
     merge_observations(&mut winner, other, max_act);
     winner
 }
@@ -325,7 +326,7 @@ fn preserve_displaced_pause(
     {
         return;
     }
-    if winner.last_intent_type.as_deref() == Some("start") {
+    if matches!(winner.last_intent_type.as_deref(), Some("start" | "resume")) {
         std::mem::swap(winner, other);
     }
 }

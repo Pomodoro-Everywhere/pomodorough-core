@@ -285,6 +285,9 @@ impl SnapshotSession {
     }
 
     pub(crate) fn retain_legacy_anchor(&mut self) {
+        if self.explicitly_finished() && self.observations.is_empty() {
+            self.retain_finish_anchor();
+        }
         if self.displaced_legacy_pause() && self.legacy_pauses.is_empty() {
             self.legacy_pauses
                 .insert((self.last_version.clone(), self.elapsed_at_anchor_ms));
@@ -324,6 +327,31 @@ impl SnapshotSession {
             }
             self.observations.insert((key, elapsed, running));
         }
+    }
+
+    pub(crate) fn replace_later_finish(&mut self, earlier: &VersionKey) {
+        self.later_finishes.insert(self.last_version.clone());
+        if self.last_activation_version.is_empty() && self.legacy_pauses.is_empty() {
+            let span = earlier.at_ms.saturating_sub(self.started_at_ms).max(0);
+            self.elapsed_at_anchor_ms = self.elapsed_at_anchor_ms.min(span);
+        }
+    }
+
+    fn retain_finish_anchor(&mut self) {
+        let key = &self.last_activation_version;
+        if key <= &self.started_version || key >= &self.last_version {
+            return;
+        }
+        // V1 omitted the control kind. Only infer a resume when a pause cannot explain elapsed.
+        let delta = self.last_version.at_ms - key.at_ms;
+        let running = self.elapsed_at_anchor_ms > key.at_ms - self.started_at_ms
+            && self.elapsed_at_anchor_ms >= delta;
+        let elapsed = if running {
+            self.elapsed_at_anchor_ms - delta
+        } else {
+            self.elapsed_at_anchor_ms
+        };
+        self.observations.insert((key.clone(), elapsed, running));
     }
 
     pub(crate) fn resolve_finish(&mut self) {

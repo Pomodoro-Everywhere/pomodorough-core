@@ -471,9 +471,7 @@ fn apply_timer_finish(
             existing.later_finishes.insert(version);
             return EventOutcome::ignored("stale timer finish");
         }
-        existing
-            .later_finishes
-            .insert(existing.last_version.clone());
+        existing.replace_later_finish(&version);
     }
     existing.retain_legacy_anchor();
     let invalidates_activation =
@@ -960,13 +958,6 @@ fn before_terminal(session: &SnapshotSession, key: &VersionKey) -> bool {
 
 fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
     // An incomplete legacy terminal still records whether the timer ran to its limit.
-    if session.last_activation_version.is_empty()
-        && session.observations.is_empty()
-        && (session.displaced_legacy_pause() || session.explicitly_finished())
-        && session.elapsed_at_anchor_ms < session.elapsed_limit_ms()
-    {
-        return false;
-    }
     let (anchor, elapsed) = match session
         .observations
         .range(..(key.clone(), i64::MIN, false))
@@ -974,6 +965,14 @@ fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
     {
         Some((_, _, false)) => return false,
         Some((v, elapsed, true)) => (v, *elapsed),
+        None if session.elapsed_at_anchor_ms < session.elapsed_limit_ms()
+            && (session.displaced_legacy_pause()
+                || session.status == "cancelled"
+                || (session.explicitly_finished()
+                    && session.last_activation_version.is_empty())) =>
+        {
+            return false;
+        }
         None => (&session.started_version, 0),
     };
     key.at_ms.saturating_sub(anchor.at_ms) >= session.elapsed_limit_ms().saturating_sub(elapsed)
