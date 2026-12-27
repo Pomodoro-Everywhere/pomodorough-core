@@ -852,6 +852,109 @@ fn legacy_running_finish_counts_elapsed_without_activation() {
 }
 
 #[test]
+fn legacy_displaced_start_accepts_earlier_finish() {
+    let now = BASE_MS + 30000;
+    let events = [
+        focus_start("x", 0),
+        focus_start("y", 20000),
+        control("finish", 10000, 0),
+    ];
+    let mut base = compact(None, &events[..2], 2, now);
+    base["version"] = json!(1);
+    base["sessions"]["x"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lastActivationVersion");
+    assert_eq!(
+        reduce(Some(&base), &events[2..], now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+#[test]
+fn legacy_displaced_parent_cannot_start_break() {
+    let now = BASE_MS + 80000;
+    let mut child = focus_start("z", 65000);
+    child["action"]["afterTimerId"] = json!("x");
+    child["action"]["phase"] = json!("short_break");
+    for (kind, at) in [("pause", 10000), ("resume", 50000)] {
+        let events = [
+            focus_start("x", 0),
+            control(kind, at, 10000),
+            focus_start("y", 70000),
+            child.clone(),
+        ];
+        let mut base = compact(None, &events[..3], 3, now);
+        base["version"] = json!(1);
+        base["sessions"]["x"]
+            .as_object_mut()
+            .unwrap()
+            .remove("observations");
+        assert_eq!(
+            reduce(Some(&base), &events[3..], now)["history"],
+            reduce(None, &events, now)["history"]
+        );
+    }
+}
+
+#[test]
+fn legacy_activation_survives_restart_join() {
+    let now = BASE_MS + 40000;
+    let events = [
+        focus_start("x", 0),
+        control("pause", 10000, 10000),
+        control("finish", 20000, 0),
+        focus_start("y", 5000),
+        restart("again", 30000, 60000),
+    ];
+    let mut base = compact(None, &events[..3], 3, now);
+    base["version"] = json!(1);
+    base["sessions"]["x"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observations");
+    let peer = compact(None, &events[3..], 2, now);
+    let expected = reduce(None, &events, now);
+    assert_eq!(
+        reduce(Some(&merge_snaps(&base, &peer)), &[], now)["history"],
+        expected["history"]
+    );
+    assert_eq!(
+        reduce(Some(&base), &events[3..], now)["history"],
+        expected["history"]
+    );
+}
+
+#[test]
+fn compacted_finish_accepts_same_tick_earlier_edit() {
+    let now = BASE_MS + 15000;
+    let mut edit = draft_edit(10000);
+    edit["deviceId"] = json!("a");
+    let mut finish = control("finish", 10000, 0);
+    finish["deviceId"] = json!("b");
+    let events = [
+        focus_start("x", 0),
+        finish,
+        edit,
+        ev(
+            "pref",
+            "a",
+            2,
+            BASE_MS + 11000,
+            json!({"type":"pref.autoStart","enabled":true}),
+        ),
+    ];
+    let base = compact(None, &events[..2], 2, now);
+    let (checkpoint, retained) = compact_with_retained(Some(&base), &events[2..], 4, now);
+    assert!(retained.is_empty());
+    assert_eq!(checkpoint["vectorClock"]["a"], 2);
+    assert_eq!(
+        reduce(Some(&checkpoint), &[], now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+#[test]
 fn same_millisecond_retarget_respects_terminal_order() {
     for (device, expected) in [("a", json!(task_id_for("Draft"))), ("c", Value::Null)] {
         let mut edit = draft_edit(10000);
