@@ -71,26 +71,43 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
         None => EventLogSnapshot::default(),
     };
     let events = validate::validate_and_dedup_events(input.events)?;
+    let mut limit = events.len();
+    loop {
+        let mut output = compact_prefix(&base, events[..limit].to_vec(), input.compacted_up_to_seq);
+        output
+            .uncompacted_event_ids
+            .extend(events[limit..].iter().map(|ev| ev.id.clone()));
+        output.uncompacted_event_ids.sort();
+        let encoded = serde_json::to_string(&output)?;
+        if encoded.len() <= MAX_SNAPSHOT_BYTES {
+            return Ok(encoded);
+        }
+        if limit == 0 {
+            return Err(snapshot_size_error());
+        }
+        // A shorter prefix may reopen a sequence gap or lose a dependency.
+        limit /= 2;
+    }
+}
+
+fn compact_prefix(base: &EventLogSnapshot, events: Vec<Event>, up_to: i64) -> CompactOutput {
     let (safe_clock, compactable, uncompacted_event_ids) =
-        partition_safe_compaction_prefix(&base, events);
+        partition_safe_compaction_prefix(base, events);
     let compaction_horizon = compactable
         .iter()
         .map(|ev| ev.at_ms)
         .max()
         .unwrap_or(base.compacted_at_ms)
         .max(base.compacted_at_ms);
-    let mut reduced = reducer::apply_events(base, compactable, compaction_horizon);
+    let mut reduced = reducer::apply_events(base.clone(), compactable, compaction_horizon);
     reduced.state.version = model::SNAPSHOT_VERSION;
     reduced.state.vector_clock = safe_clock;
-    reduced.state.compacted_up_to_seq = reduced
-        .state
-        .compacted_up_to_seq
-        .max(input.compacted_up_to_seq);
+    reduced.state.compacted_up_to_seq = reduced.state.compacted_up_to_seq.max(up_to);
     reduced.state.compacted_at_ms = reduced.state.compacted_at_ms.max(compaction_horizon);
-    encode_checked_compact_output(CompactOutput {
+    CompactOutput {
         snapshot: reduced.state,
         uncompacted_event_ids,
-    })
+    }
 }
 
 pub(crate) fn merge_snapshots_v1_json(raw: &str) -> Result<String, CoreError> {
@@ -116,12 +133,14 @@ pub(crate) fn plan_peer_delta_v1_json(raw: &str) -> Result<String, CoreError> {
     Ok(serde_json::to_string(&output)?)
 }
 
+fn snapshot_size_error() -> CoreError {
+    CoreError::InvalidInput("compacted snapshot exceeds maximum reopenable size".into())
+}
+
 fn encode_checked_compact_output(output: CompactOutput) -> Result<String, CoreError> {
     let encoded = serde_json::to_string(&output)?;
     if encoded.len() > MAX_SNAPSHOT_BYTES {
-        return Err(CoreError::InvalidInput(
-            "compacted snapshot exceeds maximum reopenable size".into(),
-        ));
+        return Err(snapshot_size_error());
     }
     Ok(encoded)
 }
@@ -162,7 +181,6 @@ fn partition_safe_compaction_prefix(
             uncompacted_ids.push(ev.id);
         }
     }
-    uncompacted_ids.sort();
     (safe_clock, compactable, uncompacted_ids)
 }
 
