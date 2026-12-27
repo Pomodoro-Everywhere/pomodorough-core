@@ -177,6 +177,13 @@ fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.prior_starts.insert(old.started_version.clone());
     old.prior_limits
         .insert((old.started_version.clone(), old.elapsed_limit_ms()));
+    // Legacy finished sessions retain the activation key without its observation.
+    if old.last_activation_version > old.started_version
+        && old.last_activation_version < start.started_version
+    {
+        old.prior_controls
+            .insert(old.last_activation_version.clone());
+    }
     for (key, elapsed, running) in &old.observations {
         if key >= &start.started_version {
             break;

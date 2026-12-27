@@ -564,10 +564,7 @@ fn apply_timer_retarget(
         .task_edits
         .insert((effective_task_version(target), target.task_id.clone()));
     target.task_edits.insert((version.clone(), task_id.clone()));
-    let was_active_at_edit = target.is_active()
-        || target
-            .ended_at_ms
-            .is_some_and(|ended| version.at_ms < ended);
+    let was_active_at_edit = target.is_active() || before_terminal(target, &version);
     if !was_active_at_edit {
         return EventOutcome::ignored("timer is not the active focus timer");
     }
@@ -930,6 +927,14 @@ fn interruption_boundaries(state: &EventLogSnapshot) -> Vec<(VersionKey, String)
     boundaries
 }
 
+fn before_terminal(session: &SnapshotSession, key: &VersionKey) -> bool {
+    if session.terminal_event_id.is_some() {
+        key < &session.last_version
+    } else {
+        session.ended_at_ms.is_some_and(|end| key.at_ms < end)
+    }
+}
+
 fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, String)]) {
     if session.task_edits.is_empty() {
         return;
@@ -940,13 +945,7 @@ fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, 
         }
         if session.phase != "focus"
             || key < &session.started_version
-            || session.ended_at_ms.is_some_and(|end| {
-                if session.terminal_event_id.is_some() {
-                    key >= &session.last_version
-                } else {
-                    key.at_ms >= end
-                }
-            })
+            || (session.ended_at_ms.is_some() && !before_terminal(session, key))
         {
             return false;
         }
