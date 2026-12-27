@@ -226,7 +226,16 @@ fn oversized_observation_batch_retains_replayable_tail() {
     prefix.extend(pauses(1..=32000));
     let base = compact(None, &prefix, 32001, now);
     drop(prefix);
-    let tail = pauses(32000..=42000);
+    let mut tail = pauses(32000..=42000);
+    tail.extend((2..=10001).map(|i| {
+        ev(
+            &format!("gap{i}"),
+            "gap",
+            i,
+            BASE_MS + i,
+            json!({"type":"pref.autoStart","enabled":true}),
+        )
+    }));
     let (next, retained) = compact_with_retained(Some(&base), &tail, 42001, now);
     let covered = next["vectorClock"][&device].as_i64().unwrap();
     assert!(covered > 32000 && covered < 42000);
@@ -234,6 +243,141 @@ fn oversized_observation_batch_retains_replayable_tail() {
     assert_eq!(
         reduce(Some(&base), &tail, now)["canonicalTimer"],
         reduce(Some(&next), &retained, now)["canonicalTimer"]
+    );
+}
+
+#[test]
+fn restart_preserves_original_task_through_late_interruption() {
+    let now = BASE_MS + 40000;
+    let edit = |id: &str, t| {
+        ev(
+            id,
+            id,
+            1,
+            BASE_MS + t,
+            json!({"type":"timer.retarget","timerId":"x","taskId":task_id_for(id)}),
+        )
+    };
+    let a = compact(None, &[focus_start("x", 0), edit("draft", 35000)], 2, now);
+    let b = compact(
+        None,
+        &[restart("b", 20000, 60000), edit("copy", 25000)],
+        2,
+        now,
+    );
+    let c = compact(None, &[focus_start("y", 22000)], 1, now);
+    let left = merge_snaps(&merge_snaps(&a, &b), &c);
+    let right = merge_snaps(&a, &merge_snaps(&b, &c));
+    assert_eq!(left["sessions"]["x"]["taskId"], Value::Null);
+    assert_eq!(left["sessions"]["x"], right["sessions"]["x"]);
+}
+
+#[test]
+fn resume_invalidates_retarget_after_completion() {
+    let now = BASE_MS + 80000;
+    let mut events = vec![
+        focus_start("x", 0),
+        control("pause", 10000, 10000),
+        ev(
+            "edit",
+            "edit",
+            1,
+            BASE_MS + 70000,
+            json!({"type":"timer.retarget","timerId":"x","taskId":task_id_for("draft")}),
+        ),
+    ];
+    let snap = compact(None, &events, 3, now);
+    events.push(control("resume", 15000, 10000));
+    assert_eq!(
+        reduce(Some(&snap), &events[3..], now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+#[test]
+fn restored_timer_recovers_retarget() {
+    let now = BASE_MS + 40000;
+    let mut pause = control("pause", 10000, 1000);
+    let mut finish = control("finish", 1000, 0);
+    pause["action"]["timerId"] = json!("y");
+    finish["action"]["timerId"] = json!("y");
+    let a = compact(
+        None,
+        &[
+            focus_start("x", 2000),
+            ev(
+                "edit",
+                "edit",
+                1,
+                BASE_MS + 15000,
+                json!({"type":"timer.retarget","timerId":"x","taskId":task_id_for("draft")}),
+            ),
+        ],
+        2,
+        now,
+    );
+    let b = compact(
+        None,
+        &[focus_start("y", 0), focus_start("x", 2000), pause],
+        3,
+        now,
+    );
+    let c = compact(None, &[focus_start("y", 0), finish], 2, now);
+    let left = merge_snaps(&merge_snaps(&a, &b), &c);
+    let right = merge_snaps(&a, &merge_snaps(&b, &c));
+    assert_eq!(left["sessions"]["x"]["taskId"], task_id_for("draft"));
+    assert_eq!(left["sessions"]["x"], right["sessions"]["x"]);
+}
+
+#[test]
+fn pause_before_missing_incarnation_survives_compaction() {
+    let now = BASE_MS + 40000;
+    let events = [
+        focus_start("y", 5000),
+        restart("again", 30000, 60000),
+        control("pause", 10000, 4000),
+        focus_start("x", 0),
+    ];
+    let base = compact(None, &events[..2], 2, now);
+    let (next, mut tail) = compact_with_retained(Some(&base), &events[2..3], 3, now);
+    tail.push(events[3].clone());
+    assert_eq!(
+        reduce(Some(&next), &tail, now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+#[test]
+fn late_pause_invalidates_dependent_break() {
+    let now = BASE_MS + 70000;
+    let mut child = focus_start("z", 60000);
+    child["action"]["afterTimerId"] = json!("x");
+    child["action"]["phase"] = json!("short_break");
+    let events = [focus_start("x", 0), child, control("pause", 10000, 10000)];
+    let (base, mut tail) = compact_with_retained(None, &events[..2], 2, now);
+    tail.push(events[2].clone());
+    assert_eq!(
+        reduce(Some(&base), &tail, now)["canonicalTimer"],
+        reduce(None, &events, now)["canonicalTimer"]
+    );
+}
+
+#[test]
+fn dependent_break_before_reused_parent_survives() {
+    let now = BASE_MS + 80000;
+    let mut child = focus_start("z", 35000);
+    child["action"]["afterTimerId"] = json!("x");
+    child["action"]["phase"] = json!("short_break");
+    let events = [
+        focus_start("x", 0),
+        control("finish", 30000, 0),
+        restart("again", 40000, 60000),
+        child,
+    ];
+    let base = compact(None, &events[..3], 3, now);
+    assert_eq!(
+        reduce(Some(&base), &events[3..], now)["history"],
+        reduce(None, &events, now)["history"]
     );
 }
 
