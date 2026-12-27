@@ -180,6 +180,93 @@ fn restart(id: &str, time: i64, plan: i64) -> Value {
 }
 
 #[test]
+fn restart_recovers_controls_after_finish() {
+    let now = BASE_MS + 40000;
+    for kind in ["pause", "resume", "cancel"] {
+        let events = [
+            focus_start("x", 0),
+            control("finish", 10000, 0),
+            control(kind, 25000, 2000),
+        ];
+        let late = [restart("b", 20000, 60000)];
+        let snap = compact(None, &events, 3, now);
+        let merged = merge_snaps(&snap, &compact(None, &late, 1, now));
+        let replay = reduce(None, &[events.as_slice(), late.as_slice()].concat(), now);
+        for result in [
+            reduce(Some(&snap), &late, now),
+            reduce(Some(&merged), &[], now),
+        ] {
+            assert_eq!(result["canonicalTimer"], replay["canonicalTimer"], "{kind}");
+            assert_eq!(result["history"], replay["history"], "{kind}");
+        }
+    }
+}
+
+#[test]
+fn cancellation_precedes_displacement() {
+    let now = BASE_MS + 30000;
+    let events = [focus_start("x", 2000), focus_start("y", 15000)];
+    let late = [control("cancel", 10000, 8000)];
+    let snap = compact(None, &events, 2, now);
+    let peer = compact(None, &[events[0].clone(), late[0].clone()], 2, now);
+    for result in [
+        reduce(Some(&snap), &late, now),
+        reduce(Some(&merge_snaps(&snap, &peer)), &[], now),
+    ] {
+        assert_eq!(result["history"][0]["status"], "cancelled");
+    }
+}
+
+#[test]
+fn legacy_pause_survives_same_finish_and_restart() {
+    let now = BASE_MS + 30000;
+    let events = [
+        focus_start("x", 0),
+        control("pause", 4000, 3000),
+        control("finish", 10000, 0),
+    ];
+    let mut snap = compact(None, &events, 3, now);
+    snap["version"] = json!(1);
+    snap["sessions"]["x"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observations");
+    let peer = compact(None, &[events[0].clone(), events[2].clone()], 2, now);
+    assert_eq!(
+        merge_snaps(&snap, &peer)["sessions"]["x"]["elapsedAtAnchorMs"],
+        3000
+    );
+    let mut paused = compact(None, &events[..2], 2, now);
+    paused["version"] = json!(1);
+    let session = paused["sessions"]["x"].as_object_mut().unwrap();
+    session.remove("observations");
+    session.remove("lastActivationVersion");
+    let late = [restart("b", 2000, 60000)];
+    assert_eq!(
+        compact(Some(&paused), &late, 1, now)["sessions"]["x"]["status"],
+        "paused"
+    );
+}
+
+#[test]
+fn reconcile_before_dependent_start() {
+    let now = BASE_MS + 80000;
+    let events = [
+        focus_start("x", 0),
+        focus_start("y", 5000),
+        control("finish", 70000, 0),
+    ];
+    let mut dependent = focus_start("z", 68000);
+    dependent["action"]["afterTimerId"] = json!("y");
+    let late = [control("pause", 10000, 4000), dependent];
+    let snap = compact(None, &events, 3, now);
+    let replay = reduce(None, &[events.as_slice(), late.as_slice()].concat(), now);
+    let actual = reduce(Some(&snap), &late, now);
+    assert_eq!(actual["canonicalTimer"], replay["canonicalTimer"]);
+    assert_eq!(actual["history"], replay["history"]);
+}
+
+#[test]
 fn interrupted_finish_is_idempotent() {
     let events = [
         focus_start("x", 0),
