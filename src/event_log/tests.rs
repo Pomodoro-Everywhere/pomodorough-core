@@ -413,6 +413,46 @@ fn natural_completion_before_reused_parent_survives() {
 }
 
 #[test]
+fn prior_parent_resume_and_pause_match_full_replay() {
+    let now = BASE_MS + 80000;
+    for (kind, elapsed, accepted) in [
+        ("pause", 10000, false),
+        ("resume", 55000, true),
+        ("resume", 0, false),
+    ] {
+        let mut child = focus_start("z", 65000);
+        child["action"]["afterTimerId"] = json!("x");
+        child["action"]["phase"] = json!("short_break");
+        let events = [
+            restart("again", 70000, 90000),
+            focus_start("x", 0),
+            control(kind, 50000, elapsed),
+            child,
+        ];
+        let expected = reduce(None, &events, now);
+        assert_eq!(
+            expected["history"].as_array().unwrap().len(),
+            usize::from(accepted)
+        );
+        let restart = compact(None, &events[..1], 1, now);
+        let parent = compact(None, &events[1..3], 2, now);
+        for base in [
+            merge_snaps(&restart, &parent),
+            merge_snaps(&parent, &restart),
+        ] {
+            assert_eq!(
+                reduce(Some(&base), &events[3..], now)["history"],
+                expected["history"]
+            );
+        }
+        assert_eq!(
+            reduce(Some(&restart), &events[1..], now)["history"],
+            expected["history"]
+        );
+    }
+}
+
+#[test]
 fn legacy_natural_completion_respects_offline_finish() {
     let events = [
         focus_start("x", 0),
