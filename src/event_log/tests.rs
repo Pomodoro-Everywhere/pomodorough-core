@@ -206,6 +206,24 @@ fn restarted_break_ignores_focus_retarget() {
 }
 
 #[test]
+fn peer_checkpoints_fit_one_merge_request() {
+    let device = "d".repeat(128);
+    let mut events = vec![focus_start("x", 0)];
+    events.extend((1..=30000).map(|seq| {
+        ev(
+            &format!("{seq:0128}"),
+            &device,
+            seq,
+            BASE_MS + seq,
+            json!({"type":"timer.pause","timerId":"x","observedElapsedMs":seq}),
+        )
+    }));
+    let (peer, _) = compact_with_retained(None, &events, 30001, BASE_MS + 31000);
+    let merged = merge_snaps(&peer, &peer);
+    assert_eq!(merged["sessions"], peer["sessions"]);
+}
+
+#[test]
 fn oversized_observation_batch_retains_replayable_tail() {
     let device = "d".repeat(128);
     let pauses = |range: std::ops::RangeInclusive<i64>| {
