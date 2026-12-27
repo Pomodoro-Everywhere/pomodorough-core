@@ -954,6 +954,16 @@ fn legacy_pause_survives_repeated_finish_joins() {
         control("finish", 15000, 0),
         control("resume", 17000, 8000),
     ];
+    let earlier = compact(
+        None,
+        &[focus_start("x", 0), control("finish", 12000, 0)],
+        2,
+        now,
+    );
+    let later = compact(None, &peer[..2], 2, now);
+    let joined = merge_snaps(&merge_snaps(&base, &later), &earlier);
+    assert_eq!(joined["sessions"]["x"]["elapsedAtAnchorMs"], 3000);
+    assert_eq!(joined, merge_snaps(&base, &merge_snaps(&later, &earlier)));
     for count in [2, 3] {
         let other = compact(None, &peer[..count], count as i64, now);
         let joined = merge_snaps(&base, &other);
@@ -987,11 +997,23 @@ fn legacy_resume_stays_current_after_upgrade() {
     ] {
         assert_eq!(snapshot["sessions"]["x"]["elapsedAtAnchorMs"], 3000);
         assert_eq!(snapshot["sessions"]["y"]["status"], "running");
+        assert_eq!(merge_snaps(&snapshot, &snapshot), snapshot);
         assert_eq!(
             reduce(Some(&snapshot), &[], now)["canonicalTimer"],
             reduce(None, &events, now)["canonicalTimer"]
         );
     }
+}
+
+#[test]
+fn late_pause_does_not_revive_ignored_retarget() {
+    let events = [
+        focus_start("x", 0),
+        draft_edit(70000),
+        control("pause", 80000, 60000),
+    ];
+    let result = reduce(None, &events, BASE_MS + 80000);
+    assert!(result["canonicalTimer"]["taskId"].is_null());
 }
 
 #[test]
