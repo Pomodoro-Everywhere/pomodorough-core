@@ -14,16 +14,14 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
     let current_cleared_version = left
         .current_cleared_version
         .max(right.current_cleared_version);
-    let (current_timer_id, current_timer_version) =
-        select_current_timer(&sessions, &current_cleared_version);
     let selected_task = merge_selected_task(left.selected_task, right.selected_task, &renames);
-    EventLogSnapshot {
+    let mut merged = EventLogSnapshot {
         version: SNAPSHOT_VERSION,
         compacted_up_to_seq: left.compacted_up_to_seq.max(right.compacted_up_to_seq),
         compacted_at_ms: left.compacted_at_ms.max(right.compacted_at_ms),
         vector_clock,
-        current_timer_id,
-        current_timer_version,
+        current_timer_id: None,
+        current_timer_version: VersionKey::default(),
         current_cleared_version,
         tasks: merge_lww_map(left.tasks, right.tasks, |item| &item.version),
         renames,
@@ -33,7 +31,9 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         auto_start: pick_newer(left.auto_start, right.auto_start, |item| &item.version),
         selected_task,
         sessions,
-    }
+    };
+    super::reducer::reconcile_late_overlapping_sessions(&mut merged);
+    merged
 }
 
 pub(crate) fn plan_peer_delta(input: PlanPeerDeltaInput) -> PlanPeerDeltaOutput {

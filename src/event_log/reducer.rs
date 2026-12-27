@@ -357,7 +357,8 @@ fn apply_timer_finish(
             .insert(existing.last_version.clone());
     }
     existing.retain_legacy_anchor();
-    let invalidates_activation = version < effective_activation_version(existing);
+    let invalidates_activation =
+        version < existing.last_version || version < effective_activation_version(existing);
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
     let target = state.sessions.get_mut(&timer_id).expect("checked");
@@ -772,13 +773,16 @@ pub(super) fn restore_displaced(session: &mut SnapshotSession) {
     session.superseded_by_timer_id = None;
 }
 
-fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
+fn interruption_boundaries(state: &EventLogSnapshot) -> Vec<(VersionKey, String)> {
     let mut boundaries: Vec<(VersionKey, String)> = Vec::new();
     for session in state.sessions.values() {
         for start in &session.prior_starts {
             boundaries.push((start.clone(), session.timer_id.clone()));
         }
         boundaries.push((session.started_version.clone(), session.timer_id.clone()));
+        for (version, _, _) in &session.observations {
+            boundaries.push((version.clone(), session.timer_id.clone()));
+        }
         let act = effective_activation_version(session);
         if act > session.started_version {
             boundaries.push((act, session.timer_id.clone()));
@@ -787,6 +791,11 @@ fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
             boundaries.push((session.last_version.clone(), session.timer_id.clone()));
         }
     }
+    boundaries
+}
+
+pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
+    let boundaries = interruption_boundaries(state);
     for session in state.sessions.values_mut() {
         let act_ver = effective_activation_version(session);
         let next = boundaries
@@ -800,7 +809,9 @@ fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
             let end = next.map_or(session.last_version.at_ms, |(v, _)| {
                 v.at_ms.min(session.last_version.at_ms)
             });
-            session.resolve_finish_at(end);
+            if !session.last_activation_version.is_empty() || !session.observations.is_empty() {
+                session.resolve_finish_at(end);
+            }
             continue;
         }
         let Some((next_ver, next_id)) = next else {
