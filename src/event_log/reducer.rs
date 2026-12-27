@@ -812,6 +812,13 @@ pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) 
             .filter(|(ver, id)| *id != session.timer_id && *ver > act_ver)
             .min_by(|a, b| a.0.cmp(&b.0));
         if session.status == "superseded" {
+            // Legacy snapshots have no activation evidence to reconstruct this interval.
+            if session.last_activation_version.is_empty()
+                && session.observations.is_empty()
+                && next.is_some_and(|(version, _)| *version == session.last_version)
+            {
+                continue;
+            }
             restore_displaced(session);
         }
         if session.explicitly_finished() {

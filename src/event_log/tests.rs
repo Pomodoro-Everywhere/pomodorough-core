@@ -575,10 +575,9 @@ fn legacy_cancel_preserves_elapsed() {
         now,
     );
     prior["version"] = json!(1);
-    prior["sessions"]["x"]
-        .as_object_mut()
-        .unwrap()
-        .remove("observations");
+    let session = prior["sessions"]["x"].as_object_mut().unwrap();
+    session.remove("observations");
+    session.remove("cancellations");
     let result = reduce(Some(&prior), &[control("finish", 10000, 0)], now);
     assert_eq!(result["history"][0]["elapsedMs"], 3000);
 }
