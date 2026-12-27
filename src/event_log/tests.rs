@@ -742,6 +742,30 @@ fn intermediate_resume_interrupts_other_timer() {
 }
 
 #[test]
+fn legacy_running_finish_counts_elapsed_without_activation() {
+    let mut snap = compact(None, &[focus_start("x", 0)], 1, BASE_MS + 1000);
+    snap["version"] = json!(1);
+    let session = snap["sessions"]["x"].as_object_mut().unwrap();
+    session.remove("observations");
+    session.remove("lastActivationVersion");
+    let result = reduce(Some(&snap), &[control("finish", 10000, 0)], BASE_MS + 15000);
+    assert_eq!(result["history"][0]["elapsedMs"], 10000);
+}
+
+#[test]
+fn same_millisecond_retarget_respects_terminal_order() {
+    for (device, expected) in [("a", json!(task_id_for("Draft"))), ("c", Value::Null)] {
+        let mut edit = draft_edit(10000);
+        edit["deviceId"] = json!(device);
+        let mut finish = control("finish", 10000, 0);
+        finish["deviceId"] = json!("b");
+        let events = [focus_start("x", 0), edit, finish];
+        let result = reduce(None, &events, BASE_MS + 15000);
+        assert_eq!(result["history"][0]["taskId"], expected);
+    }
+}
+
+#[test]
 fn untouched_legacy_finish_keeps_elapsed_without_activation() {
     let events = [
         focus_start("x", 0),
