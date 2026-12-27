@@ -229,6 +229,7 @@ fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
     }
     old.retain_legacy_anchor();
     old.started_version = start.started_version.clone();
+    old.legacy_pauses.clear();
     old.started_at_ms = start.started_at_ms;
     old.started_by_device_id
         .clone_from(&start.started_by_device_id);
@@ -314,10 +315,7 @@ fn preserve_displaced_pause(
     other: &mut SnapshotSession,
     max_act: &VersionKey,
 ) {
-    let legacy_finish = other.explicitly_finished()
-        && winner.explicitly_finished()
-        && other.last_activation_version.is_empty();
-    if !(other.displaced_legacy_pause() || legacy_finish)
+    if !other.displaced_legacy_pause()
         || winner.started_version != other.started_version
         || winner
             .observations
@@ -327,10 +325,7 @@ fn preserve_displaced_pause(
     {
         return;
     }
-    if winner.explicitly_finished() {
-        winner.elapsed_at_anchor_ms = other.elapsed_at_anchor_ms;
-        winner.last_activation_version = VersionKey::default();
-    } else if winner.last_intent_type.as_deref() == Some("start") {
+    if winner.last_intent_type.as_deref() == Some("start") {
         std::mem::swap(winner, other);
     }
 }
@@ -351,6 +346,7 @@ fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_
         return;
     }
     winner.observations.extend(other.observations);
+    winner.legacy_pauses.extend(other.legacy_pauses);
     winner.cancellations.extend(other.cancellations);
     if !winner.explicitly_finished() {
         if winner.status != "superseded"
@@ -360,7 +356,7 @@ fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_
             winner.last_activation_version = max_act;
         }
     } else {
-        if winner.observations.is_empty() {
+        if winner.observations.is_empty() && winner.legacy_pauses.is_empty() {
             return;
         }
         winner.resolve_finish();

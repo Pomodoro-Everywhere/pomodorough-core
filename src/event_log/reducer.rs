@@ -379,6 +379,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         observations: BTreeSet::new(),
         cancellations: BTreeSet::new(),
         cleared_at: None,
+        legacy_pauses: Default::default(),
         prior_starts: BTreeSet::new(),
         prior_limits: BTreeSet::new(),
         prior_resumes: BTreeSet::new(),
@@ -958,7 +959,11 @@ fn before_terminal(session: &SnapshotSession, key: &VersionKey) -> bool {
 }
 
 fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
-    let (anchor, elapsed) = match session.observations.iter().rev().find(|(v, _, _)| v < key) {
+    let (anchor, elapsed) = match session
+        .observations
+        .range(..(key.clone(), i64::MIN, false))
+        .next_back()
+    {
         Some((_, _, false)) => return false,
         Some((v, elapsed, true)) => (v, *elapsed),
         None => (&session.started_version, 0),
@@ -970,6 +975,7 @@ fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, 
     if session.task_edits.is_empty() {
         return;
     }
+    session.retain_legacy_anchor();
     let chosen = session.task_edits.iter().rev().find(|(key, _)| {
         if key == &session.started_version {
             return true;

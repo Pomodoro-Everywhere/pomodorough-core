@@ -245,6 +245,9 @@ pub(crate) struct SnapshotSession {
     pub(crate) cancellations: std::collections::BTreeSet<VersionKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cleared_at: Option<VersionKey>,
+    // A v1 pause without an activation key is known only by its displacement boundary.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) legacy_pauses: std::collections::BTreeSet<(VersionKey, i64)>,
     // Reusing this ID must not move the moment it interrupted another timer.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) prior_starts: std::collections::BTreeSet<VersionKey>,
@@ -282,6 +285,10 @@ impl SnapshotSession {
     }
 
     pub(crate) fn retain_legacy_anchor(&mut self) {
+        if self.displaced_legacy_pause() && self.legacy_pauses.is_empty() {
+            self.legacy_pauses
+                .insert((self.last_version.clone(), self.elapsed_at_anchor_ms));
+        }
         if self.last_activation_version.is_empty()
             && self.last_intent_type.as_deref() == Some("start")
             && (matches!(self.status.as_str(), "running" | "superseded")
@@ -324,6 +331,23 @@ impl SnapshotSession {
     }
 
     pub(crate) fn resolve_finish_at(&mut self, stopped_at_ms: i64) {
+        if !self.legacy_pauses.is_empty() && self.last_activation_version <= self.started_version {
+            if let Some((_, elapsed)) = self
+                .legacy_pauses
+                .range(..(self.last_version.clone(), i64::MIN))
+                .next_back()
+                && self
+                    .observations
+                    .first()
+                    .is_none_or(|(key, _, _)| key >= &self.last_version)
+            {
+                self.elapsed_at_anchor_ms = (*elapsed).min(self.elapsed_limit_ms());
+                self.last_activation_version = VersionKey::default();
+                return;
+            }
+            self.last_activation_version
+                .clone_from(&self.started_version);
+        }
         let (anchor, elapsed, running) = self
             .observations
             .iter()

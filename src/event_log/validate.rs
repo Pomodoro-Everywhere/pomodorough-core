@@ -92,6 +92,14 @@ fn validate_snapshot_sessions(
 }
 
 fn validate_session_edits(session: &SnapshotSession) -> Result<(), CoreError> {
+    for (key, elapsed) in &session.legacy_pauses {
+        validate_id(&key.id, "legacy pause id")?;
+        validate_id(&key.device_id, "legacy pause deviceId")?;
+        validate_timestamp_ms(key.at_ms, "legacy pause atMs")?;
+        if key <= &session.started_version || !(0..=session.elapsed_limit_ms()).contains(elapsed) {
+            return Err(CoreError::InvalidInput("invalid legacy pause".into()));
+        }
+    }
     for (key, limit) in &session.prior_limits {
         if !session.prior_starts.contains(key) || !(MIN_PLAN_MS..=MAX_OPEN_ENDED_MS).contains(limit)
         {

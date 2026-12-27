@@ -54,6 +54,9 @@ All domain mutations live in one tagged enum (`action.type`):
 
 Unknown `action.type` values are ignored cleanly (forward compatibility).
 
+Outcomes describe the current projection. A late event can change which edit
+applies, so retain acknowledged events until a checkpoint covers them.
+
 Core 0.64.0 uses the event ID as the intent ID for `task.startFocus`.
 Persist this one event before confirming the action. Each field retains the
 newest change, so a later timer restart preserves the original task and
