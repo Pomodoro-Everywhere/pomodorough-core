@@ -268,6 +268,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         pre_auto_anchor_at_ms: None,
         pre_auto_elapsed_ms: None,
         observations: BTreeSet::new(),
+        cancellations: BTreeSet::new(),
         cleared_at: None,
         prior_starts: BTreeSet::new(),
         later_finishes: BTreeSet::new(),
@@ -292,15 +293,16 @@ fn apply_timer_activation(
     if version <= existing.started_version {
         return EventOutcome::ignored("stale timer transition");
     }
-    if existing.explicitly_finished() && version >= existing.last_version {
-        return EventOutcome::ignored("timer already finished");
-    }
     existing.retain_legacy_anchor();
     existing
         .observations
         .insert((version.clone(), observed_elapsed_ms, status == "running"));
     if existing.explicitly_finished() {
+        if version >= existing.last_version {
+            return EventOutcome::ignored("timer already finished");
+        }
         existing.resolve_finish();
+        reconcile_late_overlapping_sessions(state);
         return EventOutcome::applied();
     }
     if existing.status == "superseded" && version > effective_activation_version(existing) {
@@ -371,7 +373,6 @@ fn apply_timer_finish(
     target.pre_auto_elapsed_ms = None;
     target.last_intent_type = Some("finish".to_owned());
     target.last_version = version.clone();
-    target.observations.retain(|(key, _, _)| *key < version);
     target.resolve_finish();
     if state.current_timer_id.as_deref() == Some(&timer_id) {
         state.current_timer_version = version.clone();
@@ -397,14 +398,19 @@ fn apply_timer_cancel(
         return EventOutcome::ignored("stale timer cancel");
     }
     existing.retain_legacy_anchor();
-    if !existing.explicitly_finished() || version < existing.last_version {
-        existing
-            .observations
-            .insert((version.clone(), observed_elapsed_ms, false));
-    }
+    existing.cancellations.insert(version.clone());
+    existing
+        .observations
+        .insert((version.clone(), observed_elapsed_ms, false));
     if existing.explicitly_finished() {
-        existing.resolve_finish();
+        if version < existing.last_version {
+            existing.resolve_finish();
+            reconcile_late_overlapping_sessions(state);
+        }
         return EventOutcome::ignored("timer already finished");
+    }
+    if existing.status == "superseded" && version > effective_activation_version(existing) {
+        restore_displaced(existing);
     }
     if existing.last_version >= version {
         return EventOutcome::ignored("stale timer cancel");
@@ -781,6 +787,9 @@ fn interruption_boundaries(state: &EventLogSnapshot) -> Vec<(VersionKey, String)
         }
         boundaries.push((session.started_version.clone(), session.timer_id.clone()));
         for (version, _, _) in &session.observations {
+            if session.explicitly_finished() && version >= &session.last_version {
+                break;
+            }
             boundaries.push((version.clone(), session.timer_id.clone()));
         }
         let act = effective_activation_version(session);

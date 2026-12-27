@@ -141,8 +141,7 @@ fn merge_sessions(
     left
 }
 
-fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
-    old.prior_starts.insert(old.started_version.clone());
+fn restore_after_finish(old: &mut SnapshotSession, start: &SnapshotSession) {
     if old.explicitly_finished() && old.last_version <= start.started_version {
         old.later_finishes
             .retain(|key| key > &start.started_version);
@@ -151,8 +150,31 @@ fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
             old.ended_at_ms = Some(finish.at_ms);
             old.terminal_event_id = Some(finish.id.clone());
             old.last_version = finish;
+        } else if let Some((key, elapsed, _)) = old.observations.last().cloned() {
+            if key <= start.started_version {
+                return;
+            }
+            old.last_version = key.clone();
+            old.terminal_event_id = None;
+            old.ended_at_ms = None;
+            if old.cancellations.contains(&key) {
+                old.status = "cancelled".to_owned();
+                old.last_intent_type = Some("cancel".to_owned());
+                old.terminal_event_id = Some(key.id);
+                old.ended_at_ms = Some(key.at_ms);
+                old.anchor_at_ms = key.at_ms;
+                old.elapsed_at_anchor_ms = elapsed;
+            } else {
+                old.last_activation_version = key;
+                old.last_intent_type = None;
+            }
         }
     }
+}
+
+fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
+    old.prior_starts.insert(old.started_version.clone());
+    restore_after_finish(old, start);
     if old.last_version <= start.started_version {
         return;
     }
@@ -166,6 +188,7 @@ fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.open_ended = start.open_ended;
     old.observations
         .retain(|(key, _, _)| key > &start.started_version);
+    old.cancellations.retain(|key| key > &start.started_version);
     if old.last_activation_version < start.started_version {
         old.last_activation_version = start.started_version.clone();
         if old.status == "superseded" {
@@ -244,12 +267,10 @@ fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_
         return;
     }
     winner.observations.extend(other.observations);
+    winner.cancellations.extend(other.cancellations);
     if !winner.explicitly_finished() {
         winner.last_activation_version = max_act;
     } else {
-        winner
-            .observations
-            .retain(|(key, _, _)| *key < winner.last_version);
         if winner.observations.is_empty() {
             return;
         }
@@ -257,7 +278,9 @@ fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_
     }
 }
 
-fn session_rank(session: &SnapshotSession) -> (&VersionKey, bool, &VersionKey, u8, i64) {
+fn session_rank(
+    session: &SnapshotSession,
+) -> (&VersionKey, bool, &VersionKey, u8, &VersionKey, i64) {
     let terminal_rank = match session.status.as_str() {
         "completed" => 3,
         "cancelled" => 2,
@@ -267,8 +290,13 @@ fn session_rank(session: &SnapshotSession) -> (&VersionKey, bool, &VersionKey, u
     (
         &session.started_version,
         session.explicitly_finished(),
-        &session.last_version,
+        if session.status == "superseded" {
+            &session.last_activation_version
+        } else {
+            &session.last_version
+        },
         terminal_rank,
+        &session.last_activation_version,
         session.elapsed_at_anchor_ms,
     )
 }

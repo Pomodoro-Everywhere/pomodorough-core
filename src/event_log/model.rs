@@ -236,6 +236,9 @@ pub(crate) struct SnapshotSession {
     // Late offline finishes need the last observation before their timestamp.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) observations: std::collections::BTreeSet<(VersionKey, i64, bool)>,
+    // A pause and a cancellation both stop elapsed time, but only one ends the session.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) cancellations: std::collections::BTreeSet<VersionKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cleared_at: Option<VersionKey>,
     // Reusing this ID must not move the moment it interrupted another timer.
@@ -277,6 +280,11 @@ impl SnapshotSession {
                 if running {
                     elapsed = (elapsed - (self.anchor_at_ms - key.at_ms)).max(0);
                 }
+            }
+            if self.status == "cancelled" {
+                self.cancellations.insert(key.clone());
+            } else if self.last_activation_version.is_empty() {
+                self.last_activation_version = key.clone();
             }
             self.observations.insert((key, elapsed, running));
         }
