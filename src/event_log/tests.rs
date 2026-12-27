@@ -180,6 +180,73 @@ fn restart(id: &str, time: i64, plan: i64) -> Value {
 }
 
 #[test]
+fn interrupted_finish_is_idempotent() {
+    let events = [
+        focus_start("x", 0),
+        control("resume", 2000, 1000),
+        focus_start("y", 5000),
+        control("finish", 10000, 0),
+    ];
+    let snap = compact(None, &events, 4, BASE_MS + 35000);
+    assert_eq!(snap["sessions"]["x"]["elapsedAtAnchorMs"], 4000);
+    assert_eq!(merge_snaps(&snap, &snap), snap);
+}
+
+#[test]
+fn earlier_finish_invalidates_cancel_before_next_control() {
+    let now = BASE_MS + 35000;
+    let prefix = [
+        focus_start("x", 0),
+        focus_start("y", 15000),
+        control("cancel", 20000, 5000),
+    ];
+    let snap = compact(None, &prefix, 3, now);
+    let cancel = ev(
+        "cy",
+        "cy",
+        1,
+        BASE_MS + 18000,
+        json!({"type":"timer.cancel","timerId":"y","observedElapsedMs":2000}),
+    );
+    let tail = [control("finish", 10000, 0), cancel];
+    let replay = reduce(None, &[prefix.as_slice(), tail.as_slice()].concat(), now);
+    assert_eq!(
+        reduce(Some(&snap), &tail, now)["history"],
+        replay["history"]
+    );
+}
+
+#[test]
+fn intermediate_resume_interrupts_other_timer() {
+    let events = [
+        focus_start("x", 0),
+        focus_start("y", 10000),
+        control("resume", 20000, 5000),
+        control("pause", 30000, 15000),
+    ];
+    let snap = compact(None, &events, 4, BASE_MS + 35000);
+    assert_eq!(snap["sessions"]["y"]["elapsedAtAnchorMs"], 10000);
+}
+
+#[test]
+fn untouched_legacy_finish_keeps_elapsed_without_activation() {
+    let events = [
+        focus_start("x", 0),
+        control("pause", 4000, 3000),
+        control("finish", 10000, 0),
+    ];
+    let mut snap = compact(None, &events, 3, BASE_MS + 15000);
+    snap["version"] = json!(1);
+    let session = snap["sessions"]["x"].as_object_mut().unwrap();
+    session.remove("observations");
+    session.remove("lastActivationVersion");
+    assert_eq!(
+        reduce(Some(&snap), &[], BASE_MS + 35000)["history"][0]["elapsedMs"],
+        3000
+    );
+}
+
+#[test]
 fn restart_discards_displaced_pause_and_clamps_legacy_finish() {
     let now = BASE_MS + 20000;
     let start = restart("a", 0, 120000);
