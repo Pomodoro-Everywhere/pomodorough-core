@@ -395,6 +395,47 @@ fn dependent_break_precedes_late_parent_pause() {
 }
 
 #[test]
+fn natural_completion_before_reused_parent_survives() {
+    let now = BASE_MS + 80000;
+    let mut child = focus_start("z", 65000);
+    child["action"]["afterTimerId"] = json!("x");
+    child["action"]["phase"] = json!("short_break");
+    let events = [restart("again", 70000, 90000), focus_start("x", 0), child];
+    let expected = reduce(None, &events, now);
+    assert_eq!(expected["history"][0]["elapsedMs"], 5000);
+    for n in 1..=2 {
+        let base = compact(None, &events[..n], n as i64, now);
+        assert_eq!(
+            reduce(Some(&base), &events[n..], now)["history"],
+            expected["history"]
+        );
+    }
+}
+
+#[test]
+fn legacy_natural_completion_respects_offline_finish() {
+    let events = [
+        focus_start("x", 0),
+        ev(
+            "pref",
+            "b",
+            1,
+            BASE_MS + 70000,
+            json!({"type":"pref.autoStart","enabled":true}),
+        ),
+    ];
+    let now = BASE_MS + 80000;
+    let mut snap = compact(None, &events, 2, now);
+    snap["version"] = json!(1);
+    let session = snap["sessions"]["x"].as_object_mut().unwrap();
+    assert_eq!(session["status"], "completed");
+    session.remove("observations");
+    session.remove("lastActivationVersion");
+    let result = reduce(Some(&snap), &[control("finish", 10000, 0)], now);
+    assert_eq!(result["history"][0]["elapsedMs"], 10000);
+}
+
+#[test]
 fn dependent_break_before_reused_parent_survives() {
     let now = BASE_MS + 80000;
     let mut child = focus_start("z", 35000);
