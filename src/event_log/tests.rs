@@ -1038,12 +1038,18 @@ fn legacy_paused_edit_survives_terminal_and_late_control() {
             let mut late = control("pause", 90000, 5000);
             late["deviceId"] = json!("late");
             late["id"] = json!("late");
-            let out = reduce(Some(&base), &[draft_edit(70000), late], BASE_MS + 91000);
+            let tail = [draft_edit(70000), late];
+            let now = BASE_MS + 91000;
+            let terminal = reduce(Some(&base), &tail[..1], now);
+            assert_eq!(terminal["history"][0]["taskId"], task_id_for("Draft"));
+            let out = reduce(Some(&base), &tail, now);
+            let full = reduce(None, &[events.as_slice(), &tail].concat(), now);
+            assert_eq!(full["canonicalTimer"]["taskId"], task_id_for("Draft"));
             assert_eq!(
-                out["history"][0]["taskId"],
-                task_id_for("Draft"),
-                "{kind} {activation}: {out}"
+                out["canonicalTimer"], full["canonicalTimer"],
+                "{kind} {activation}"
             );
+            assert_eq!(out["history"], full["history"]);
         }
     }
 }
