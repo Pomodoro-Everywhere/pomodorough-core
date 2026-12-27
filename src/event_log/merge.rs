@@ -174,6 +174,11 @@ fn restore_after_finish(old: &mut SnapshotSession, start: &SnapshotSession) {
 
 fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.prior_starts.insert(old.started_version.clone());
+    // Retargets apply only to focus sessions, even when ordered after the restart.
+    if start.phase != "focus" {
+        old.task_id.clone_from(&start.task_id);
+        old.task_version = effective_task_version(start);
+    }
     restore_after_finish(old, start);
     if old.last_version <= start.started_version {
         return;

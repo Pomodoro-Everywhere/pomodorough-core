@@ -50,6 +50,11 @@ fn validate_snapshot_sessions(
             ));
         }
         validate_snapshot_session_timing(session)?;
+        if let Some(key) = &session.cleared_at {
+            validate_id(&key.id, "clear id")?;
+            validate_id(&key.device_id, "clear deviceId")?;
+            validate_timestamp_ms(key.at_ms, "clear atMs")?;
+        }
         for key in &session.later_finishes {
             validate_id(&key.id, "later finish id")?;
             validate_id(&key.device_id, "later finish deviceId")?;
@@ -66,23 +71,28 @@ fn validate_snapshot_sessions(
                 return Err(CoreError::InvalidInput("invalid prior start".into()));
             }
         }
-        let mut cancellations = session.cancellations.clone();
-        for (key, elapsed, running) in &session.observations {
-            if !running {
-                cancellations.remove(key);
-            }
-            validate_id(&key.id, "observation id")?;
-            validate_id(&key.device_id, "observation deviceId")?;
-            validate_timestamp_ms(key.at_ms, "observation atMs")?;
-            if key <= &session.started_version || !(0..=MAX_OPEN_ENDED_MS).contains(elapsed) {
-                return Err(CoreError::InvalidInput("invalid timer observation".into()));
-            }
+        validate_observations(session)?;
+    }
+    Ok(())
+}
+
+fn validate_observations(session: &SnapshotSession) -> Result<(), CoreError> {
+    let mut cancellations = session.cancellations.clone();
+    for (key, elapsed, running) in &session.observations {
+        if !running {
+            cancellations.remove(key);
         }
-        if !cancellations.is_empty() {
-            return Err(CoreError::InvalidInput(
-                "missing cancellation observation".into(),
-            ));
+        validate_id(&key.id, "observation id")?;
+        validate_id(&key.device_id, "observation deviceId")?;
+        validate_timestamp_ms(key.at_ms, "observation atMs")?;
+        if key <= &session.started_version || !(0..=MAX_OPEN_ENDED_MS).contains(elapsed) {
+            return Err(CoreError::InvalidInput("invalid timer observation".into()));
         }
+    }
+    if !cancellations.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "missing cancellation observation".into(),
+        ));
     }
     Ok(())
 }
