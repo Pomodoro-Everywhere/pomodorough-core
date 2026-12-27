@@ -336,10 +336,11 @@ impl SnapshotSession {
                 .legacy_pauses
                 .range(..(self.last_version.clone(), i64::MIN))
                 .next_back()
-                && self
-                    .observations
-                    .first()
-                    .is_none_or(|(key, _, _)| key >= &self.last_version)
+                .filter(|_| {
+                    self.observations
+                        .first()
+                        .is_none_or(|(key, _, _)| key >= &self.last_version)
+                })
             {
                 self.elapsed_at_anchor_ms = (*elapsed).min(self.elapsed_limit_ms());
                 self.last_activation_version = VersionKey::default();
