@@ -965,9 +965,18 @@ fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
     {
         Some((_, _, false)) => return false,
         Some((v, elapsed, true)) => (v, *elapsed),
+        // A later activation can replace the cancelled status but not its elapsed evidence.
+        None if session
+            .observations
+            .first()
+            .is_some_and(|(version, elapsed, _)| {
+                session.cancellations.contains(version) && *elapsed < session.elapsed_limit_ms()
+            }) =>
+        {
+            return false;
+        }
         None if session.elapsed_at_anchor_ms < session.elapsed_limit_ms()
             && (session.displaced_legacy_pause()
-                || session.status == "cancelled"
                 || (session.explicitly_finished()
                     && session.last_activation_version.is_empty())) =>
         {
