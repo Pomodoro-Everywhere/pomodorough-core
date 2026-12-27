@@ -45,6 +45,12 @@ pub(crate) fn apply_events(
 
     reconcile_late_overlapping_sessions(&mut state);
     auto_complete_all(&mut state, now_ms);
+    if state.sessions.values().any(|s| !s.task_edits.is_empty()) {
+        let boundaries = interruption_boundaries(&state);
+        for session in state.sessions.values_mut() {
+            resolve_task_edits(session, &boundaries);
+        }
+    }
     state.vector_clock = vector_clock.clone();
     ReducedLog {
         state,
@@ -226,6 +232,11 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
     auto_complete_all(state, args.version.at_ms);
     if let Some(parent_id) = &args.after_timer_id {
         let parent_done = state.sessions.get(parent_id).is_some_and(|session| {
+            if args.version < session.started_version {
+                let start = session.prior_starts.range(..&args.version).next_back();
+                return start.is_some()
+                    && session.prior_finishes.range(..&args.version).next_back() > start;
+            }
             session.status == "completed"
                 && session
                     .ended_at_ms
@@ -797,7 +808,7 @@ pub(super) fn restore_displaced(session: &mut SnapshotSession) {
 }
 
 fn remember_prior_control(session: &mut SnapshotSession, key: VersionKey, finish: bool) {
-    if key < session.started_version && session.prior_starts.range(..&key).next().is_some() {
+    if key < session.started_version {
         if finish {
             session.prior_finishes.insert(key.clone());
         }
@@ -809,11 +820,11 @@ fn interruption_boundaries(state: &EventLogSnapshot) -> Vec<(VersionKey, String)
     let mut boundaries: Vec<(VersionKey, String)> = Vec::new();
     for session in state.sessions.values() {
         for start in session.prior_starts.union(&session.prior_controls) {
-            if !session.prior_starts.contains(start)
-                && session.prior_finishes.range(..start).next_back()
-                    > session.prior_starts.range(..start).next_back()
-            {
-                continue;
+            if !session.prior_starts.contains(start) {
+                let parent = session.prior_starts.range(..start).next_back();
+                if parent.is_none() || session.prior_finishes.range(..start).next_back() > parent {
+                    continue;
+                }
             }
             boundaries.push((start.clone(), session.timer_id.clone()));
         }
@@ -864,7 +875,6 @@ fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, 
 pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
     let boundaries = interruption_boundaries(state);
     for session in state.sessions.values_mut() {
-        resolve_task_edits(session, &boundaries);
         let act_ver = effective_activation_version(session);
         let next = boundaries
             .iter()
@@ -900,6 +910,9 @@ pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) 
         if session.is_active() {
             supersede_session(session, next_ver, next_id);
         }
+    }
+    for session in state.sessions.values_mut() {
+        resolve_task_edits(session, &boundaries);
     }
     (state.current_timer_id, state.current_timer_version) =
         super::merge::select_current_timer(&state.sessions, &state.current_cleared_version);

@@ -190,7 +190,7 @@ fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
         }
     }
     old.task_edits.retain(|(v, _)| v > &start.started_version);
-    if !old.task_edits.is_empty() {
+    if !old.task_edits.is_empty() && start.task_edits.is_empty() {
         old.task_edits
             .insert((start.started_version.clone(), start.task_id.clone()));
     }

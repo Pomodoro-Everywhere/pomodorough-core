@@ -72,7 +72,9 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
     };
     let mut events = validate::validate_and_dedup_events(input.events)?;
     events.retain(|ev| ev.origin_seq > base.vector_clock.get(&ev.device_id).copied().unwrap_or(0));
-    events.sort_by(|a, b| (a.origin_seq, &a.device_id).cmp(&(b.origin_seq, &b.device_id)));
+    events.sort_by_key(|ev| {
+        ev.origin_seq - base.vector_clock.get(&ev.device_id).copied().unwrap_or(0)
+    });
     let mut limit = events.len();
     loop {
         let mut output = compact_prefix(&base, events[..limit].to_vec(), input.compacted_up_to_seq);
@@ -210,7 +212,8 @@ fn compute_contiguous_safe_clock(
                 continue;
             }
             if ev.origin_seq != head + 1
-                || matches!(ev.action, EventAction::Unknown)
+                // A late parent pause can invalidate even an accepted automatic start.
+                || matches!(ev.action, EventAction::Unknown | EventAction::TimerStart { after_timer_id: Some(_), .. })
                 || reducer::is_unresolved_dependency(outcomes.get(&ev.id))
             {
                 break;
