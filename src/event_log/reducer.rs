@@ -992,6 +992,10 @@ pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) 
             .filter(|(ver, id)| *id != session.timer_id && *ver > act_ver)
             .min_by(|a, b| a.0.cmp(&b.0));
         if session.status == "superseded" {
+            if let Some((version, id)) = next.filter(|_| session.displaced_legacy_pause()) {
+                supersede_session(session, version, id);
+                continue;
+            }
             // Legacy snapshots have no activation evidence to reconstruct this interval.
             if session.last_activation_version.is_empty()
                 && session.observations.is_empty()

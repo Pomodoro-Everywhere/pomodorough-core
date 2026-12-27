@@ -274,6 +274,13 @@ impl SnapshotSession {
         self.last_intent_type.as_deref() == Some("finish")
     }
 
+    pub(crate) fn displaced_legacy_pause(&self) -> bool {
+        self.status == "superseded"
+            && self.last_intent_type.as_deref() == Some("pause")
+            && self.last_activation_version.is_empty()
+            && self.observations.is_empty()
+    }
+
     pub(crate) fn retain_legacy_anchor(&mut self) {
         if self.last_activation_version.is_empty()
             && self.last_intent_type.as_deref() == Some("start")

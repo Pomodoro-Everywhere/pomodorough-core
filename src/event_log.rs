@@ -97,11 +97,13 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
 
 fn checkpoint_budget(base: &EventLogSnapshot) -> Result<usize, CoreError> {
     // Do not strand a legacy checkpoint that already exceeds the peer-pair budget.
-    Ok(if serde_json::to_vec(base)?.len() > MAX_SNAPSHOT_BYTES {
-        12 * 1024 * 1024
-    } else {
-        MAX_SNAPSHOT_BYTES
-    })
+    Ok(
+        if base.version == 1 || serde_json::to_vec(base)?.len() > MAX_SNAPSHOT_BYTES {
+            12 * 1024 * 1024
+        } else {
+            MAX_SNAPSHOT_BYTES
+        },
+    )
 }
 
 fn replay(mut base: EventLogSnapshot, events: Vec<Event>, now: i64) -> reducer::ReducedLog {

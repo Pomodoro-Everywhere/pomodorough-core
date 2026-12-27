@@ -15,6 +15,13 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         .current_cleared_version
         .max(right.current_cleared_version);
     let selected_task = merge_selected_task(left.selected_task, right.selected_task, &renames);
+    let mut dependent_events = left.dependent_events;
+    for (id, event) in right.dependent_events {
+        dependent_events
+            .entry(id)
+            .and_modify(|stored| stored.seq = stored.seq.max(event.seq))
+            .or_insert(event);
+    }
     let mut merged = EventLogSnapshot {
         version: SNAPSHOT_VERSION,
         compacted_up_to_seq: left.compacted_up_to_seq.max(right.compacted_up_to_seq),
@@ -31,11 +38,7 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         auto_start: pick_newer(left.auto_start, right.auto_start, |item| &item.version),
         selected_task,
         sessions,
-        dependent_events: left
-            .dependent_events
-            .into_iter()
-            .chain(right.dependent_events)
-            .collect(),
+        dependent_events,
     };
     super::reducer::reconcile_late_overlapping_sessions(&mut merged);
     merged
@@ -292,6 +295,7 @@ pub(super) fn join_session_pair(
     } else {
         (left, right)
     };
+    preserve_displaced_pause(&mut winner, &mut other, &max_act);
     winner.task_id = task_id;
     winner.task_version = task_version;
     if winner.last_version != other.last_version {
@@ -300,6 +304,26 @@ pub(super) fn join_session_pair(
     }
     merge_observations(&mut winner, other, max_act);
     winner
+}
+
+fn preserve_displaced_pause(
+    winner: &mut SnapshotSession,
+    other: &mut SnapshotSession,
+    max_act: &VersionKey,
+) {
+    if !other.displaced_legacy_pause()
+        || winner.started_version != other.started_version
+        || !winner.observations.is_empty()
+        || max_act != &winner.started_version
+    {
+        return;
+    }
+    if winner.explicitly_finished() {
+        winner.elapsed_at_anchor_ms = other.elapsed_at_anchor_ms;
+        winner.last_activation_version = VersionKey::default();
+    } else if winner.last_intent_type.as_deref() == Some("start") {
+        std::mem::swap(winner, other);
+    }
 }
 
 fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_act: VersionKey) {
