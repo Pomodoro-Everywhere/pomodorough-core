@@ -1039,7 +1039,11 @@ fn legacy_paused_edit_survives_terminal_and_late_control() {
             late["deviceId"] = json!("late");
             late["id"] = json!("late");
             let out = reduce(Some(&base), &[draft_edit(70000), late], BASE_MS + 91000);
-            assert_eq!(out["history"][0]["taskId"], task_id_for("Draft"));
+            assert_eq!(
+                out["history"][0]["taskId"],
+                task_id_for("Draft"),
+                "{kind} {activation}: {out}"
+            );
         }
     }
 }
