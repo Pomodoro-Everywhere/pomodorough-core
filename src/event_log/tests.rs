@@ -366,6 +366,84 @@ fn pause_before_missing_incarnation_survives_compaction() {
 }
 
 #[test]
+fn checkpoint_progress_after_dependent_break() {
+    let now = BASE_MS + 90000;
+    let mut child = focus_start("z", 60000);
+    child["deviceId"] = json!("x");
+    child["originSeq"] = json!(2);
+    child["action"]["afterTimerId"] = json!("x");
+    child["action"]["phase"] = json!("short_break");
+    let finish = ev(
+        "end",
+        "x",
+        3,
+        BASE_MS + 70000,
+        json!({"type":"timer.finish","timerId":"z"}),
+    );
+    let pref = ev(
+        "pref",
+        "x",
+        4,
+        now,
+        json!({"type":"pref.autoStart","enabled":true}),
+    );
+    let events = [focus_start("x", 0), child, finish, pref];
+    let (base, tail) = compact_with_retained(None, &events, 4, now);
+    assert!(tail.is_empty());
+    assert_eq!(base["vectorClock"]["x"], 4);
+    for extra in [vec![], vec![control("pause", 10000, 5000)]] {
+        let replay = reduce(None, &[events.to_vec(), extra.clone()].concat(), now);
+        let result = reduce(Some(&base), &extra, now);
+        assert_eq!(result["history"], replay["history"]);
+        assert_eq!(result["canonicalTimer"], replay["canonicalTimer"]);
+    }
+}
+
+#[test]
+fn checkpoint_legacy_parent_requires_completion_evidence() {
+    let now = BASE_MS + 80000;
+    for end in [
+        control("finish", 70000, 0),
+        control("cancel", 70000, 5000),
+        focus_start("y", 70000),
+    ] {
+        let mut child = focus_start("z", 65000);
+        child["action"]["afterTimerId"] = json!("x");
+        child["action"]["phase"] = json!("short_break");
+        let events = [
+            focus_start("x", 0),
+            control("pause", 10000, 5000),
+            end,
+            child,
+        ];
+        let mut snap = compact(None, &events[..3], 3, now);
+        snap["version"] = json!(1);
+        for field in ["observations", "cancellations", "lastActivationVersion"] {
+            snap["sessions"]["x"].as_object_mut().unwrap().remove(field);
+        }
+        assert_eq!(
+            reduce(Some(&snap), &events[3..], now)["history"],
+            reduce(None, &events, now)["history"]
+        );
+    }
+}
+
+#[test]
+fn checkpoint_large_legacy_upgrade() {
+    let mut base = compact(None, &[], 0, BASE_MS);
+    base["version"] = json!(1);
+    base["vectorClock"] = Value::Object(
+        (0..66000)
+            .map(|i| (format!("{i:0128}"), json!(1)))
+            .collect(),
+    );
+    assert!(base.to_string().len() > 8 * 1024 * 1024);
+    let upgraded = compact(Some(&base), &[], 0, BASE_MS);
+    assert_eq!(upgraded["version"], 2);
+    assert_eq!(upgraded["vectorClock"], base["vectorClock"]);
+}
+
+#[test]
 fn late_pause_invalidates_dependent_break() {
     let now = BASE_MS + 70000;
     let mut child = focus_start("z", 60000);
@@ -979,6 +1057,18 @@ fn untouched_legacy_finish_keeps_elapsed_without_activation() {
     let session = snap["sessions"]["x"].as_object_mut().unwrap();
     session.remove("observations");
     session.remove("lastActivationVersion");
+    let peer = compact(
+        None,
+        &[focus_start("x", 0), control("resume", 2000, 1500)],
+        2,
+        BASE_MS + 15000,
+    );
+    for joined in [merge_snaps(&snap, &peer), merge_snaps(&peer, &snap)] {
+        assert_eq!(
+            reduce(Some(&joined), &[], BASE_MS + 35000)["history"][0]["elapsedMs"],
+            3000
+        );
+    }
     assert_eq!(
         reduce(Some(&snap), &[], BASE_MS + 35000)["history"][0]["elapsedMs"],
         3000
