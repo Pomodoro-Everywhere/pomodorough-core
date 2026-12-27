@@ -260,6 +260,52 @@ fn timer_partitions_match_full_replay() {
 }
 
 #[test]
+fn competing_finishes_survive_intervening_restart() {
+    let now = BASE_MS + 40000;
+    let mut late = control("finish", 30000, 0);
+    late["id"] = json!("late");
+    late["deviceId"] = json!("late");
+    let a = compact(None, &[focus_start("x", 0), late], 2, now);
+    let b = compact(None, &[restart("b", 20000, 60000)], 1, now);
+    let c = compact(
+        None,
+        &[focus_start("x", 0), control("finish", 10000, 0)],
+        2,
+        now,
+    );
+    for snap in [
+        merge_snaps(&merge_snaps(&a, &b), &c),
+        merge_snaps(&merge_snaps(&a, &c), &b),
+    ] {
+        let result = reduce(Some(&snap), &[], now);
+        assert_eq!(result["history"][0]["elapsedMs"], 10000);
+        assert_eq!(snap["sessions"]["x"]["status"], "completed");
+    }
+}
+
+#[test]
+fn compacted_clear_only_affects_target_after_late_finish() {
+    let now = BASE_MS + 30000;
+    for (id, start, clear, finish) in [("x", 8000, 10000, 5000), ("y", 15000, 18000, 10000)] {
+        let mut action = control("clear", clear, 0);
+        action["action"]["timerId"] = json!(id);
+        let prior = [
+            focus_start("x", 0),
+            focus_start("y", start),
+            control("resume", 20000, 5000),
+        ];
+        let snap = compact(None, &prior, 3, now);
+        let cleared = compact(Some(&snap), std::slice::from_ref(&action), 4, now);
+        let end = control("finish", finish, 0);
+        let actual = reduce(Some(&cleared), std::slice::from_ref(&end), now);
+        let events = [prior.to_vec(), vec![action, end]].concat();
+        let expected = reduce(None, &events, now);
+        assert_eq!(actual["canonicalTimer"], expected["canonicalTimer"]);
+        assert_eq!(actual["canonicalTimer"].is_null(), id == "y");
+    }
+}
+
+#[test]
 fn restart_preserves_first_interruption_of_peer() {
     let now = BASE_MS + 30000;
     let a = compact(None, &[focus_start("y", 0)], 1, now);
