@@ -225,6 +225,34 @@ struct StartArgs {
     after_timer_id: Option<String>,
 }
 
+fn completed_before_late_control(
+    state: &EventLogSnapshot,
+    session: &SnapshotSession,
+    child: &VersionKey,
+) -> bool {
+    let mut parent = session.clone();
+    parent.observations.retain(|(v, _, _)| v < child);
+    let activation = parent
+        .observations
+        .last()
+        .map_or(&parent.started_version, |o| &o.0);
+    if parent.cancellations.contains(activation) {
+        return false;
+    }
+    let until = interruption_boundaries(state)
+        .into_iter()
+        .filter(|(v, id)| id != &parent.timer_id && v > activation && v < child)
+        .map(|(v, _)| v.at_ms)
+        .min()
+        .unwrap_or(child.at_ms);
+    parent.last_activation_version = activation.clone();
+    parent.last_version = activation.clone();
+    parent.last_intent_type = None;
+    restore_displaced(&mut parent);
+    auto_complete_session(&mut parent, until);
+    parent.status == "completed"
+}
+
 fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutcome {
     if args.after_timer_id.is_some() {
         reconcile_late_overlapping_sessions(state);
@@ -236,6 +264,9 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
                 let start = session.prior_starts.range(..&args.version).next_back();
                 return start.is_some()
                     && session.prior_finishes.range(..&args.version).next_back() > start;
+            }
+            if session.last_version > args.version {
+                return completed_before_late_control(state, session, &args.version);
             }
             session.status == "completed"
                 && session
