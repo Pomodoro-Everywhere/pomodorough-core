@@ -180,6 +180,41 @@ fn restart(id: &str, time: i64, plan: i64) -> Value {
 }
 
 #[test]
+fn restarted_break_ignores_focus_retarget() {
+    let now = BASE_MS + 40000;
+    let start = focus_start("x", 0);
+    let edit = ev(
+        "edit",
+        "editor",
+        1,
+        BASE_MS + 25000,
+        json!({"type":"timer.retarget","timerId":"x","taskId":task_id_for("Draft")}),
+    );
+    let mut replacement = restart("b", 20000, 60000);
+    replacement["action"]["phase"] = json!("short_break");
+    let a = compact(None, &[start.clone(), edit.clone()], 2, now);
+    let b = compact(None, std::slice::from_ref(&replacement), 1, now);
+    let replay = reduce(None, &[start, replacement.clone(), edit], now);
+    assert!(replay["canonicalTimer"]["taskId"].is_null());
+    for result in [
+        reduce(Some(&a), &[replacement], now),
+        reduce(Some(&merge_snaps(&a, &b)), &[], now),
+        reduce(Some(&merge_snaps(&b, &a)), &[], now),
+    ] {
+        assert_eq!(result["canonicalTimer"], replay["canonicalTimer"]);
+    }
+}
+
+#[test]
+fn invalid_clear_key_is_rejected() {
+    let now = BASE_MS + 40000;
+    let mut snap = compact(None, &[focus_start("x", 0)], 1, now);
+    snap["sessions"]["x"]["clearedAt"] = json!({"id":"","deviceId":"a","atMs":now});
+    let req = json!({"snapshot":snap, "events":[], "nowMs":now});
+    assert!(dispatch_json("eventLog.reduce.v1", &req.to_string()).is_err());
+}
+
+#[test]
 fn restart_recovers_controls_after_finish() {
     let now = BASE_MS + 40000;
     for kind in ["pause", "resume", "cancel"] {
