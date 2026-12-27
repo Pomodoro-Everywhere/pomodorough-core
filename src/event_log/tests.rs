@@ -249,6 +249,25 @@ fn legacy_pause_survives_same_finish_and_restart() {
 }
 
 #[test]
+fn legacy_displaced_pause_without_activation_keeps_elapsed() {
+    let now = BASE_MS + 80000;
+    let events = [
+        focus_start("x", 0),
+        control("pause", 4000, 3000),
+        focus_start("y", 70000),
+    ];
+    let mut snap = compact(None, &events, 3, now);
+    snap["version"] = json!(1);
+    let session = snap["sessions"]["x"].as_object_mut().unwrap();
+    session.remove("observations");
+    session.remove("lastActivationVersion");
+    assert_eq!(
+        reduce(Some(&snap), &[], now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+#[test]
 fn reconcile_before_dependent_start() {
     let now = BASE_MS + 80000;
     let events = [
