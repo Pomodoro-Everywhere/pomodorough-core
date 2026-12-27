@@ -316,6 +316,61 @@ fn legacy_pause_survives_same_finish_and_restart() {
 }
 
 #[test]
+fn restart_preserves_peer_interruption_by_pause() {
+    let now = BASE_MS + 90000;
+    let events = [
+        focus_start("x", 0),
+        focus_start("y", 10000),
+        control("pause", 20000, 10000),
+        restart("again", 80000, 300000),
+    ];
+    let snap = compact(None, &events, 4, now);
+    assert_eq!(snap["sessions"]["y"]["status"], "superseded");
+    assert_eq!(snap["sessions"]["y"]["elapsedAtAnchorMs"], 10000);
+}
+
+#[test]
+fn late_control_precedes_dependent_start() {
+    let now = BASE_MS + 80000;
+    let events = [
+        focus_start("x", 0),
+        focus_start("y", 5000),
+        control("pause", 70000, 5000),
+    ];
+    let mut dependent = focus_start("z", 68000);
+    dependent["action"]["afterTimerId"] = json!("y");
+    let late = [control("cancel", 10000, 4000), dependent];
+    let snap = compact(None, &events, 3, now);
+    let replay = reduce(None, &[events.as_slice(), late.as_slice()].concat(), now);
+    assert_eq!(
+        reduce(Some(&snap), &late, now)["history"],
+        replay["history"]
+    );
+}
+
+#[test]
+fn legacy_displaced_pause_survives_join_and_finish() {
+    let now = BASE_MS + 20000;
+    let events = [
+        focus_start("x", 0),
+        control("pause", 4000, 3000),
+        focus_start("y", 10000),
+    ];
+    let mut snap = compact(None, &events, 3, now);
+    snap["version"] = json!(1);
+    let session = snap["sessions"]["x"].as_object_mut().unwrap();
+    session.remove("observations");
+    session.remove("lastActivationVersion");
+    let peer = compact(None, &events[..1], 1, now);
+    let joined = merge_snaps(&snap, &peer);
+    assert_eq!(joined["sessions"]["x"]["elapsedAtAnchorMs"], 3000);
+    assert_eq!(
+        reduce(Some(&snap), &[control("finish", 15000, 0)], now)["history"][0]["elapsedMs"],
+        3000
+    );
+}
+
+#[test]
 fn legacy_displaced_pause_without_activation_keeps_elapsed() {
     let now = BASE_MS + 80000;
     let events = [
@@ -415,6 +470,14 @@ fn untouched_legacy_finish_keeps_elapsed_without_activation() {
     session.remove("lastActivationVersion");
     assert_eq!(
         reduce(Some(&snap), &[], BASE_MS + 35000)["history"][0]["elapsedMs"],
+        3000
+    );
+    assert_eq!(
+        reduce(
+            Some(&snap),
+            &[control("resume", 20000, 1000)],
+            BASE_MS + 35000
+        )["history"][0]["elapsedMs"],
         3000
     );
 }
