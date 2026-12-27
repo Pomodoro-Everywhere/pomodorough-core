@@ -887,7 +887,13 @@ fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, 
         }
         if session.phase != "focus"
             || key < &session.started_version
-            || session.ended_at_ms.is_some_and(|end| end <= key.at_ms)
+            || session.ended_at_ms.is_some_and(|end| {
+                if session.terminal_event_id.is_some() {
+                    key >= &session.last_version
+                } else {
+                    key.at_ms >= end
+                }
+            })
         {
             return false;
         }

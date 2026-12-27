@@ -241,10 +241,10 @@ fn oversized_observation_batch_retains_replayable_tail() {
     };
     let now = BASE_MS + 50000;
     let mut prefix = vec![focus_start("x", 0)];
-    prefix.extend(pauses(1..=32000));
-    let base = compact(None, &prefix, 32001, now);
+    prefix.extend(pauses(1..=20000));
+    let base = compact(None, &prefix, 20001, now);
     drop(prefix);
-    let mut tail = pauses(32000..=42000);
+    let mut tail = pauses(20000..=30000);
     tail.extend((2..=10001).map(|i| {
         ev(
             &format!("gap{i}"),
@@ -254,10 +254,10 @@ fn oversized_observation_batch_retains_replayable_tail() {
             json!({"type":"pref.autoStart","enabled":true}),
         )
     }));
-    let (next, retained) = compact_with_retained(Some(&base), &tail, 42001, now);
+    let (next, retained) = compact_with_retained(Some(&base), &tail, 30001, now);
     let covered = next["vectorClock"][&device].as_i64().unwrap();
-    assert!(covered > 32000 && covered < 42000);
-    assert_eq!(retained, tail[(covered - 31999) as usize..]);
+    assert!(covered > 20000 && covered < 30000);
+    assert_eq!(retained, tail[(covered - 19999) as usize..]);
     assert_eq!(
         reduce(Some(&base), &tail, now)["canonicalTimer"],
         reduce(Some(&next), &retained, now)["canonicalTimer"]

@@ -125,7 +125,7 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
 ## 6. Core Dispatch Operations
 
 - `eventLog.reduce.v1`: `{ snapshot?, events, nowMs } -> ReducedState`
-- `eventLog.compact.v1`: `{ snapshot?, events, compactedUpToSeq, nowMs } -> { snapshot, uncompactedEventIds }` (advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events, and rejects snapshots exceeding the 12 MiB reopenable checkpoint bound)
+- `eventLog.compact.v1`: `{ snapshot?, events, compactedUpToSeq, nowMs } -> { snapshot, uncompactedEventIds }` advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events. Keep every returned uncompacted event. The output budget is 8 MiB minus 1 KiB so two checkpoints fit one 16 MiB peer merge request. If the joined checkpoint exceeds this budget, retain both inputs.
   Compaction and merge read checkpoint versions 1 and 2 and write version 2.
   Upgrade all readers before publishing a new checkpoint. Older writers reject
   version 2, protecting elapsed-time observations from being silently discarded.

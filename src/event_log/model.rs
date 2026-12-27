@@ -7,7 +7,8 @@ use crate::timer::{CanonicalTimer, HistoryItem};
 
 pub(crate) const SNAPSHOT_VERSION: u32 = 2;
 pub(crate) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-pub(crate) const MAX_SNAPSHOT_BYTES: usize = 12 * 1024 * 1024;
+// A peer merge carries two checkpoints plus the enclosing request.
+pub(crate) const MAX_SNAPSHOT_BYTES: usize = crate::MAX_INPUT_BYTES / 2 - 1024;
 pub(crate) const MIN_PLAN_MS: i64 = 60_000;
 pub(crate) const MAX_PLAN_MS: i64 = 14_400_000;
 pub(crate) const MAX_OPEN_ENDED_MS: i64 = 86_400_000;
@@ -267,6 +268,13 @@ impl SnapshotSession {
     }
 
     pub(crate) fn retain_legacy_anchor(&mut self) {
+        if self.last_activation_version.is_empty()
+            && self.last_intent_type.as_deref() == Some("start")
+            && self.status == "running"
+        {
+            self.last_activation_version
+                .clone_from(&self.started_version);
+        }
         if self.observations.is_empty()
             && matches!(
                 self.last_intent_type.as_deref(),
