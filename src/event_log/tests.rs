@@ -429,6 +429,51 @@ fn checkpoint_legacy_parent_requires_completion_evidence() {
 }
 
 #[test]
+fn legacy_wrapper_fits_upgrade_budget() {
+    let mut base = compact(None, &[], 0, BASE_MS);
+    base["version"] = json!(1);
+    let target = super::model::MAX_SNAPSHOT_BYTES - 12;
+    let entries = (target - base.to_string().len() - 64) / 133;
+    base["vectorClock"] = Value::Object(
+        (0..entries)
+            .map(|i| (format!("{i:0128}"), json!(1)))
+            .collect(),
+    );
+    let rest = target - base.to_string().len();
+    for n in [rest / 2, rest - rest / 2] {
+        let key = format!("a{}", "x".repeat(n - 6));
+        let key = if base["vectorClock"].get(&key).is_some() {
+            key.replace('a', "b")
+        } else {
+            key
+        };
+        base["vectorClock"][key] = json!(1);
+    }
+    assert_eq!(base.to_string().len(), target);
+    assert_eq!(compact(Some(&base), &[], 0, BASE_MS)["version"], 2);
+    assert_eq!(
+        merge_snaps(&base, &compact(None, &[], 0, BASE_MS))["version"],
+        2
+    );
+}
+
+#[test]
+fn retained_sequence_join_is_commutative() {
+    let mut child = focus_start("z", 65000);
+    child["action"]["afterTimerId"] = json!("x");
+    child["action"]["phase"] = json!("short_break");
+    let left = compact(None, &[focus_start("x", 0), child], 42, BASE_MS + 70000);
+    let mut right = left.clone();
+    right["dependentEvents"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap()["seq"] = json!(42);
+    assert_eq!(merge_snaps(&left, &right), merge_snaps(&right, &left));
+}
+
+#[test]
 fn checkpoint_large_legacy_upgrade() {
     let mut base = compact(None, &[], 0, BASE_MS);
     base["version"] = json!(1);
@@ -835,6 +880,53 @@ fn legacy_displaced_pause_survives_join_and_finish() {
         reduce(Some(&snap), &[control("finish", 15000, 0)], now)["history"][0]["elapsedMs"],
         3000
     );
+}
+
+#[test]
+fn legacy_pause_survives_earlier_displacement_and_peer_completion() {
+    let now = BASE_MS + 80000;
+    for (at, peer) in [
+        (70000, vec![focus_start("w", 20000)]),
+        (70000, vec![focus_start("w", 65000)]),
+        (10000, vec![focus_start("x", 0)]),
+        (70000, vec![focus_start("x", 0)]),
+        (
+            10000,
+            vec![focus_start("x", 0), control("finish", 15000, 0)],
+        ),
+    ] {
+        let events = [
+            focus_start("x", 0),
+            control("pause", 4000, 3000),
+            focus_start("y", at),
+        ];
+        let mut base = compact(None, &events, 3, now);
+        base["version"] = json!(1);
+        let x = base["sessions"]["x"].as_object_mut().unwrap();
+        x.remove("observations");
+        x.remove("lastActivationVersion");
+        let other = compact(None, &peer, 2, now);
+        for joined in [
+            merge_snaps(&base, &other),
+            merge_snaps(&other, &base),
+            compact(Some(&base), &peer, 5, now),
+        ] {
+            assert_eq!(
+                joined["sessions"]["x"]["elapsedAtAnchorMs"], 3000,
+                "{at} {peer:?}"
+            );
+            if peer.len() == 1 {
+                let mut child = focus_start("z", 62000);
+                child["action"]["afterTimerId"] = json!("x");
+                child["action"]["phase"] = json!("short_break");
+                assert_ne!(
+                    reduce(Some(&joined), &[child], now)["canonicalTimer"]["timerId"],
+                    "z"
+                );
+                assert_eq!(joined["sessions"]["x"]["status"], "superseded");
+            }
+        }
+    }
 }
 
 #[test]
