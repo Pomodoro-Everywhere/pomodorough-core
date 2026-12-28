@@ -18,17 +18,16 @@ pub(crate) fn apply_events(base: EventLogSnapshot, events: Vec<Event>, now_ms: i
 }
 
 pub(super) fn apply_with_dependencies(
-    mut base: EventLogSnapshot,
+    mut state: EventLogSnapshot,
     events: Vec<Event>,
     now_ms: i64,
     pending: BTreeMap<String, Event>,
 ) -> ReducedLog {
-    let (mut materialized, mut intervals) = take_legacy_children(&mut base, &pending);
+    let (mut materialized, mut intervals) = take_legacy_children(&mut state, &pending);
     let events = ordered_events(events, pending);
-    let compacted_clock = base.vector_clock.clone();
-    let mut vector_clock = base.vector_clock.clone();
-    let mut max_at_ms = base.compacted_at_ms;
-    let mut state = base;
+    let compacted_clock = state.vector_clock.clone();
+    let mut vector_clock = compacted_clock.clone();
+    let mut max_at_ms = state.compacted_at_ms;
     let mut outcomes = BTreeMap::new();
 
     for (event, internal) in events {
@@ -43,7 +42,9 @@ pub(super) fn apply_with_dependencies(
         }
         advance_clock(&mut vector_clock, &event.device_id, event.origin_seq);
         max_at_ms = max_at_ms.max(event.at_ms);
-        let legacy = materialized.remove(&event.id);
+        let legacy = materialized
+            .remove(&event.id)
+            .map(|child| recover_earlier_start(&mut state, child));
         let outcome = apply_single(&mut state, event);
         if let Some(interval) = intervals.remove(&outcome.0) {
             interval.restore_if_accepted(&mut state);
@@ -95,7 +96,8 @@ fn take_legacy_children(
     let mut intervals = BTreeMap::new();
     let mut starts: Vec<_> = pending.values().collect();
     starts.sort_by_cached_key(|e| VersionKey::from_event(e));
-    for event in starts {
+    // Split newest first: one peer may know a control but lack its start.
+    for event in starts.into_iter().rev() {
         if let EventAction::TimerStart {
             timer_id,
             after_timer_id: Some(_),
@@ -104,7 +106,8 @@ fn take_legacy_children(
         {
             let key = VersionKey::from_event(event);
             for child in children.values_mut().filter(|s| s.timer_id == *timer_id) {
-                if child.prior_starts.remove(&key) {
+                if child.started_version > key {
+                    child.prior_starts.remove(&key);
                     remove_child_interval(child, &key).merge_into(&mut intervals, &event.id);
                 }
             }
@@ -115,7 +118,8 @@ fn take_legacy_children(
                 if let Some(child) = state.sessions.remove(timer_id) {
                     children.insert(event.id.clone(), child);
                 }
-            } else if session.prior_starts.remove(&key) {
+            } else if session.started_version > key {
+                session.prior_starts.remove(&key);
                 remove_child_interval(session, &key).merge_into(&mut intervals, &event.id);
             }
         }
@@ -186,10 +190,24 @@ impl ChildInterval {
     }
 }
 
+fn recover_earlier_start(
+    state: &mut EventLogSnapshot,
+    mut child: SnapshotSession,
+) -> SnapshotSession {
+    if let Some(mut previous) = state.sessions.remove(&child.timer_id) {
+        if previous.started_version < child.started_version {
+            previous = recover_previous(&mut child, previous);
+        }
+        state.sessions.insert(child.timer_id.clone(), previous);
+    }
+    child
+}
+
 pub(super) fn recover_previous(
     child: &mut SnapshotSession,
     mut previous: SnapshotSession,
 ) -> SnapshotSession {
+    previous.cleared_at = previous.cleared_at.take().max(child.cleared_at.clone());
     let key = &previous.started_version;
     child.prior_starts.remove(key);
     let interval = remove_child_interval(child, key);
@@ -523,6 +541,22 @@ fn prior_parent_completed(
             .any(|(key, id)| id != &session.timer_id && key > activation && key.at_ms < end)
 }
 
+fn remember_earlier_start(existing: &mut SnapshotSession, args: StartArgs) {
+    let late = new_started_session(&args);
+    existing
+        .prior_limits
+        .insert((args.version.clone(), late.elapsed_limit_ms()));
+    existing.prior_starts.insert(args.version);
+    if existing.phase != "focus" {
+        let earlier = &mut existing.replaced_sessions;
+        if let Err(index) =
+            earlier.binary_search_by(|s| s.started_version.cmp(&late.started_version))
+        {
+            earlier.insert(index, late);
+        }
+    }
+}
+
 fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutcome {
     if args.after_timer_id.is_some() {
         reconcile_late_overlapping_sessions(state);
@@ -548,19 +582,7 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
     }
     if let Some(existing) = state.sessions.get_mut(&args.timer_id) {
         if existing.started_version > args.version {
-            let late = new_started_session(&args);
-            existing
-                .prior_limits
-                .insert((args.version.clone(), late.elapsed_limit_ms()));
-            existing.prior_starts.insert(args.version);
-            if existing.phase != "focus" {
-                let earlier = &mut existing.replaced_sessions;
-                if let Err(index) =
-                    earlier.binary_search_by(|s| s.started_version.cmp(&late.started_version))
-                {
-                    earlier.insert(index, late);
-                }
-            }
+            remember_earlier_start(existing, args);
             return EventOutcome::ignored("stale timer start");
         }
         if existing.started_version == args.version {
@@ -780,12 +802,10 @@ fn apply_timer_clear(
     let Some(target) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer cannot be cleared");
     };
-    if target.started_version < version {
-        if state.current_timer_id.as_ref() == Some(&timer_id) && target.last_version < version {
-            state.current_timer_id = None;
-        }
-        target.cleared_at = target.cleared_at.take().max(Some(version));
+    if state.current_timer_id.as_ref() == Some(&timer_id) && target.last_version < version {
+        state.current_timer_id = None;
     }
+    target.cleared_at = target.cleared_at.take().max(Some(version));
     EventOutcome::applied()
 }
 
