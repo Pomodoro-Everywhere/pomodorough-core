@@ -45,7 +45,7 @@ pub(super) fn apply_with_dependencies(
         max_at_ms = max_at_ms.max(event.at_ms);
         let legacy = materialized.remove(&event.id);
         let outcome = apply_single(&mut state, event);
-        if let Some(child) = legacy {
+        if let Some(child) = legacy.filter(|_| outcome.1.status == "applied") {
             restore_accepted_child(&mut state, child);
         }
         if !internal {
@@ -90,18 +90,35 @@ fn take_legacy_children(
             ..
         } = &event.action
         {
-            if state
-                .sessions
-                .get(timer_id)
-                .is_some_and(|s| s.started_version == VersionKey::from_event(event))
-            {
+            let key = VersionKey::from_event(event);
+            let Some(session) = state.sessions.get_mut(timer_id) else {
+                continue;
+            };
+            if session.started_version == key {
                 if let Some(child) = state.sessions.remove(timer_id) {
                     children.insert(event.id.clone(), child);
                 }
+            } else if session.prior_starts.remove(&key) {
+                remove_child_interval(session, &key);
             }
         }
     }
     children
+}
+
+// An independently restarted timer can retain a v1 break as an interruption.
+// Only dependency replay may admit that interval.
+fn remove_child_interval(session: &mut SnapshotSession, key: &VersionKey) {
+    let end = session
+        .prior_starts
+        .range(key..)
+        .next()
+        .unwrap_or(&session.started_version);
+    let outside = |v: &VersionKey| v < key || v >= end;
+    session.prior_limits.retain(|(v, _)| v != key);
+    session.prior_controls.retain(outside);
+    session.prior_resumes.retain(|(v, _)| outside(v));
+    session.prior_finishes.retain(outside);
 }
 
 fn restore_accepted_child(state: &mut EventLogSnapshot, child: SnapshotSession) {

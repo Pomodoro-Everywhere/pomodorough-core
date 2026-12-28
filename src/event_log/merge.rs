@@ -263,6 +263,34 @@ fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
     }
 }
 
+fn align_session_edits(left: &mut SnapshotSession, right: &mut SnapshotSession) {
+    // Recover v1 retargets before rebasing filters edits from an earlier session.
+    for session in [&mut *left, &mut *right] {
+        if session.task_edits.is_empty() && session.task_version > session.started_version {
+            session
+                .task_edits
+                .insert((session.task_version.clone(), session.task_id.clone()));
+        }
+    }
+    match left.started_version.cmp(&right.started_version) {
+        std::cmp::Ordering::Greater => rebase_controls(right, left),
+        std::cmp::Ordering::Less => rebase_controls(left, right),
+        std::cmp::Ordering::Equal => {}
+    }
+    let has_edits = !left.task_edits.is_empty() || !right.task_edits.is_empty();
+    for session in [left, right] {
+        session.retain_legacy_anchor();
+        if has_edits
+            && session.task_edits.is_empty()
+            && session.task_version == session.started_version
+        {
+            session
+                .task_edits
+                .insert((session.task_version.clone(), session.task_id.clone()));
+        }
+    }
+}
+
 pub(super) fn join_session_pair(
     mut left: SnapshotSession,
     mut right: SnapshotSession,
@@ -270,19 +298,7 @@ pub(super) fn join_session_pair(
     if left == right {
         return left;
     }
-    match left.started_version.cmp(&right.started_version) {
-        std::cmp::Ordering::Greater => rebase_controls(&mut right, &left),
-        std::cmp::Ordering::Less => rebase_controls(&mut left, &right),
-        std::cmp::Ordering::Equal => {}
-    }
-    for session in [&mut left, &mut right] {
-        session.retain_legacy_anchor();
-        if session.task_edits.is_empty() && session.task_version > session.started_version {
-            session
-                .task_edits
-                .insert((session.task_version.clone(), session.task_id.clone()));
-        }
-    }
+    align_session_edits(&mut left, &mut right);
     let left_task_ver = effective_task_version(&left);
     let right_task_ver = effective_task_version(&right);
     let (task_id, task_version) =
