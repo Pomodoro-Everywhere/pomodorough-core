@@ -529,6 +529,92 @@ fn legacy_break_yields_to_recovered_dependency() {
 }
 
 #[test]
+fn legacy_retarget_before_restart_reopens() {
+    let old = legacy_checkpoint(&[focus_start("x", 0), draft_edit(5000)], true);
+    let now = BASE_MS + 90000;
+    let next = [restart("new", 10000, 60000)];
+    let peer = compact(None, &next, 1, now);
+    for base in [merge_snaps(&old, &peer), compact(Some(&old), &next, 3, now)] {
+        assert_eq!(
+            reduce(Some(&base), &[], now)["history"],
+            reduce(None, &next, now)["history"]
+        );
+    }
+}
+
+#[test]
+fn legacy_post_finish_retarget_preserves_original_task() {
+    let mut start = focus_start("x", 0);
+    start["action"]["taskId"] = json!(task_id_for("Original"));
+    let now = BASE_MS + 85000;
+    let old = legacy_checkpoint(&[start.clone(), draft_edit(20000)], true);
+    let events = [start, control("finish", 10000, 0)];
+    let peer = compact(None, &events, 2, now);
+    let joined = merge_snaps(&old, &peer);
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+fn recovered_break() -> (Value, Vec<Value>) {
+    let mut events = vec![focus_start("x", 0), focus_start("z", 60000)];
+    events[1]["action"]["phase"] = json!("short_break");
+    let old = legacy_checkpoint(&events, true);
+    events[1]["action"]["afterTimerId"] = json!("x");
+    let current = compact(None, &events, 2, BASE_MS + 85000);
+    (merge_snaps(&old, &current), events)
+}
+
+#[test]
+fn rejected_break_cannot_replace_earlier_focus() {
+    let (base, mut events) = recovered_break();
+    let mut focus = focus_start("other", 5000);
+    focus["action"]["timerId"] = json!("z");
+    let tail = [focus, control("pause", 10000, 5000)];
+    events.extend_from_slice(&tail);
+    let now = BASE_MS + 85000;
+    assert_eq!(
+        reduce(Some(&base), &tail, now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+#[test]
+fn rejected_break_cannot_interrupt_parent_after_restart() {
+    let (base, mut events) = recovered_break();
+    let mut focus = focus_start("later", 90000);
+    focus["action"]["timerId"] = json!("z");
+    let tail = [
+        control("pause", 10000, 10000),
+        control("resume", 20000, 10000),
+        focus,
+    ];
+    events.extend_from_slice(&tail);
+    let now = BASE_MS + 100000;
+    let peer = compact(
+        None,
+        &[
+            events[0].clone(),
+            tail[0].clone(),
+            tail[1].clone(),
+            tail[2].clone(),
+        ],
+        4,
+        now,
+    );
+    for joined in [
+        compact(Some(&base), &tail, 5, now),
+        merge_snaps(&base, &peer),
+    ] {
+        assert_eq!(
+            reduce(Some(&joined), &[], now)["history"],
+            reduce(None, &events, now)["history"]
+        );
+    }
+}
+
+#[test]
 fn recovered_dependency_preserves_legacy_only_finish() {
     let now = BASE_MS + 80000;
     let mut child = focus_start("z", 60000);
