@@ -272,16 +272,17 @@ fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
     }
 }
 
-pub(super) fn retain_replaced_session(old: &mut SnapshotSession, start: &SnapshotSession) {
+fn retain_replaced_session(old: &mut SnapshotSession, start: &SnapshotSession) {
     if start.phase != "focus" {
+        let mut earlier = std::mem::take(&mut old.replaced_sessions);
         let mut previous = old.clone();
-        previous.replaced_sessions.clear();
         previous.prior_starts.clear();
         previous.prior_limits.clear();
         previous.prior_controls.clear();
         previous.prior_finishes.clear();
         previous.prior_resumes.clear();
-        old.replaced_sessions.push(previous);
+        earlier.push(previous);
+        old.replaced_sessions = earlier;
     }
 }
 
@@ -420,13 +421,13 @@ fn preserve_displaced_pause(
     }
 }
 
-fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_act: VersionKey) {
+fn merge_replaced_sessions(winner: &mut SnapshotSession, other: &mut SnapshotSession) {
     if !other.replaced_sessions.is_empty() {
         let mut previous = BTreeMap::new();
         for session in winner
             .replaced_sessions
             .drain(..)
-            .chain(other.replaced_sessions)
+            .chain(other.replaced_sessions.drain(..))
         {
             let key = session.started_version.clone();
             let merged = match previous.remove(&key) {
@@ -437,6 +438,14 @@ fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_
         }
         winner.replaced_sessions = previous.into_values().collect();
     }
+}
+
+fn merge_observations(
+    winner: &mut SnapshotSession,
+    mut other: SnapshotSession,
+    max_act: VersionKey,
+) {
+    merge_replaced_sessions(winner, &mut other);
     if other.explicitly_finished() && other.last_version > winner.last_version {
         winner.later_finishes.insert(other.last_version.clone());
     }
