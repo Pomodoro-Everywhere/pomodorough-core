@@ -615,6 +615,110 @@ fn omitted_task_version_cannot_retarget_restart() {
     }
 }
 
+fn on_z(mut event: Value) -> Value {
+    event["action"]["timerId"] = json!("z");
+    event
+}
+
+fn legacy_z(id: &str, at: i64) -> Value {
+    let mut start = on_z(focus_start(id, at));
+    start["action"]["phase"] = json!("short_break");
+    start
+}
+
+#[test]
+fn late_focus_survives_recovered_break_and_earlier_peer() {
+    let now = BASE_MS + 150000;
+    let mut events = [focus_start("x", 0), legacy_z("z", 60000)];
+    let old = legacy_checkpoint(&events, true);
+    let later = [on_z(focus_start("later", 10000))];
+    let base = compact(Some(&old), &later, 3, now);
+    let peer = compact(None, &[on_z(focus_start("first", 5000))], 1, now);
+    events[1]["action"]["afterTimerId"] = json!("x");
+    let current = compact(None, &events, 2, now);
+    let tail = [control("pause", 20000, 20000)];
+    let expected = reduce(None, &[&events[..], &later, &tail].concat(), now);
+    for prior in [merge_snaps(&base, &peer), base] {
+        let joined = merge_snaps(&prior, &current);
+        assert_eq!(
+            reduce(Some(&joined), &tail, now)["history"],
+            expected["history"]
+        );
+    }
+}
+
+#[test]
+fn interval_finish_survives_start_only_peer() {
+    let now = BASE_MS + 150000;
+    let mut events = [
+        focus_start("z", 0),
+        focus_start("y", 5000),
+        on_z(control("finish", 10000, 0)),
+        focus_start("x", 20000),
+        legacy_z("again", 80000),
+    ];
+    let mut old = legacy_checkpoint(&events, true);
+    old["sessions"]["z"]
+        .as_object_mut()
+        .unwrap()
+        .remove("replacedSessions");
+    let peer = compact(None, &events[..1], 1, now);
+    events[4]["action"]["afterTimerId"] = json!("x");
+    let current = compact(None, &events[3..], 2, now);
+    let joined = merge_snaps(&merge_snaps(&old, &peer), &current);
+    let tail = [control("pause", 30000, 10000)];
+    let expected = reduce(None, &[&events[..], &tail].concat(), now);
+    assert_eq!(
+        reduce(Some(&joined), &tail, now)["history"],
+        expected["history"]
+    );
+}
+
+fn check_break_interval(kind: &str, restart: bool) {
+    let now = BASE_MS + 280000;
+    let mut events = vec![
+        focus_start("x", 0),
+        legacy_z("z", 60000),
+        focus_start("y", 65000),
+        on_z(control(kind, 70000, 5000)),
+        focus_start("second", 80000),
+        legacy_z("again", 140000),
+    ];
+    let mut old = legacy_checkpoint(&events, true);
+    old["sessions"]["z"]
+        .as_object_mut()
+        .unwrap()
+        .remove("replacedSessions");
+    let legacy = events[1].clone();
+    events[1]["action"]["afterTimerId"] = json!("x");
+    events[5]["action"]["afterTimerId"] = json!("second");
+    let current = compact(None, &[&events[..2], &events[4..]].concat(), 4, now);
+    let mut joined = merge_snaps(&old, &current);
+    if restart {
+        let next = on_z(focus_start("third", 200000));
+        let peer = compact(None, &[events[0].clone(), legacy, next.clone()], 3, now);
+        joined = merge_snaps(&joined, &peer);
+        events.push(next);
+    }
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["history"],
+        reduce(None, &events, now)["history"],
+        "{kind}"
+    );
+}
+
+#[test]
+fn intervals_combine_across_recovered_children_and_restart() {
+    check_break_interval("finish", true);
+}
+
+#[test]
+fn interval_stops_interrupt_other_timers() {
+    for kind in ["pause", "cancel"] {
+        check_break_interval(kind, false);
+    }
+}
+
 #[test]
 fn reused_break_depends_only_on_its_own_parent() {
     let now = BASE_MS + 200000;
