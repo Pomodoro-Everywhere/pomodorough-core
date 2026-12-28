@@ -1632,6 +1632,70 @@ fn restart_discards_displaced_pause_and_clamps_legacy_finish() {
 }
 
 #[test]
+fn three_offline_devices_converge_after_restart_and_lost_replies() {
+    let start = focus_start("x", 0);
+    let shared = compact(None, std::slice::from_ref(&start), 1, BASE_MS);
+    for third in [control("cancel", 14000, 7000), focus_start("y", 8000)] {
+        let mut edits = [
+            control("pause", 4000, 3000),
+            control("finish", 10000, 0),
+            third,
+        ];
+        for (edit, device) in edits.iter_mut().zip(["x", "phone", "watch"]) {
+            edit["deviceId"] = json!(device);
+            edit["originSeq"] = json!(if device == "x" { 2 } else { 1 });
+        }
+        let peers = [0, 1, 2].map(|i| {
+            let local = std::slice::from_ref(&edits[i]);
+            let (checkpoint, tail) =
+                compact_with_retained(Some(&shared), local, 2, BASE_MS + [90000, 11000, 15000][i]);
+            assert!(tail.is_empty());
+            let disk = serde_json::to_vec(&checkpoint).unwrap();
+            serde_json::from_slice::<Value>(&disk).unwrap()
+        });
+        let full = [std::slice::from_ref(&start), &edits].concat();
+        let expected = frontier_projection(None, &full);
+        for [a, b, c] in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let first = merge_snaps(&peers[a], &peers[b]);
+            // The acknowledgement was lost. The sender retries its checkpoint and event.
+            let retry = merge_snaps(&first, &peers[b]);
+            let joined = merge_snaps(&retry, &peers[c]);
+            let duplicate = std::slice::from_ref(&edits[b]);
+            assert_eq!(
+                frontier_projection(Some(&joined), duplicate),
+                expected,
+                "{a}{b}{c}"
+            );
+            let tail = [edits[c].clone(), edits[b].clone(), edits[c].clone()];
+            assert_eq!(
+                frontier_projection(Some(&peers[a]), &tail),
+                expected,
+                "tail {a}{b}{c}"
+            );
+        }
+    }
+}
+
+fn frontier_projection(snapshot: Option<&Value>, events: &[Value]) -> Value {
+    let request = json!({
+        "snapshot": snapshot, "events": events, "nowMs": BASE_MS + 90000,
+        "includeFingerprint": true
+    });
+    let raw = dispatch_json("eventLog.reduce.v1", &request.to_string()).unwrap();
+    let mut result: Value = serde_json::from_str(&raw).unwrap();
+    assert!(result["fingerprint"].is_string());
+    result.as_object_mut().unwrap().remove("outcomes");
+    result
+}
+
+#[test]
 fn timer_partitions_match_full_replay() {
     let now = BASE_MS + 80000;
     let x = focus_start("x", 0);
