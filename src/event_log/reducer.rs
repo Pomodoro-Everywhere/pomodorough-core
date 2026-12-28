@@ -499,6 +499,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         prior_resumes: BTreeSet::new(),
         prior_controls: BTreeSet::new(),
         prior_finishes: BTreeSet::new(),
+        replaced_sessions: Vec::new(),
         task_edits: BTreeSet::new(),
         later_finishes: BTreeSet::new(),
         started_version: args.version.clone(),

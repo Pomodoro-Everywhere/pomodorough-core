@@ -55,7 +55,9 @@ pub(super) fn separate_children(
     pending: &BTreeMap<String, super::model::Event>,
 ) -> BTreeMap<String, SnapshotSession> {
     let mut children = BTreeMap::new();
-    for event in pending.values() {
+    let mut starts: Vec<_> = pending.values().collect();
+    starts.sort_by_cached_key(|e| std::cmp::Reverse(VersionKey::from_event(e)));
+    for event in starts {
         let super::model::EventAction::TimerStart {
             timer_id,
             after_timer_id: Some(_),
@@ -68,7 +70,29 @@ pub(super) fn separate_children(
             .get(timer_id)
             .is_some_and(|s| s.started_version == VersionKey::from_event(event))
         {
-            if let Some(child) = sessions.remove(timer_id) {
+            if let Some(mut child) = sessions.remove(timer_id) {
+                if let Some(mut previous) = child.replaced_sessions.pop() {
+                    previous.replaced_sessions = std::mem::take(&mut child.replaced_sessions);
+                    previous.prior_starts = std::mem::take(&mut child.prior_starts);
+                    previous.prior_starts.remove(&previous.started_version);
+                    previous.prior_limits = std::mem::take(&mut child.prior_limits);
+                    previous
+                        .prior_limits
+                        .retain(|(v, _)| v < &previous.started_version);
+                    previous.prior_controls = std::mem::take(&mut child.prior_controls);
+                    previous
+                        .prior_controls
+                        .retain(|v| v < &previous.started_version);
+                    previous.prior_finishes = std::mem::take(&mut child.prior_finishes);
+                    previous
+                        .prior_finishes
+                        .retain(|v| v < &previous.started_version);
+                    previous.prior_resumes = std::mem::take(&mut child.prior_resumes);
+                    previous
+                        .prior_resumes
+                        .retain(|(v, _)| v < &previous.started_version);
+                    sessions.insert(timer_id.clone(), previous);
+                }
                 children.insert(event.id.clone(), child);
             }
         }
@@ -248,10 +272,24 @@ fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
     }
 }
 
+pub(super) fn retain_replaced_session(old: &mut SnapshotSession, start: &SnapshotSession) {
+    if start.phase != "focus" {
+        let mut previous = old.clone();
+        previous.replaced_sessions.clear();
+        previous.prior_starts.clear();
+        previous.prior_limits.clear();
+        previous.prior_controls.clear();
+        previous.prior_finishes.clear();
+        previous.prior_resumes.clear();
+        old.replaced_sessions.push(previous);
+    }
+}
+
 fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
+    retain_replaced_session(old, start);
     preserve_interruptions(old, start);
     // Retargets apply only to focus sessions, even when ordered after the restart.
-    if start.phase != "focus" {
+    if start.phase != "focus" || old.task_version.is_empty() {
         old.task_id.clone_from(&start.task_id);
         old.task_version = effective_task_version(start);
     }
@@ -383,6 +421,22 @@ fn preserve_displaced_pause(
 }
 
 fn merge_observations(winner: &mut SnapshotSession, other: SnapshotSession, max_act: VersionKey) {
+    if !other.replaced_sessions.is_empty() {
+        let mut previous = BTreeMap::new();
+        for session in winner
+            .replaced_sessions
+            .drain(..)
+            .chain(other.replaced_sessions)
+        {
+            let key = session.started_version.clone();
+            let merged = match previous.remove(&key) {
+                Some(peer) => join_session_pair(peer, session),
+                None => session,
+            };
+            previous.insert(key, merged);
+        }
+        winner.replaced_sessions = previous.into_values().collect();
+    }
     if other.explicitly_finished() && other.last_version > winner.last_version {
         winner.later_finishes.insert(other.last_version.clone());
     }

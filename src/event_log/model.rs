@@ -264,6 +264,9 @@ pub(crate) struct SnapshotSession {
     pub(crate) prior_controls: std::collections::BTreeSet<VersionKey>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) prior_finishes: std::collections::BTreeSet<VersionKey>,
+    // A legacy break may later prove conditional. Retain the session it replaced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) replaced_sessions: Vec<SnapshotSession>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) task_edits: std::collections::BTreeSet<(VersionKey, Option<String>)>,
     // A late restart can put a competing finish into a different session.

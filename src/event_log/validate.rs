@@ -74,6 +74,7 @@ fn validate_snapshot_sessions<'a>(
             ));
         }
         validate_snapshot_session_timing(session)?;
+        validate_replaced_sessions(session)?;
         validate_session_edits(session)?;
         if let Some(key) = &session.cleared_at {
             validate_id(&key.id, "clear id")?;
@@ -97,6 +98,21 @@ fn validate_snapshot_sessions<'a>(
             }
         }
         validate_observations(session)?;
+    }
+    Ok(())
+}
+
+fn validate_replaced_sessions(session: &SnapshotSession) -> Result<(), CoreError> {
+    let mut last = None;
+    for old in &session.replaced_sessions {
+        if !old.replaced_sessions.is_empty()
+            || !session.prior_starts.contains(&old.started_version)
+            || last.is_some_and(|key| key >= &old.started_version)
+        {
+            return Err(CoreError::InvalidInput("invalid replaced session".into()));
+        }
+        validate_snapshot_sessions([(&session.timer_id, old)])?;
+        last = Some(&old.started_version);
     }
     Ok(())
 }
