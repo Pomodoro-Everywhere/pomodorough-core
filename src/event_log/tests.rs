@@ -591,6 +591,66 @@ fn recovered_missing_task_version_preserves_baseline() {
 }
 
 #[test]
+fn omitted_task_version_cannot_retarget_restart() {
+    let mut first = focus_start("x", 0);
+    first["action"]["taskId"] = json!(task_id_for("Zebra"));
+    let events = [first, control("finish", 20000, 0)];
+    let mut old = legacy_checkpoint(&events, true);
+    old["sessions"]["x"]
+        .as_object_mut()
+        .unwrap()
+        .remove("taskVersion");
+    let mut restart = focus_start("restart", 10000);
+    restart["action"]["timerId"] = json!("x");
+    let now = BASE_MS + 85000;
+    let tail = [restart];
+    let peer = compact(None, &tail, 1, now);
+    let expected = reduce(None, &[events.as_slice(), &tail].concat(), now);
+    for got in [
+        reduce(Some(&old), &tail, now),
+        reduce(Some(&merge_snaps(&old, &peer)), &[], now),
+        reduce(Some(&merge_snaps(&peer, &old)), &[], now),
+    ] {
+        assert_eq!(got["history"], expected["history"]);
+    }
+}
+
+#[test]
+fn reused_break_depends_only_on_its_own_parent() {
+    let now = BASE_MS + 200000;
+    let mut events = [
+        focus_start("x", 0),
+        focus_start("z", 60000),
+        focus_start("y", 65000),
+        control("finish", 70000, 10000),
+        focus_start("second", 80000),
+        focus_start("again", 140000),
+    ];
+    for i in [1, 5] {
+        events[i]["action"]["phase"] = json!("short_break");
+        events[i]["action"]["timerId"] = json!("z");
+    }
+    events[3]["action"]["timerId"] = json!("z");
+    let old = legacy_checkpoint(&events, true);
+    events[1]["action"]["afterTimerId"] = json!("x");
+    events[5]["action"]["afterTimerId"] = json!("second");
+    let current = compact(None, &[&events[..2], &events[4..]].concat(), 4, now);
+    for (parent, time) in [("second", 100000), ("x", 20000)] {
+        let mut pause = control("pause", time, 20000);
+        pause["action"]["timerId"] = json!(parent);
+        let tail = [pause];
+        let expected = reduce(None, &[events.as_slice(), &tail].concat(), now);
+        for joined in [merge_snaps(&old, &current), merge_snaps(&current, &old)] {
+            assert_eq!(
+                reduce(Some(&joined), &tail, now)["history"],
+                expected["history"],
+                "{parent}"
+            );
+        }
+    }
+}
+
+#[test]
 fn recovered_child_requires_matching_dependency() {
     let (mut base, _) = recovered_break();
     assert!(base["recoveredChildren"]["z"].is_object());
@@ -609,7 +669,14 @@ fn recovered_break_keeps_earlier_compacted_focus() {
     events.extend_from_slice(&tail);
     let peer = compact(None, &tail, 1, now);
     let expected = reduce(None, &events, now);
+    let current = compact(None, &events[..2], 2, now);
+    events[1]["action"]
+        .as_object_mut()
+        .unwrap()
+        .remove("afterTimerId");
+    let old = legacy_checkpoint(&events[..2], true);
     for checkpoint in [
+        merge_snaps(&merge_snaps(&old, &peer), &current),
         compact(Some(&base), &tail, 3, now),
         merge_snaps(&base, &peer),
         merge_snaps(&peer, &base),
