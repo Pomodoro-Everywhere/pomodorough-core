@@ -2418,6 +2418,8 @@ fn reused_timer_id_does_not_inherit_old_observations() {
         old["sessions"]["focus"]["plannedDurationMs"]
     ]]);
     expected["focus"]["priorControls"] = json!([old["sessions"]["focus"]["lastVersion"]]);
+    expected["focus"]["priorStops"] =
+        json!([[old["sessions"]["focus"]["lastVersion"], 3000, false]]);
     assert_eq!(joined["sessions"], expected);
     assert_eq!(
         reduce(Some(&joined), &[], now)["canonicalTimer"]["status"],
