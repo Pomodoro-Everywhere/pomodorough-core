@@ -543,6 +543,19 @@ fn legacy_retarget_before_restart_reopens() {
 }
 
 #[test]
+fn restart_with_retarget_does_not_import_earlier_task_baseline() {
+    let old = compact(None, &[focus_start("x", 0)], 1, BASE_MS);
+    let now = BASE_MS + 90000;
+    let events = [restart("new", 10000, 60000), draft_edit(15000)];
+    let peer = compact(None, &events, 2, now);
+    let joined = merge_snaps(&old, &peer);
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+#[test]
 fn legacy_post_finish_retarget_preserves_original_task() {
     let mut start = focus_start("x", 0);
     start["action"]["taskId"] = json!(task_id_for("Original"));
