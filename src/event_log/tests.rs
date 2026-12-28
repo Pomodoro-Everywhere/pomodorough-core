@@ -591,6 +591,15 @@ fn recovered_missing_task_version_preserves_baseline() {
 }
 
 #[test]
+fn recovered_child_requires_matching_dependency() {
+    let (mut base, _) = recovered_break();
+    assert!(base["recoveredChildren"]["z"].is_object());
+    base["recoveredChildren"]["z"]["timerId"] = json!("x");
+    let req = json!({"snapshot":base, "events":[], "nowMs":BASE_MS + 85000});
+    assert!(dispatch_json("eventLog.reduce.v1", &req.to_string()).is_err());
+}
+
+#[test]
 fn recovered_break_keeps_earlier_compacted_focus() {
     let (base, mut events) = recovered_break();
     let mut focus = focus_start("other", 5000);

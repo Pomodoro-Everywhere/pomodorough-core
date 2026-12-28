@@ -56,17 +56,14 @@ pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreE
         if !valid {
             return Err(CoreError::InvalidInput("invalid recovered child".into()));
         }
-        validate_snapshot_sessions(&BTreeMap::from([(
-            session.timer_id.clone(),
-            session.clone(),
-        )]))?;
+        validate_snapshot_sessions([(&session.timer_id, session)])?;
     }
     validate_snapshot_durations(snapshot)?;
     validate_snapshot_sessions(&snapshot.sessions)
 }
 
-fn validate_snapshot_sessions(
-    sessions: &BTreeMap<String, SnapshotSession>,
+fn validate_snapshot_sessions<'a>(
+    sessions: impl IntoIterator<Item = (&'a String, &'a SnapshotSession)>,
 ) -> Result<(), CoreError> {
     for (timer_id, session) in sessions {
         validate_id(timer_id, "snapshot session key")?;
