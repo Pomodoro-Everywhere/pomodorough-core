@@ -277,10 +277,11 @@ fn align_session_edits(left: &mut SnapshotSession, right: &mut SnapshotSession) 
         std::cmp::Ordering::Less => rebase_controls(left, right),
         std::cmp::Ordering::Equal => {}
     }
-    let has_edits = !left.task_edits.is_empty() || !right.task_edits.is_empty();
+    let needs_baseline = left.started_version == right.started_version
+        && (!left.task_edits.is_empty() || !right.task_edits.is_empty());
     for session in [left, right] {
         session.retain_legacy_anchor();
-        if has_edits
+        if needs_baseline
             && session.task_edits.is_empty()
             && session.task_version == session.started_version
         {
