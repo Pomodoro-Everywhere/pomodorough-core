@@ -243,6 +243,8 @@ pub(crate) struct SnapshotSession {
     // A pause and a cancellation both stop elapsed time, but only one ends the session.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) cancellations: std::collections::BTreeSet<VersionKey>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) legacy_cancellations: std::collections::BTreeSet<VersionKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cleared_at: Option<VersionKey>,
     // A v1 pause without an activation key is known only by its displacement boundary.
@@ -322,6 +324,7 @@ impl SnapshotSession {
             }
             if self.status == "cancelled" {
                 self.cancellations.insert(key.clone());
+                self.legacy_cancellations.insert(key.clone());
             } else if self.last_activation_version.is_empty() {
                 self.last_activation_version = key.clone();
             }

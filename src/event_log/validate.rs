@@ -139,7 +139,11 @@ fn validate_observations(session: &SnapshotSession) -> Result<(), CoreError> {
             return Err(CoreError::InvalidInput("invalid timer observation".into()));
         }
     }
-    if !cancellations.is_empty() {
+    if !cancellations.is_empty()
+        || !session
+            .legacy_cancellations
+            .is_subset(&session.cancellations)
+    {
         return Err(CoreError::InvalidInput(
             "missing cancellation observation".into(),
         ));

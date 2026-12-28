@@ -378,6 +378,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         pre_auto_elapsed_ms: None,
         observations: BTreeSet::new(),
         cancellations: BTreeSet::new(),
+        legacy_cancellations: BTreeSet::new(),
         cleared_at: None,
         legacy_pauses: Default::default(),
         prior_starts: BTreeSet::new(),
@@ -970,7 +971,8 @@ fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
             .observations
             .first()
             .is_some_and(|(version, elapsed, _)| {
-                session.cancellations.contains(version) && *elapsed < session.elapsed_limit_ms()
+                session.legacy_cancellations.contains(version)
+                    && *elapsed < session.elapsed_limit_ms()
             }) =>
         {
             return false;
@@ -1029,10 +1031,7 @@ pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) 
                 continue;
             }
             // Legacy snapshots have no activation evidence to reconstruct this interval.
-            if session.last_activation_version.is_empty()
-                && session.observations.is_empty()
-                && next.is_some_and(|(version, _)| *version == session.last_version)
-            {
+            if session.last_activation_version.is_empty() && session.observations.is_empty() {
                 continue;
             }
             restore_displaced(session);
