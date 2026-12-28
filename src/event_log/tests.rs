@@ -737,7 +737,7 @@ fn later_break_owns_controls_missing_its_start_on_one_peer() {
 fn clear_survives_rejected_break() {
     for at in [16000, 70000] {
         let now = BASE_MS + 150000;
-        let mut clear = on_z(control("finish", at, 0));
+        let mut clear = on_z(control("clear", at, 0));
         clear["action"] = json!({"type":"timer.clear","timerId":"z"});
         let mut events = [
             focus_start("x", 0),
