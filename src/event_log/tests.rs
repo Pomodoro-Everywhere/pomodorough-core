@@ -529,6 +529,27 @@ fn legacy_break_yields_to_recovered_dependency() {
 }
 
 #[test]
+fn recovered_dependency_preserves_legacy_only_finish() {
+    let now = BASE_MS + 80000;
+    let mut child = focus_start("z", 60000);
+    child["action"]["phase"] = json!("short_break");
+    let mut finish = control("finish", 70000, 10000);
+    finish["action"]["timerId"] = json!("z");
+    let mut events = [focus_start("x", 0), child, finish];
+    let mut old = compact(None, &events, 3, now);
+    old["version"] = json!(1);
+    events[1]["action"]["afterTimerId"] = json!("x");
+    let current = compact(None, &events[..2], 2, now);
+    let joined = merge_snaps(&old, &current);
+    let expected = reduce(None, &events, now);
+    assert_eq!(expected["history"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["history"],
+        expected["history"]
+    );
+}
+
+#[test]
 fn late_pause_invalidates_dependent_break() {
     let now = BASE_MS + 70000;
     let mut child = focus_start("z", 60000);
