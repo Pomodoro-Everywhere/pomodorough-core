@@ -48,6 +48,19 @@ pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreE
             return Err(CoreError::InvalidInput("invalid dependent event".into()));
         }
     }
+    for (id, session) in &snapshot.recovered_children {
+        let valid = snapshot.dependent_events.get(id).is_some_and(|event| {
+            matches!(&event.action, EventAction::TimerStart { timer_id, after_timer_id: Some(_), .. }
+                if timer_id == &session.timer_id && super::model::VersionKey::from_event(event) == session.started_version)
+        });
+        if !valid {
+            return Err(CoreError::InvalidInput("invalid recovered child".into()));
+        }
+        validate_snapshot_sessions(&BTreeMap::from([(
+            session.timer_id.clone(),
+            session.clone(),
+        )]))?;
+    }
     validate_snapshot_durations(snapshot)?;
     validate_snapshot_sessions(&snapshot.sessions)
 }

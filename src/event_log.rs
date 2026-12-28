@@ -167,6 +167,10 @@ fn compact_prefix(base: &EventLogSnapshot, events: Vec<Event>, up_to: i64) -> Co
             independent.push(event);
         }
     }
+    state.recovered_children.extend(merge::separate_children(
+        &mut state.sessions,
+        &state.dependent_events,
+    ));
     let mut reduced = reducer::apply_events(state, independent, compaction_horizon);
     reduced.state.version = model::SNAPSHOT_VERSION;
     reduced.state.vector_clock = safe_clock;

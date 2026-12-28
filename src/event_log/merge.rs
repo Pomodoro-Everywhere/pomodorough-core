@@ -9,7 +9,6 @@ use super::reducer::{effective_activation_version, effective_task_version, resol
 /// Commutative, associative, idempotent CRDT join of two compacted snapshots.
 pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -> EventLogSnapshot {
     let vector_clock = merge_clocks(&left.vector_clock, &right.vector_clock);
-    let sessions = merge_sessions(left.sessions, right.sessions);
     let renames = merge_lww_map(left.renames, right.renames, |item| &item.version);
     let current_cleared_version = left
         .current_cleared_version
@@ -21,6 +20,12 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
             .entry(id)
             .and_modify(|stored| stored.seq = stored.seq.max(event.seq))
             .or_insert(event);
+    }
+    let mut a = left.sessions;
+    let mut b = right.sessions;
+    let mut recovered = merge_sessions(left.recovered_children, right.recovered_children);
+    for sessions in [&mut a, &mut b] {
+        recovered = merge_sessions(recovered, separate_children(sessions, &dependent_events));
     }
     let mut merged = EventLogSnapshot {
         version: SNAPSHOT_VERSION,
@@ -37,11 +42,38 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         durations: merge_lww_map(left.durations, right.durations, |item| &item.version),
         auto_start: pick_newer(left.auto_start, right.auto_start, |item| &item.version),
         selected_task,
-        sessions,
+        sessions: merge_sessions(a, b),
+        recovered_children: recovered,
         dependent_events,
     };
     super::reducer::reconcile_late_overlapping_sessions(&mut merged);
     merged
+}
+
+pub(super) fn separate_children(
+    sessions: &mut BTreeMap<String, SnapshotSession>,
+    pending: &BTreeMap<String, super::model::Event>,
+) -> BTreeMap<String, SnapshotSession> {
+    let mut children = BTreeMap::new();
+    for event in pending.values() {
+        let super::model::EventAction::TimerStart {
+            timer_id,
+            after_timer_id: Some(_),
+            ..
+        } = &event.action
+        else {
+            continue;
+        };
+        if sessions
+            .get(timer_id)
+            .is_some_and(|s| s.started_version == VersionKey::from_event(event))
+        {
+            if let Some(child) = sessions.remove(timer_id) {
+                children.insert(event.id.clone(), child);
+            }
+        }
+    }
+    children
 }
 
 pub(crate) fn plan_peer_delta(input: PlanPeerDeltaInput) -> PlanPeerDeltaOutput {
@@ -283,11 +315,11 @@ fn align_session_edits(left: &mut SnapshotSession, right: &mut SnapshotSession) 
         session.retain_legacy_anchor();
         if needs_baseline
             && session.task_edits.is_empty()
-            && session.task_version == session.started_version
+            && effective_task_version(session) == session.started_version
         {
             session
                 .task_edits
-                .insert((session.task_version.clone(), session.task_id.clone()));
+                .insert((session.started_version.clone(), session.task_id.clone()));
         }
     }
 }

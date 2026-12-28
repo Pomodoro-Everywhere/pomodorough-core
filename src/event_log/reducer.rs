@@ -23,7 +23,7 @@ pub(super) fn apply_with_dependencies(
     now_ms: i64,
     pending: BTreeMap<String, Event>,
 ) -> ReducedLog {
-    let mut materialized = take_legacy_children(&mut base, &pending);
+    let (mut materialized, mut intervals) = take_legacy_children(&mut base, &pending);
     let events = ordered_events(events, pending);
     let compacted_clock = base.vector_clock.clone();
     let mut vector_clock = base.vector_clock.clone();
@@ -45,7 +45,10 @@ pub(super) fn apply_with_dependencies(
         max_at_ms = max_at_ms.max(event.at_ms);
         let legacy = materialized.remove(&event.id);
         let outcome = apply_single(&mut state, event);
-        if let Some(child) = legacy.filter(|_| outcome.1.status == "applied") {
+        if let Some(interval) = intervals.remove(&outcome.0) {
+            interval.restore_if_accepted(&mut state);
+        }
+        if let Some(child) = legacy {
             restore_accepted_child(&mut state, child);
         }
         if !internal {
@@ -81,8 +84,15 @@ fn ordered_events(events: Vec<Event>, pending: BTreeMap<String, Event>) -> Vec<(
 fn take_legacy_children(
     state: &mut EventLogSnapshot,
     pending: &BTreeMap<String, Event>,
-) -> BTreeMap<String, SnapshotSession> {
-    let mut children = BTreeMap::new();
+) -> (
+    BTreeMap<String, SnapshotSession>,
+    BTreeMap<String, ChildInterval>,
+) {
+    if pending.is_empty() {
+        return Default::default();
+    }
+    let mut children = std::mem::take(&mut state.recovered_children);
+    let mut intervals = BTreeMap::new();
     for event in pending.values() {
         if let EventAction::TimerStart {
             timer_id,
@@ -99,29 +109,71 @@ fn take_legacy_children(
                     children.insert(event.id.clone(), child);
                 }
             } else if session.prior_starts.remove(&key) {
-                remove_child_interval(session, &key);
+                intervals.insert(event.id.clone(), remove_child_interval(session, &key));
             }
         }
     }
-    children
+    (children, intervals)
+}
+
+struct ChildInterval {
+    timer_id: String,
+    start: VersionKey,
+    controls: BTreeSet<VersionKey>,
+    resumes: BTreeSet<(VersionKey, i64)>,
+    finishes: BTreeSet<VersionKey>,
+}
+
+impl ChildInterval {
+    fn restore_if_accepted(self, state: &mut EventLogSnapshot) {
+        // A valid historical start is recorded even when a newer start owns the timer.
+        if let Some(session) = state
+            .sessions
+            .get_mut(&self.timer_id)
+            .filter(|s| s.prior_starts.contains(&self.start))
+        {
+            session.prior_controls.extend(self.controls);
+            session.prior_resumes.extend(self.resumes);
+            session.prior_finishes.extend(self.finishes);
+        }
+    }
 }
 
 // An independently restarted timer can retain a v1 break as an interruption.
 // Only dependency replay may admit that interval.
-fn remove_child_interval(session: &mut SnapshotSession, key: &VersionKey) {
+fn remove_child_interval(session: &mut SnapshotSession, key: &VersionKey) -> ChildInterval {
     let end = session
         .prior_starts
         .range(key..)
         .next()
         .unwrap_or(&session.started_version);
     let outside = |v: &VersionKey| v < key || v >= end;
+    let interval = ChildInterval {
+        timer_id: session.timer_id.clone(),
+        start: key.clone(),
+        controls: session.prior_controls.range(key..end).cloned().collect(),
+        resumes: session
+            .prior_resumes
+            .iter()
+            .filter(|(v, _)| !outside(v))
+            .cloned()
+            .collect(),
+        finishes: session.prior_finishes.range(key..end).cloned().collect(),
+    };
     session.prior_limits.retain(|(v, _)| v != key);
     session.prior_controls.retain(outside);
     session.prior_resumes.retain(|(v, _)| outside(v));
     session.prior_finishes.retain(outside);
+    interval
 }
 
 fn restore_accepted_child(state: &mut EventLogSnapshot, child: SnapshotSession) {
+    if !state.sessions.get(&child.timer_id).is_some_and(|s| {
+        s.started_version == child.started_version
+            || s.prior_starts.contains(&child.started_version)
+    }) {
+        return;
+    }
     if let Some(started) = state.sessions.remove(&child.timer_id) {
         let session = super::merge::join_session_pair(started, child);
         state.sessions.insert(session.timer_id.clone(), session);

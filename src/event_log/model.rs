@@ -144,6 +144,8 @@ pub(crate) struct EventLogSnapshot {
     pub(crate) sessions: BTreeMap<String, SnapshotSession>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) dependent_events: BTreeMap<String, Event>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) recovered_children: BTreeMap<String, SnapshotSession>,
     #[serde(default)]
     pub(crate) tasks: BTreeMap<String, SnapshotTask>,
     #[serde(default)]
@@ -172,6 +174,7 @@ impl Default for EventLogSnapshot {
             current_cleared_version: VersionKey::default(),
             sessions: BTreeMap::new(),
             dependent_events: BTreeMap::new(),
+            recovered_children: BTreeMap::new(),
             tasks: BTreeMap::new(),
             renames: BTreeMap::new(),
             completions: BTreeMap::new(),
