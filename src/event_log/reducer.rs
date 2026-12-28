@@ -105,7 +105,7 @@ fn take_legacy_children(
             let key = VersionKey::from_event(event);
             for child in children.values_mut().filter(|s| s.timer_id == *timer_id) {
                 if child.prior_starts.remove(&key) {
-                    intervals.insert(event.id.clone(), remove_child_interval(child, &key));
+                    remove_child_interval(child, &key).merge_into(&mut intervals, &event.id);
                 }
             }
             let Some(session) = state.sessions.get_mut(timer_id) else {
@@ -116,7 +116,7 @@ fn take_legacy_children(
                     children.insert(event.id.clone(), child);
                 }
             } else if session.prior_starts.remove(&key) {
-                intervals.insert(event.id.clone(), remove_child_interval(session, &key));
+                remove_child_interval(session, &key).merge_into(&mut intervals, &event.id);
             }
         }
     }
@@ -128,10 +128,21 @@ struct ChildInterval {
     start: VersionKey,
     controls: BTreeSet<VersionKey>,
     resumes: BTreeSet<(VersionKey, i64)>,
+    stops: BTreeSet<(VersionKey, i64, bool)>,
     finishes: BTreeSet<VersionKey>,
 }
 
 impl ChildInterval {
+    fn merge_into(mut self, intervals: &mut BTreeMap<String, Self>, id: &str) {
+        if let Some(peer) = intervals.remove(id) {
+            self.controls.extend(peer.controls);
+            self.finishes.extend(peer.finishes);
+            self.resumes.extend(peer.resumes);
+            self.stops.extend(peer.stops);
+        }
+        intervals.insert(id.to_owned(), self);
+    }
+
     fn restore_if_accepted(self, state: &mut EventLogSnapshot) {
         if state
             .sessions
@@ -143,6 +154,20 @@ impl ChildInterval {
                     apply_timer_finish(state, key, self.timer_id.clone());
                 } else if let Some((_, elapsed)) = self.resumes.iter().find(|(v, _)| *v == key) {
                     apply_timer_activation(state, key, self.timer_id.clone(), *elapsed, "running");
+                } else if let Some((_, elapsed, cancel)) =
+                    self.stops.iter().find(|(v, _, _)| *v == key)
+                {
+                    if *cancel {
+                        apply_timer_cancel(state, key, self.timer_id.clone(), *elapsed);
+                    } else {
+                        apply_timer_activation(
+                            state,
+                            key,
+                            self.timer_id.clone(),
+                            *elapsed,
+                            "paused",
+                        );
+                    }
                 }
             }
             return;
@@ -155,9 +180,54 @@ impl ChildInterval {
         {
             session.prior_controls.extend(self.controls);
             session.prior_resumes.extend(self.resumes);
+            session.prior_stops.extend(self.stops);
             session.prior_finishes.extend(self.finishes);
         }
     }
+}
+
+pub(super) fn recover_previous(
+    child: &mut SnapshotSession,
+    mut previous: SnapshotSession,
+) -> SnapshotSession {
+    let key = &previous.started_version;
+    child.prior_starts.remove(key);
+    let interval = remove_child_interval(child, key);
+    previous
+        .prior_starts
+        .extend(child.prior_starts.range(..key).cloned());
+    previous
+        .prior_controls
+        .extend(child.prior_controls.range(..key).cloned());
+    previous
+        .prior_finishes
+        .extend(child.prior_finishes.range(..key).cloned());
+    previous
+        .prior_limits
+        .extend(child.prior_limits.iter().filter(|(v, _)| v < key).cloned());
+    previous
+        .prior_resumes
+        .extend(child.prior_resumes.iter().filter(|(v, _)| v < key).cloned());
+    previous.prior_stops.extend(
+        child
+            .prior_stops
+            .iter()
+            .filter(|(v, _, _)| v < key)
+            .cloned(),
+    );
+    child.prior_starts.retain(|v| v > key);
+    child.prior_controls.retain(|v| v > key);
+    child.prior_finishes.retain(|v| v > key);
+    child.prior_limits.retain(|(v, _)| v > key);
+    child.prior_resumes.retain(|(v, _)| v > key);
+    child.prior_stops.retain(|(v, _, _)| v > key);
+    let mut state = EventLogSnapshot::default();
+    state.sessions.insert(previous.timer_id.clone(), previous);
+    interval.restore_if_accepted(&mut state);
+    state
+        .sessions
+        .remove(&child.timer_id)
+        .expect("restored session")
 }
 
 // An independently restarted timer can retain a v1 break as an interruption.
@@ -173,6 +243,12 @@ fn remove_child_interval(session: &mut SnapshotSession, key: &VersionKey) -> Chi
         timer_id: session.timer_id.clone(),
         start: key.clone(),
         controls: session.prior_controls.range(key..end).cloned().collect(),
+        stops: session
+            .prior_stops
+            .iter()
+            .filter(|(v, _, _)| !outside(v))
+            .cloned()
+            .collect(),
         resumes: session
             .prior_resumes
             .iter()
@@ -184,6 +260,7 @@ fn remove_child_interval(session: &mut SnapshotSession, key: &VersionKey) -> Chi
     session.prior_limits.retain(|(v, _)| v != key);
     session.prior_controls.retain(outside);
     session.prior_resumes.retain(|(v, _)| outside(v));
+    session.prior_stops.retain(|(v, _, _)| outside(v));
     session.prior_finishes.retain(outside);
     interval
 }
@@ -471,11 +548,19 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
     }
     if let Some(existing) = state.sessions.get_mut(&args.timer_id) {
         if existing.started_version > args.version {
-            existing.prior_limits.insert((
-                args.version.clone(),
-                new_started_session(&args).elapsed_limit_ms(),
-            ));
+            let late = new_started_session(&args);
+            existing
+                .prior_limits
+                .insert((args.version.clone(), late.elapsed_limit_ms()));
             existing.prior_starts.insert(args.version);
+            if existing.phase != "focus" {
+                let earlier = &mut existing.replaced_sessions;
+                if let Err(index) =
+                    earlier.binary_search_by(|s| s.started_version.cmp(&late.started_version))
+                {
+                    earlier.insert(index, late);
+                }
+            }
             return EventOutcome::ignored("stale timer start");
         }
         if existing.started_version == args.version {
@@ -518,6 +603,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         prior_starts: BTreeSet::new(),
         prior_limits: BTreeSet::new(),
         prior_resumes: BTreeSet::new(),
+        prior_stops: BTreeSet::new(),
         prior_controls: BTreeSet::new(),
         prior_finishes: BTreeSet::new(),
         replaced_sessions: Vec::new(),
@@ -646,7 +732,7 @@ fn apply_timer_cancel(
         return EventOutcome::ignored("timer is not active");
     };
     if version <= existing.started_version {
-        remember_prior_control(existing, version, false);
+        remember_prior_activation(existing, version, "cancelled", observed_elapsed_ms);
         return EventOutcome::ignored("stale timer cancel");
     }
     existing.retain_legacy_anchor();
@@ -1041,6 +1127,10 @@ fn remember_prior_activation(
 ) {
     if key < session.started_version && status == "running" {
         session.prior_resumes.insert((key.clone(), elapsed));
+    } else if key < session.started_version {
+        session
+            .prior_stops
+            .insert((key.clone(), elapsed, status == "cancelled"));
     }
     remember_prior_control(session, key, false);
 }

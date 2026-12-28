@@ -132,9 +132,14 @@ fn validate_session_edits(session: &SnapshotSession) -> Result<(), CoreError> {
             return Err(CoreError::InvalidInput("invalid prior timer limit".into()));
         }
     }
-    for (key, elapsed) in &session.prior_resumes {
+    for (key, elapsed) in session
+        .prior_resumes
+        .iter()
+        .map(|(v, e)| (v, e))
+        .chain(session.prior_stops.iter().map(|(v, e, _)| (v, e)))
+    {
         if !session.prior_controls.contains(key) || !(0..=MAX_OPEN_ENDED_MS).contains(elapsed) {
-            return Err(CoreError::InvalidInput("invalid prior resume".into()));
+            return Err(CoreError::InvalidInput("invalid prior observation".into()));
         }
     }
     if !session.prior_finishes.is_subset(&session.prior_controls) {

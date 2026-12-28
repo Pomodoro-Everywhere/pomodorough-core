@@ -73,24 +73,7 @@ pub(super) fn separate_children(
             if let Some(mut child) = sessions.remove(timer_id) {
                 if let Some(mut previous) = child.replaced_sessions.pop() {
                     previous.replaced_sessions = std::mem::take(&mut child.replaced_sessions);
-                    previous.prior_starts = std::mem::take(&mut child.prior_starts);
-                    previous.prior_starts.remove(&previous.started_version);
-                    previous.prior_limits = std::mem::take(&mut child.prior_limits);
-                    previous
-                        .prior_limits
-                        .retain(|(v, _)| v < &previous.started_version);
-                    previous.prior_controls = std::mem::take(&mut child.prior_controls);
-                    previous
-                        .prior_controls
-                        .retain(|v| v < &previous.started_version);
-                    previous.prior_finishes = std::mem::take(&mut child.prior_finishes);
-                    previous
-                        .prior_finishes
-                        .retain(|v| v < &previous.started_version);
-                    previous.prior_resumes = std::mem::take(&mut child.prior_resumes);
-                    previous
-                        .prior_resumes
-                        .retain(|(v, _)| v < &previous.started_version);
+                    let previous = super::reducer::recover_previous(&mut child, previous);
                     sessions.insert(timer_id.clone(), previous);
                 }
                 children.insert(event.id.clone(), child);
@@ -255,6 +238,9 @@ fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
         old.prior_controls.insert(key.clone());
         if *running {
             old.prior_resumes.insert((key.clone(), *elapsed));
+        } else {
+            old.prior_stops
+                .insert((key.clone(), *elapsed, old.cancellations.contains(key)));
         }
     }
     if old.explicitly_finished() && old.last_version < start.started_version {
@@ -281,6 +267,7 @@ fn retain_replaced_session(old: &mut SnapshotSession, start: &SnapshotSession) {
         previous.prior_controls.clear();
         previous.prior_finishes.clear();
         previous.prior_resumes.clear();
+        previous.prior_stops.clear();
         earlier.push(previous);
         old.replaced_sessions = earlier;
     }
@@ -457,6 +444,7 @@ fn merge_observations(
     winner.prior_starts.extend(other.prior_starts);
     winner.prior_limits.extend(other.prior_limits);
     winner.prior_resumes.extend(other.prior_resumes);
+    winner.prior_stops.extend(other.prior_stops);
     winner.prior_controls.extend(other.prior_controls);
     winner.prior_finishes.extend(other.prior_finishes);
     winner.task_edits.extend(other.task_edits);

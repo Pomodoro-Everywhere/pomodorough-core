@@ -260,6 +260,9 @@ pub(crate) struct SnapshotSession {
     pub(crate) prior_limits: std::collections::BTreeSet<(VersionKey, i64)>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) prior_resumes: std::collections::BTreeSet<(VersionKey, i64)>,
+    // Elapsed time and whether the stop was a cancellation rather than a pause.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) prior_stops: std::collections::BTreeSet<(VersionKey, i64, bool)>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) prior_controls: std::collections::BTreeSet<VersionKey>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
