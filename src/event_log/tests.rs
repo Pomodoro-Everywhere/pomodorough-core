@@ -674,6 +674,92 @@ fn interval_finish_survives_start_only_peer() {
     );
 }
 
+#[test]
+fn prior_finish_survives_separation_before_start_arrives() {
+    let now = BASE_MS + 150000;
+    let mut events = [
+        focus_start("z", 0),
+        focus_start("y", 5000),
+        on_z(control("finish", 10000, 0)),
+        focus_start("x", 20000),
+        legacy_z("again", 80000),
+    ];
+    let old = legacy_checkpoint(&events[3..], true);
+    let base = compact(Some(&old), &events[1..3], 4, now);
+    let peer = compact(None, &events[..1], 1, now);
+    events[4]["action"]["afterTimerId"] = json!("x");
+    let current = compact(None, &events[3..], 2, now);
+    let separated = merge_snaps(&base, &current);
+    let tail = [control("pause", 30000, 10000)];
+    let expected = reduce(None, &[&events[..], &tail].concat(), now);
+    let joined = merge_snaps(&separated, &peer);
+    assert_eq!(
+        reduce(Some(&joined), &tail, now)["history"],
+        expected["history"]
+    );
+    let late = [&events[..1], &tail].concat();
+    assert_eq!(
+        reduce(Some(&separated), &late, now)["history"],
+        expected["history"]
+    );
+}
+
+#[test]
+fn later_break_owns_controls_missing_its_start_on_one_peer() {
+    let now = BASE_MS + 280000;
+    let mut events = [
+        focus_start("x", 0),
+        control("pause", 10000, 10000),
+        legacy_z("z", 60000),
+        focus_start("second", 80000),
+        legacy_z("again", 140000),
+        focus_start("w", 145000),
+        on_z(control("finish", 150000, 0)),
+        on_z(focus_start("third", 200000)),
+    ];
+    let peer = compact(
+        None,
+        &[&events[..1], &events[2..3], &events[5..]].concat(),
+        5,
+        now,
+    );
+    events[2]["action"]["afterTimerId"] = json!("x");
+    events[4]["action"]["afterTimerId"] = json!("second");
+    let current = compact(None, &[&events[..1], &events[2..5]].concat(), 4, now);
+    let joined = merge_snaps(&peer, &current);
+    assert_eq!(
+        reduce(Some(&joined), &events[1..2], now)["history"],
+        reduce(None, &events, now)["history"]
+    );
+}
+
+#[test]
+fn clear_survives_rejected_break() {
+    for at in [16000, 70000] {
+        let now = BASE_MS + 150000;
+        let mut clear = on_z(control("finish", at, 0));
+        clear["action"] = json!({"type":"timer.clear","timerId":"z"});
+        let mut events = [
+            focus_start("x", 0),
+            control("pause", 5000, 5000),
+            focus_start("z", 10000),
+            on_z(control("finish", 15000, 0)),
+            clear,
+            legacy_z("again", 60000),
+        ];
+        let old = legacy_checkpoint(&[&events[..1], &events[5..]].concat(), true);
+        let base = compact(Some(&old), &events[2..5], 5, now);
+        events[5]["action"]["afterTimerId"] = json!("x");
+        let current = compact(None, &[&events[..1], &events[5..]].concat(), 2, now);
+        let joined = merge_snaps(&base, &current);
+        assert_eq!(
+            reduce(Some(&joined), &events[1..2], now)["canonicalTimer"],
+            reduce(None, &events, now)["canonicalTimer"],
+            "{at}"
+        );
+    }
+}
+
 fn check_break_interval(kind: &str, restart: bool) {
     let now = BASE_MS + 280000;
     let mut events = vec![
