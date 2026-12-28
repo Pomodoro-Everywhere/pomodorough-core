@@ -570,6 +570,79 @@ fn legacy_post_finish_retarget_preserves_original_task() {
     );
 }
 
+#[test]
+fn recovered_missing_task_version_preserves_baseline() {
+    let mut start = focus_start("x", 0);
+    start["action"]["taskId"] = json!(task_id_for("Original"));
+    let edited = legacy_checkpoint(&[start.clone(), draft_edit(20000)], true);
+    let events = [start, control("finish", 10000, 0)];
+    let mut old = legacy_checkpoint(&events, true);
+    old["sessions"]["x"]
+        .as_object_mut()
+        .unwrap()
+        .remove("taskVersion");
+    let now = BASE_MS + 85000;
+    for joined in [merge_snaps(&old, &edited), merge_snaps(&edited, &old)] {
+        assert_eq!(
+            reduce(Some(&joined), &[], now)["history"],
+            reduce(None, &events, now)["history"]
+        );
+    }
+}
+
+#[test]
+fn recovered_break_keeps_earlier_compacted_focus() {
+    let (base, mut events) = recovered_break();
+    let mut focus = focus_start("other", 5000);
+    focus["action"]["timerId"] = json!("z");
+    let now = BASE_MS + 85000;
+    let tail = [focus];
+    events.extend_from_slice(&tail);
+    let peer = compact(None, &tail, 1, now);
+    let expected = reduce(None, &events, now);
+    for checkpoint in [
+        compact(Some(&base), &tail, 3, now),
+        merge_snaps(&base, &peer),
+        merge_snaps(&peer, &base),
+    ] {
+        assert_eq!(
+            reduce(Some(&checkpoint), &[], now)["history"],
+            expected["history"]
+        );
+    }
+}
+
+#[test]
+fn recovered_break_keeps_legacy_finish_before_restart() {
+    let now = BASE_MS + 100000;
+    let mut child = focus_start("z", 60000);
+    child["action"]["phase"] = json!("short_break");
+    let mut finish = control("finish", 70000, 10000);
+    finish["action"]["timerId"] = json!("z");
+    let mut later = focus_start("later", 90000);
+    later["action"]["timerId"] = json!("z");
+    let mut events = [
+        focus_start("x", 0),
+        child,
+        focus_start("y", 65000),
+        finish,
+        later,
+    ];
+    let old = legacy_checkpoint(&events[..4], true);
+    events[1]["action"]["afterTimerId"] = json!("x");
+    let current = compact(None, &events[..2], 2, now);
+    let peer = compact(None, &events[4..], 1, now);
+    for joined in [
+        merge_snaps(&merge_snaps(&old, &peer), &current),
+        merge_snaps(&merge_snaps(&old, &current), &peer),
+    ] {
+        assert_eq!(
+            reduce(Some(&joined), &[], now)["history"],
+            reduce(None, &events, now)["history"]
+        );
+    }
+}
+
 fn recovered_break() -> (Value, Vec<Value>) {
     let mut events = vec![focus_start("x", 0), focus_start("z", 60000)];
     events[1]["action"]["phase"] = json!("short_break");
