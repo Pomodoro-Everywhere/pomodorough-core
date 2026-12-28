@@ -631,7 +631,11 @@ fn reused_break_depends_only_on_its_own_parent() {
         events[i]["action"]["timerId"] = json!("z");
     }
     events[3]["action"]["timerId"] = json!("z");
-    let old = legacy_checkpoint(&events, true);
+    let mut old = legacy_checkpoint(&events, true);
+    old["sessions"]["z"]
+        .as_object_mut()
+        .unwrap()
+        .remove("replacedSessions");
     events[1]["action"]["afterTimerId"] = json!("x");
     events[5]["action"]["afterTimerId"] = json!("second");
     let current = compact(None, &[&events[..2], &events[4..]].concat(), 4, now);
