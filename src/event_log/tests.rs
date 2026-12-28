@@ -501,6 +501,34 @@ fn checkpoint_large_legacy_upgrade() {
 }
 
 #[test]
+fn legacy_break_yields_to_recovered_dependency() {
+    let now = BASE_MS + 80000;
+    let mut child = focus_start("z", 60000);
+    child["action"]["phase"] = json!("short_break");
+    let mut finish = control("finish", 70000, 10000);
+    finish["action"]["timerId"] = json!("z");
+    let mut events = [focus_start("x", 0), child, finish];
+    let mut old = compact(None, &events, 3, now);
+    old["version"] = json!(1);
+    let upgraded = compact(Some(&old), &[], 3, now);
+    events[1]["action"]["afterTimerId"] = json!("x");
+    let current = compact(None, &events, 3, now);
+    let late = [control("pause", 10000, 10000)];
+    let expected = reduce(None, &[events.as_slice(), &late].concat(), now);
+    assert_eq!(expected["history"], json!([]));
+    for joined in [
+        merge_snaps(&upgraded, &current),
+        merge_snaps(&current, &upgraded),
+    ] {
+        for base in [&joined, &merge_snaps(&joined, &upgraded)] {
+            let out = reduce(Some(base), &late, now);
+            assert_eq!(out["history"], expected["history"]);
+            assert_eq!(out["canonicalTimer"], expected["canonicalTimer"]);
+        }
+    }
+}
+
+#[test]
 fn late_pause_invalidates_dependent_break() {
     let now = BASE_MS + 70000;
     let mut child = focus_start("z", 60000);
@@ -1253,6 +1281,36 @@ fn legacy_resume_stays_current_after_upgrade() {
             reduce(Some(&snapshot), &[], now)["canonicalTimer"],
             reduce(None, &events, now)["canonicalTimer"]
         );
+    }
+}
+
+#[test]
+fn later_cancel_does_not_revive_ignored_retarget() {
+    let events = [
+        focus_start("x", 0),
+        draft_edit(70000),
+        control("cancel", 80000, 5000),
+    ];
+    let out = reduce(None, &events, BASE_MS + 85000);
+    assert_eq!(out["history"][0]["timerId"], "x");
+    assert!(out["history"][0]["taskId"].is_null());
+}
+
+#[test]
+fn legacy_displaced_resume_preserves_recorded_elapsed() {
+    let old = legacy_checkpoint(
+        &[
+            focus_start("x", 0),
+            control("resume", 4000, 1000),
+            focus_start("y", 10000),
+        ],
+        false,
+    );
+    let peer = compact(None, &[focus_start("w", 8000)], 1, BASE_MS + 85000);
+    let joined = merge_snaps(&old, &peer);
+    for base in [&joined, &merge_snaps(&joined, &old)] {
+        assert_eq!(base["sessions"]["x"]["status"], "superseded");
+        assert_eq!(base["sessions"]["x"]["elapsedAtAnchorMs"], 7000);
     }
 }
 
