@@ -18,19 +18,13 @@ pub(crate) fn apply_events(base: EventLogSnapshot, events: Vec<Event>, now_ms: i
 }
 
 pub(super) fn apply_with_dependencies(
-    base: EventLogSnapshot,
+    mut base: EventLogSnapshot,
     events: Vec<Event>,
     now_ms: i64,
     pending: BTreeMap<String, Event>,
 ) -> ReducedLog {
-    let mut events: Vec<_> = events
-        .into_iter()
-        .map(|e| (e, false))
-        .chain(pending.into_values().map(|e| (e, true)))
-        .collect();
-    events.sort_by(|(left, _), (right, _)| {
-        (left.at_ms, &left.device_id, &left.id).cmp(&(right.at_ms, &right.device_id, &right.id))
-    });
+    let mut materialized = take_legacy_children(&mut base, &pending);
+    let events = ordered_events(events, pending);
     let compacted_clock = base.vector_clock.clone();
     let mut vector_clock = base.vector_clock.clone();
     let mut max_at_ms = base.compacted_at_ms;
@@ -49,7 +43,11 @@ pub(super) fn apply_with_dependencies(
         }
         advance_clock(&mut vector_clock, &event.device_id, event.origin_seq);
         max_at_ms = max_at_ms.max(event.at_ms);
+        let legacy = materialized.remove(&event.id);
         let outcome = apply_single(&mut state, event);
+        if let Some(child) = legacy {
+            restore_accepted_child(&mut state, child);
+        }
         if !internal {
             outcomes.insert(outcome.0, outcome.1);
         }
@@ -64,6 +62,52 @@ pub(super) fn apply_with_dependencies(
         vector_clock,
         max_at_ms,
         outcomes,
+    }
+}
+
+fn ordered_events(events: Vec<Event>, pending: BTreeMap<String, Event>) -> Vec<(Event, bool)> {
+    let mut events: Vec<_> = events
+        .into_iter()
+        .map(|e| (e, false))
+        .chain(pending.into_values().map(|e| (e, true)))
+        .collect();
+    events.sort_by(|(left, _), (right, _)| {
+        (left.at_ms, &left.device_id, &left.id).cmp(&(right.at_ms, &right.device_id, &right.id))
+    });
+    events
+}
+
+// Replay the dependency before admitting controls known only to a v1 peer.
+fn take_legacy_children(
+    state: &mut EventLogSnapshot,
+    pending: &BTreeMap<String, Event>,
+) -> BTreeMap<String, SnapshotSession> {
+    let mut children = BTreeMap::new();
+    for event in pending.values() {
+        if let EventAction::TimerStart {
+            timer_id,
+            after_timer_id: Some(_),
+            ..
+        } = &event.action
+        {
+            if state
+                .sessions
+                .get(timer_id)
+                .is_some_and(|s| s.started_version == VersionKey::from_event(event))
+            {
+                if let Some(child) = state.sessions.remove(timer_id) {
+                    children.insert(event.id.clone(), child);
+                }
+            }
+        }
+    }
+    children
+}
+
+fn restore_accepted_child(state: &mut EventLogSnapshot, child: SnapshotSession) {
+    if let Some(started) = state.sessions.remove(&child.timer_id) {
+        let session = super::merge::join_session_pair(started, child);
+        state.sessions.insert(session.timer_id.clone(), session);
     }
 }
 

@@ -9,7 +9,7 @@ use super::reducer::{effective_activation_version, effective_task_version, resol
 /// Commutative, associative, idempotent CRDT join of two compacted snapshots.
 pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -> EventLogSnapshot {
     let vector_clock = merge_clocks(&left.vector_clock, &right.vector_clock);
-    let mut sessions = merge_sessions(left.sessions, right.sessions);
+    let sessions = merge_sessions(left.sessions, right.sessions);
     let renames = merge_lww_map(left.renames, right.renames, |item| &item.version);
     let current_cleared_version = left
         .current_cleared_version
@@ -21,23 +21,6 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
             .entry(id)
             .and_modify(|stored| stored.seq = stored.seq.max(event.seq))
             .or_insert(event);
-    }
-    // A v1 checkpoint materialized the child without its dependency. Replay the
-    // matching start from the peer instead, even on repeated joins.
-    for event in dependent_events.values() {
-        if let super::model::EventAction::TimerStart {
-            timer_id,
-            after_timer_id: Some(_),
-            ..
-        } = &event.action
-        {
-            if sessions
-                .get(timer_id)
-                .is_some_and(|s| s.started_version == VersionKey::from_event(event))
-            {
-                sessions.remove(timer_id);
-            }
-        }
     }
     let mut merged = EventLogSnapshot {
         version: SNAPSHOT_VERSION,
