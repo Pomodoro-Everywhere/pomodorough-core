@@ -93,7 +93,9 @@ fn take_legacy_children(
     }
     let mut children = std::mem::take(&mut state.recovered_children);
     let mut intervals = BTreeMap::new();
-    for event in pending.values() {
+    let mut starts: Vec<_> = pending.values().collect();
+    starts.sort_by_cached_key(|e| VersionKey::from_event(e));
+    for event in starts {
         if let EventAction::TimerStart {
             timer_id,
             after_timer_id: Some(_),
@@ -101,6 +103,11 @@ fn take_legacy_children(
         } = &event.action
         {
             let key = VersionKey::from_event(event);
+            for child in children.values_mut().filter(|s| s.timer_id == *timer_id) {
+                if child.prior_starts.remove(&key) {
+                    intervals.insert(event.id.clone(), remove_child_interval(child, &key));
+                }
+            }
             let Some(session) = state.sessions.get_mut(timer_id) else {
                 continue;
             };
@@ -126,6 +133,20 @@ struct ChildInterval {
 
 impl ChildInterval {
     fn restore_if_accepted(self, state: &mut EventLogSnapshot) {
+        if state
+            .sessions
+            .get(&self.timer_id)
+            .is_some_and(|s| s.started_version == self.start)
+        {
+            for key in self.controls {
+                if self.finishes.contains(&key) {
+                    apply_timer_finish(state, key, self.timer_id.clone());
+                } else if let Some((_, elapsed)) = self.resumes.iter().find(|(v, _)| *v == key) {
+                    apply_timer_activation(state, key, self.timer_id.clone(), *elapsed, "running");
+                }
+            }
+            return;
+        }
         // A valid historical start is recorded even when a newer start owns the timer.
         if let Some(session) = state
             .sessions

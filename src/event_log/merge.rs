@@ -422,6 +422,10 @@ fn preserve_displaced_pause(
 }
 
 fn merge_replaced_sessions(winner: &mut SnapshotSession, other: &mut SnapshotSession) {
+    if winner.phase == "focus" {
+        winner.replaced_sessions.clear();
+        return;
+    }
     if !other.replaced_sessions.is_empty() {
         let mut previous = BTreeMap::new();
         for session in winner
