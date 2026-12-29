@@ -130,6 +130,9 @@ fn validate_session_edits(session: &SnapshotSession) -> Result<(), CoreError> {
             return Err(CoreError::InvalidInput("invalid legacy pause".into()));
         }
     }
+    if !session.prior_paused_starts.is_subset(&session.prior_starts) {
+        return Err(CoreError::InvalidInput("unknown paused timer start".into()));
+    }
     for (key, limit) in &session.prior_limits {
         if !session.prior_starts.contains(key) || !(MIN_PLAN_MS..=MAX_OPEN_ENDED_MS).contains(limit)
         {

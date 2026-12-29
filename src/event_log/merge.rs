@@ -222,9 +222,10 @@ fn restore_after_finish(old: &mut SnapshotSession, start: &SnapshotSession) {
 fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.retain_legacy_anchor();
     old.prior_starts.insert(old.started_version.clone());
-    if old.legacy_pauses.is_empty() {
-        old.prior_limits
-            .insert((old.started_version.clone(), old.elapsed_limit_ms()));
+    old.prior_limits
+        .insert((old.started_version.clone(), old.elapsed_limit_ms()));
+    if !old.legacy_pauses.is_empty() {
+        old.prior_paused_starts.insert(old.started_version.clone());
     }
     // Legacy finished sessions retain the activation key without its observation.
     if old.last_activation_version > old.started_version
@@ -266,6 +267,7 @@ fn retain_replaced_session(old: &mut SnapshotSession, start: &SnapshotSession) {
         let mut previous = old.clone();
         previous.prior_starts.clear();
         previous.prior_limits.clear();
+        previous.prior_paused_starts.clear();
         previous.prior_controls.clear();
         previous.prior_finishes.clear();
         previous.prior_resumes.clear();
@@ -445,6 +447,7 @@ fn merge_observations(
     winner.later_finishes.extend(other.later_finishes);
     winner.prior_starts.extend(other.prior_starts);
     winner.prior_limits.extend(other.prior_limits);
+    winner.prior_paused_starts.extend(other.prior_paused_starts);
     winner.prior_resumes.extend(other.prior_resumes);
     winner.prior_stops.extend(other.prior_stops);
     winner.prior_controls.extend(other.prior_controls);

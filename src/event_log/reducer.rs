@@ -111,6 +111,7 @@ fn take_legacy_children(
             for child in children.values_mut().filter(|s| s.timer_id == *timer_id) {
                 if child.started_version > key {
                     child.prior_starts.remove(&key);
+                    child.prior_paused_starts.remove(&key);
                     child.prior_limits.retain(|(v, _)| v != &key);
                 }
             }
@@ -123,9 +124,13 @@ fn take_legacy_children(
                 }
             } else if session.started_version > key {
                 session.prior_starts.remove(&key);
+                session.prior_paused_starts.remove(&key);
                 session.prior_limits.retain(|(v, _)| v != &key);
             }
         }
+    }
+    for child in children.values_mut() {
+        child.retain_legacy_anchor();
     }
     children
 }
@@ -258,6 +263,10 @@ pub(super) fn recover_previous(
     previous.cleared_at = previous.cleared_at.take().max(child.cleared_at.clone());
     let key = &previous.started_version;
     child.prior_starts.remove(key);
+    previous
+        .prior_paused_starts
+        .extend(child.prior_paused_starts.range(..key).cloned());
+    child.prior_paused_starts.retain(|v| v > key);
     let interval = remove_child_interval(child, key);
     previous
         .prior_starts
@@ -575,6 +584,9 @@ fn prior_parent_completed(
         .next_back()
         .unwrap_or(start);
     let elapsed = if activation == start {
+        if session.prior_paused_starts.contains(start) {
+            return false;
+        }
         0
     } else if let Some((_, elapsed)) = session
         .prior_resumes
@@ -675,6 +687,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         legacy_pauses: Default::default(),
         prior_starts: BTreeSet::new(),
         prior_limits: BTreeSet::new(),
+        prior_paused_starts: BTreeSet::new(),
         prior_resumes: BTreeSet::new(),
         prior_stops: BTreeSet::new(),
         prior_controls: BTreeSet::new(),
