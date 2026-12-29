@@ -907,6 +907,15 @@ fn cancel_before_compacted_finish_matches_replay() {
 
 #[test]
 fn restarted_conditional_pause_blocks_nested_break() {
+    check_nested_break(false);
+}
+
+#[test]
+fn conditional_focus_preserves_nested_pause() {
+    check_nested_break(true);
+}
+
+fn check_nested_break(conditional: bool) {
     let now = BASE_MS + 250000;
     let mut prior = [
         focus_start("x", 0),
@@ -927,9 +936,27 @@ fn restarted_conditional_pause_blocks_nested_break() {
         }
     }
     prior[1] = conditional_z("again", 60000, "x");
-    let next = [on_z(focus_start("third", 150000))];
+    let mut next = [on_z(focus_start(
+        "third",
+        if conditional { 190000 } else { 150000 },
+    ))];
     let peer = compact(None, &next, 1, now);
-    let current = compact(None, &prior[..2], 2, now);
+    let current = if conditional {
+        next[0]["action"]["afterTimerId"] = json!("y");
+        compact(
+            None,
+            &[
+                prior[0].clone(),
+                prior[1].clone(),
+                prior[3].clone(),
+                next[0].clone(),
+            ],
+            4,
+            now,
+        )
+    } else {
+        compact(None, &prior[..2], 2, now)
+    };
     let mut b = conditional_z("b", 123000, "z");
     b["action"]["timerId"] = json!("b");
     let tail = [b];
@@ -940,6 +967,93 @@ fn restarted_conditional_pause_blocks_nested_break() {
     ] {
         let actual = reduce(Some(&base), &tail, now);
         assert_eq!(actual["outcomes"]["b"], expected["outcomes"]["b"]);
+        assert_eq!(actual["history"], expected["history"]);
+    }
+}
+
+#[test]
+fn rejected_focus_restores_prior_session() {
+    let now = BASE_MS + 150000;
+    let first = focus_start("x", 0);
+    let brk = legacy_z("brk", 10000);
+    let mut second = restart("second", 75000, 60000);
+    let old = legacy_checkpoint(&[brk.clone(), second.clone()], true);
+    second["action"]["afterTimerId"] = json!("z");
+    let peer = compact(None, std::slice::from_ref(&first), 1, now);
+    let current = compact(None, &[brk.clone(), second.clone()], 2, now);
+    let tail = on_z(control("pause", 20000, 10000));
+    let expected = reduce(None, &[first, brk, second, tail.clone()], now);
+    for base in [
+        merge_snaps(&merge_snaps(&peer, &old), &current),
+        merge_snaps(&peer, &merge_snaps(&old, &current)),
+    ] {
+        let actual = reduce(Some(&base), std::slice::from_ref(&tail), now);
+        assert_eq!(actual["history"], expected["history"]);
+    }
+}
+
+#[test]
+fn legacy_cancel_with_later_resume_blocks_break() {
+    check_incomplete_parent("cancel", "resume");
+}
+
+#[test]
+fn legacy_finish_with_earlier_finish_blocks_break() {
+    check_incomplete_parent("finish", "finish");
+}
+
+fn check_incomplete_parent(kind: &str, other: &str) {
+    let now = BASE_MS + 150000;
+    let prior = [
+        focus_start("x", 0),
+        control("pause", 10000, 10000),
+        control(kind, 80000, 10000),
+    ];
+    let old = legacy_checkpoint(&prior, false);
+    let mut earlier = control(other, 70000, 10000);
+    earlier["id"] = json!("earlier");
+    earlier["deviceId"] = json!("earlier");
+    let peer = compact(None, &[prior[0].clone(), earlier.clone()], 2, now);
+    let next = compact(None, &[restart("second", 100000, 60000)], 1, now);
+    let tail = [conditional_z("z", 65000, "x")];
+    let expected = reduce(None, &[&prior[..], &[earlier], &tail].concat(), now);
+    let joined = merge_snaps(&old, &peer);
+    for base in [
+        &joined,
+        &merge_snaps(&joined, &next),
+        &merge_snaps(&old, &merge_snaps(&peer, &next)),
+    ] {
+        let actual = reduce(Some(base), &tail, now);
+        assert_eq!(actual["outcomes"]["z"], expected["outcomes"]["z"]);
+    }
+    assert_eq!(
+        merge_snaps(&joined, &next),
+        merge_snaps(&old, &merge_snaps(&peer, &next))
+    );
+}
+
+#[test]
+fn compacted_retarget_outcome_matches_replay() {
+    for (prior, at) in [
+        (
+            vec![focus_start("x", 0), control("finish", 80000, 0)],
+            70000,
+        ),
+        (
+            vec![
+                focus_start("x", 0),
+                control("cancel", 30000, 30000),
+                control("resume", 50000, 30000),
+            ],
+            40000,
+        ),
+    ] {
+        let now = BASE_MS + 150000;
+        let edit = [draft_edit(at)];
+        let expected = reduce(None, &[&prior[..], &edit].concat(), now);
+        let base = compact(None, &prior, prior.len() as i64, now);
+        let actual = reduce(Some(&base), &edit, now);
+        assert_eq!(actual["outcomes"]["edit"], expected["outcomes"]["edit"]);
         assert_eq!(actual["history"], expected["history"]);
     }
 }
