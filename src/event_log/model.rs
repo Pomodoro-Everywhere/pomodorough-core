@@ -314,17 +314,21 @@ impl SnapshotSession {
             && self.last_version.at_ms - self.started_at_ms >= self.elapsed_limit_ms()
     }
 
+    fn legacy_elapsed_bound(&self) -> Option<i64> {
+        let anchor = (self.explicitly_finished()
+            && self.last_activation_version.is_empty()
+            && self.legacy_pauses.is_empty()
+            && self.elapsed_at_anchor_ms < self.elapsed_limit_ms())
+        .then_some(self.elapsed_at_anchor_ms);
+        self.inferred_elapsed_ms.into_iter().chain(anchor).min()
+    }
+
     pub(crate) fn retain_inferred_elapsed(&mut self, other: &Self) {
-        let evidence = if other.explicitly_finished()
-            && other.last_activation_version.is_empty()
-            && other.legacy_pauses.is_empty()
-            && other.elapsed_at_anchor_ms < other.elapsed_limit_ms()
-        {
-            Some(other.elapsed_at_anchor_ms)
-        } else {
-            other.inferred_elapsed_ms
-        };
-        self.inferred_elapsed_ms = self.inferred_elapsed_ms.into_iter().chain(evidence).min();
+        self.inferred_elapsed_ms = self
+            .inferred_elapsed_ms
+            .into_iter()
+            .chain(other.legacy_elapsed_bound())
+            .min();
     }
 
     pub(crate) fn retain_legacy_anchor(&mut self) {
@@ -376,9 +380,7 @@ impl SnapshotSession {
     pub(crate) fn replace_later_finish(&mut self) {
         self.later_finishes.insert(self.last_version.clone());
         if self.last_activation_version.is_empty() && self.legacy_pauses.is_empty() {
-            if self.elapsed_at_anchor_ms < self.elapsed_limit_ms() {
-                self.inferred_elapsed_ms = Some(self.elapsed_at_anchor_ms);
-            }
+            self.inferred_elapsed_ms = self.legacy_elapsed_bound();
             self.last_activation_version
                 .clone_from(&self.started_version);
         }
