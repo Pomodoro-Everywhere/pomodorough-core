@@ -1129,6 +1129,40 @@ fn archived_cancellation_is_stable() {
 }
 
 #[test]
+fn rejected_restart_with_late_finish_converges() {
+    let now = BASE_MS + 150000;
+    let parent = legacy_z("parent", 0);
+    let mut second = restart("next", 65000, 60000);
+    let start = focus_start("x", 61000);
+    let a = legacy_checkpoint(
+        &[
+            start.clone(),
+            control("pause", 62000, 1000),
+            focus_start("y", 130000),
+        ],
+        false,
+    );
+    let d = compact(None, &[start, control("finish", 70000, 0)], 2, now);
+    let b = legacy_checkpoint(&[parent.clone(), second.clone()], false);
+    second["action"]["afterTimerId"] = json!("z");
+    let c = compact(None, &[parent, second], 2, now);
+    let mut tail = on_z(control("pause", 5000, 5000));
+    tail["id"] = json!("late");
+    tail["deviceId"] = json!("late");
+    let left = merge_snaps(&merge_snaps(&a, &d), &b);
+    let right = merge_snaps(&a, &merge_snaps(&d, &b));
+    let project = |base: &Value| {
+        reduce(
+            Some(&merge_snaps(base, &c)),
+            std::slice::from_ref(&tail),
+            now,
+        )
+    };
+    assert_eq!(project(&left)["history"], project(&right)["history"]);
+    assert_eq!(left["sessions"], right["sessions"]);
+}
+
+#[test]
 fn rejected_restart_restores_displaced_legacy_pause() {
     let now = BASE_MS + 150000;
     let parent = legacy_z("parent", 0);
