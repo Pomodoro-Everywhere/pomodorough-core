@@ -9,6 +9,7 @@ mod completion_schema;
 mod event_log;
 mod fixture_projection;
 mod history_carry;
+mod iroh_room;
 mod landscape;
 mod legacy_dependencies;
 mod legacy_preferences;
@@ -290,15 +291,13 @@ fn dispatch_operation(operation: &str, input: &str) -> Result<String, CoreError>
         "timer.breakLength.v1" => timer::break_length::plan_v1_json(input),
         "timer.completionState.v1" => completion_plan::state::plan_json(input),
         "history.landscape.v1" => landscape::plan_v1_json(input),
-        "eventLog.reduce.v1" => event_log::reduce_v1_json(input),
-        "eventLog.compact.v1" => event_log::compact_v1_json(input),
-        "eventLog.mergeSnapshots.v1" => event_log::merge_snapshots_v1_json(input),
-        "eventLog.planPeerDelta.v1" => event_log::plan_peer_delta_v1_json(input),
         "hlc.head.v1" => clock::head_json(input),
         "clock.observe.v1" => trusted_clock::observe_json(input),
         "hlc.tick.v1" => clock::tick_json(input),
         "uuidv7.fromParts.v1" => clock::uuid_v7_from_parts_json(input),
-        other => Err(CoreError::UnsupportedOperation(other.to_owned())),
+        other => event_log::dispatch_event_log_operation(other, input)
+            .or_else(|| iroh_room::dispatch_iroh_operation(other, input))
+            .unwrap_or_else(|| Err(CoreError::UnsupportedOperation(other.to_owned()))),
     }
 }
 

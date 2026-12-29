@@ -2,11 +2,27 @@ use std::collections::BTreeMap;
 
 use crate::{CoreError, check_input_len};
 
+mod batch_validate;
+mod engine;
 mod merge;
 pub(crate) mod model;
 mod project;
 mod reducer;
 mod validate;
+
+pub(crate) fn dispatch_event_log_operation(
+    operation: &str,
+    input: &str,
+) -> Option<Result<String, CoreError>> {
+    match operation {
+        "eventLog.reduce.v1" => Some(reduce_v1_json(input)),
+        "eventLog.compact.v1" => Some(compact_v1_json(input)),
+        "eventLog.mergeSnapshots.v1" => Some(merge_snapshots_v1_json(input)),
+        "eventLog.planPeerDelta.v1" => Some(plan_peer_delta_v1_json(input)),
+        "eventLog.validateBatch.v1" => Some(batch_validate::validate_batch_v1_json(input)),
+        _ => engine::dispatch_engine_operation(operation, input),
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -103,22 +119,30 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
         }
         None => EventLogSnapshot::default(),
     };
-    let mut events = validate::validate_and_dedup_events(input.events)?;
+    let output = compact_prefix_checked(&base, input.events, input.compacted_up_to_seq)?;
+    Ok(serde_json::to_string(&output)?)
+}
+
+pub(crate) fn compact_prefix_checked(
+    base: &EventLogSnapshot,
+    raw_events: Vec<Event>,
+    compacted_up_to_seq: i64,
+) -> Result<CompactOutput, CoreError> {
+    let mut events = validate::validate_and_dedup_events(raw_events)?;
     events.retain(|ev| ev.origin_seq > base.vector_clock.get(&ev.device_id).copied().unwrap_or(0));
     events.sort_by_key(|ev| {
         ev.origin_seq - base.vector_clock.get(&ev.device_id).copied().unwrap_or(0)
     });
-    let budget = checkpoint_budget(&base)?;
+    let budget = checkpoint_budget(base)?;
     let mut limit = events.len();
     loop {
-        let mut output = compact_prefix(&base, events[..limit].to_vec(), input.compacted_up_to_seq);
+        let mut output = compact_prefix(base, events[..limit].to_vec(), compacted_up_to_seq);
         output
             .uncompacted_event_ids
             .extend(events[limit..].iter().map(|ev| ev.id.clone()));
         output.uncompacted_event_ids.sort();
-        let encoded = serde_json::to_string(&output)?;
-        if encoded.len() <= budget {
-            return Ok(encoded);
+        if serde_json::to_vec(&output)?.len() <= budget {
+            return Ok(output);
         }
         if limit == 0 {
             return Err(snapshot_size_error());
@@ -218,11 +242,21 @@ fn compact_prefix(base: &EventLogSnapshot, events: Vec<Event>, up_to: i64) -> Co
 pub(crate) fn merge_snapshots_v1_json(raw: &str) -> Result<String, CoreError> {
     check_input_len(raw)?;
     let input: MergeSnapshotsInput = serde_json::from_str(raw)?;
-    validate::validate_snapshot(&input.left)?;
-    validate::validate_snapshot(&input.right)?;
-    for (id, event) in &input.left.dependent_events {
-        if input
-            .right
+    let snapshot = merge_snapshots_checked(input.left, input.right)?;
+    Ok(serde_json::to_string(&CompactOutput {
+        snapshot,
+        uncompacted_event_ids: Vec::new(),
+    })?)
+}
+
+pub(crate) fn merge_snapshots_checked(
+    left: EventLogSnapshot,
+    right: EventLogSnapshot,
+) -> Result<EventLogSnapshot, CoreError> {
+    validate::validate_snapshot(&left)?;
+    validate::validate_snapshot(&right)?;
+    for (id, event) in &left.dependent_events {
+        if right
             .dependent_events
             .get(id)
             .is_some_and(|other| !validate::same_canonical_event(event, other))
@@ -232,15 +266,17 @@ pub(crate) fn merge_snapshots_v1_json(raw: &str) -> Result<String, CoreError> {
             ));
         }
     }
-    let budget = checkpoint_budget(&input.left)?.max(checkpoint_budget(&input.right)?);
-    let snapshot = merge::merge_snapshots(input.left, input.right);
-    encode_checked_compact_output(
-        CompactOutput {
-            snapshot,
-            uncompacted_event_ids: Vec::new(),
-        },
-        budget,
-    )
+    let budget = checkpoint_budget(&left)?.max(checkpoint_budget(&right)?);
+    let snapshot = merge::merge_snapshots(left, right);
+    let encoded_len = serde_json::to_vec(&CompactOutput {
+        snapshot: snapshot.clone(),
+        uncompacted_event_ids: Vec::new(),
+    })?
+    .len();
+    if encoded_len > budget {
+        return Err(snapshot_size_error());
+    }
+    Ok(snapshot)
 }
 
 pub(crate) fn plan_peer_delta_v1_json(raw: &str) -> Result<String, CoreError> {
@@ -256,17 +292,6 @@ pub(crate) fn plan_peer_delta_v1_json(raw: &str) -> Result<String, CoreError> {
 
 fn snapshot_size_error() -> CoreError {
     CoreError::InvalidInput("compacted snapshot exceeds maximum reopenable size".into())
-}
-
-fn encode_checked_compact_output(
-    output: CompactOutput,
-    budget: usize,
-) -> Result<String, CoreError> {
-    let encoded = serde_json::to_string(&output)?;
-    if encoded.len() > budget {
-        return Err(snapshot_size_error());
-    }
-    Ok(encoded)
 }
 
 fn partition_safe_compaction_prefix(
