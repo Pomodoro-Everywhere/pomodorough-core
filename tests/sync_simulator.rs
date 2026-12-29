@@ -553,19 +553,23 @@ fn deterministic_multi_device_sync_simulator_converges_across_seeds() {
         let mut timers = Vec::new();
         let mut counter = 0_u64;
         let mut now_ms = 1_766_728_800_000_i64;
+        let mut recorded_ledger: BTreeMap<String, Value> = BTreeMap::new();
 
         // Seed tasks on device 0
         for i in 1..=4 {
             let title = format!("Task {i}");
+            let action = json!({ "type": "task.upsert", "taskId": tasks[i - 1], "title": title });
+            let eid = format!("s{seed}-seed-task-{i}");
             let out = call(
                 "eventLog.engine.recordAction.v1",
                 json!({
                     "state": devices[0],
-                    "action": { "type": "task.upsert", "taskId": tasks[i - 1], "title": title },
+                    "action": action,
                     "nowMs": now_ms,
-                    "eventId": format!("s{seed}-seed-task-{i}")
+                    "eventId": eid
                 }),
             );
+            recorded_ledger.insert(eid, out["event"]["action"].clone());
             devices[0] = out["state"].clone();
             now_ms += 500;
         }
@@ -578,15 +582,17 @@ fn deterministic_multi_device_sync_simulator_converges_across_seeds() {
                     // Record a local action (occasionally with +10m future skew!)
                     let skew = if rng.usize(8) == 0 { 600_000 } else { 0 };
                     let action = random_action(&mut rng, &mut timers, &tasks, &mut counter);
+                    let eid = format!("s{seed}-d{d}-st{step}");
                     let out = call(
                         "eventLog.engine.recordAction.v1",
                         json!({
                             "state": devices[d],
                             "action": action,
                             "nowMs": now_ms + skew,
-                            "eventId": format!("s{seed}-d{d}-st{step}")
+                            "eventId": eid
                         }),
                     );
+                    recorded_ledger.insert(eid, out["event"]["action"].clone());
                     devices[d] = out["state"].clone();
                 }
                 6..=8 => {
@@ -648,6 +654,25 @@ fn deterministic_multi_device_sync_simulator_converges_across_seeds() {
             if all_quiet {
                 break;
             }
+        }
+
+        // Independent oracle: every recorded edit must appear in server.all_accepted unchanged!
+        let accepted_by_id: BTreeMap<&str, &Value> = server
+            .all_accepted
+            .iter()
+            .map(|ev| (ev["id"].as_str().unwrap(), &ev["action"]))
+            .collect();
+        assert_eq!(
+            accepted_by_id.len(),
+            recorded_ledger.len(),
+            "seed {seed}: accepted event count != independent recorded ledger"
+        );
+        for (eid, expected_action) in &recorded_ledger {
+            assert_eq!(
+                accepted_by_id.get(eid.as_str()).copied(),
+                Some(expected_action),
+                "seed {seed}: recorded edit {eid} missing or altered in server.all_accepted"
+            );
         }
 
         // Full uncompacted replay vs compacted server vs every device must match!
@@ -723,13 +748,14 @@ fn deterministic_p2p_iroh_mesh_and_crdt_merge_laws() {
         let mut timers = Vec::new();
         let mut counter = 0_u64;
         let mut now_ms = 1_766_728_800_000_i64;
+        let mut recorded_events: Vec<Value> = Vec::new();
 
         for step in 0..30 {
             now_ms += rng.i64_range(1000, 10_000);
             let p = rng.usize(peers.len());
             if rng.usize(3) < 2 {
                 let action = random_action(&mut rng, &mut timers, &tasks, &mut counter);
-                peers[p] = call(
+                let out = call(
                     "eventLog.engine.recordAction.v1",
                     json!({
                         "state": peers[p],
@@ -737,8 +763,9 @@ fn deterministic_p2p_iroh_mesh_and_crdt_merge_laws() {
                         "nowMs": now_ms,
                         "eventId": format!("p{seed}-{p}-{step}")
                     }),
-                )["state"]
-                    .clone();
+                );
+                recorded_events.push(out["event"].clone());
+                peers[p] = out["state"].clone();
             } else {
                 let q = (p + 1 + rng.usize(peers.len() - 1)) % peers.len();
                 let hello_q = call(
@@ -809,6 +836,17 @@ fn deterministic_p2p_iroh_mesh_and_crdt_merge_laws() {
                     .to_owned()
             })
             .collect();
+        let oracle_fp = call(
+            "eventLog.reduce.v1",
+            json!({ "includeFingerprint": true, "events": recorded_events, "nowMs": now_ms }),
+        )["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            fps[0], oracle_fp,
+            "seed {seed}: peer-a diverged from uncompacted ledger oracle"
+        );
         assert_eq!(fps[0], fps[1], "seed {seed}: peer-a and peer-b diverged");
         assert_eq!(fps[1], fps[2], "seed {seed}: peer-b and peer-c diverged");
 

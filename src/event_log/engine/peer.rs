@@ -121,6 +121,7 @@ pub(crate) fn build_iroh_delta_v1_json(raw: &str) -> Result<String, CoreError> {
     validate::validate_vector_clock(&input.remote_hello.compacted_clock)?;
     let local_clock = current_vector_clock(&input.state);
     let local_compacted = snapshot_clock(&input.state.snapshot);
+    let remote_clock = input.remote_hello.vector_clock.clone();
     let plan = merge::plan_peer_delta(PlanPeerDeltaInput {
         local_clock: local_clock.clone(),
         local_compacted_clock: local_compacted.clone(),
@@ -130,9 +131,12 @@ pub(crate) fn build_iroh_delta_v1_json(raw: &str) -> Result<String, CoreError> {
     let mut events: Vec<Event> = merged_events(&input.state)
         .into_iter()
         .filter(|ev| {
-            plan.send_after
+            let floor = plan
+                .send_after
                 .get(&ev.device_id)
-                .is_some_and(|&floor| ev.origin_seq > floor)
+                .copied()
+                .unwrap_or_else(|| remote_clock.get(&ev.device_id).copied().unwrap_or(0));
+            ev.origin_seq > floor
         })
         .collect();
     events.sort_by(|a, b| {

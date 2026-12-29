@@ -217,6 +217,7 @@ fn apply_acks(
             "unverified_compacted" => {
                 let ev = state.pending_events.remove(&ack.id);
                 state.restamp_attempts.remove(&ack.id);
+                remove_unconfirmed_synced_copy(state, &ack.id);
                 rejected.push(make_rejected(
                     ack,
                     ev,
@@ -324,7 +325,18 @@ fn handle_rejected_ack(
     }
     let ev = state.pending_events.remove(&ack.id);
     state.restamp_attempts.remove(&ack.id);
+    remove_unconfirmed_synced_copy(state, &ack.id);
     rejected.push(make_rejected(ack, ev, server_time_ms, log_epoch, None));
+}
+
+fn remove_unconfirmed_synced_copy(state: &mut EngineState, event_id: &str) {
+    if state
+        .synced_events
+        .get(event_id)
+        .is_some_and(|ev| ev.seq.is_none())
+    {
+        state.synced_events.remove(event_id);
+    }
 }
 
 fn is_clock_skew_ack(ack: &SyncAck) -> bool {
@@ -369,13 +381,16 @@ fn restamp_skewed_events(
 }
 
 fn max_confirmed_at_ms(state: &EngineState, server_time_ms: i64) -> i64 {
+    // Allow confirmed events inside the server's 5-minute skew window (capped at +4m for headroom)
+    // so restamped edits preserve causal ordering without crossing the admission ceiling.
+    let admission_floor_cap = server_time_ms.saturating_add(240_000);
     let mut max_ms = state
         .snapshot
         .as_ref()
-        .map_or(0, |snap| snap.compacted_at_ms.min(server_time_ms));
+        .map_or(0, |snap| snap.compacted_at_ms.min(admission_floor_cap));
     for ev in state.synced_events.values() {
         if ev.seq.is_some() {
-            max_ms = max_ms.max(ev.at_ms.min(server_time_ms));
+            max_ms = max_ms.max(ev.at_ms.min(admission_floor_cap));
         }
     }
     max_ms
@@ -442,7 +457,7 @@ fn check_fingerprint(
     if response.has_more || state.synced_events.values().any(|ev| ev.seq.is_none()) {
         return Ok(None);
     }
-    if !state.peer_cursors.is_empty() && !response.reset && response.snapshot.is_none() {
+    if !state.peer_cursors.is_empty() && !response.reset {
         return Ok(None);
     }
     let base = state.snapshot.clone().unwrap_or_default();
