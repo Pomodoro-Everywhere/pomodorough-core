@@ -291,6 +291,7 @@ fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.retain_legacy_anchor();
     old.started_version = start.started_version.clone();
     old.legacy_pauses.clear();
+    old.inferred_elapsed_ms = None;
     old.started_at_ms = start.started_at_ms;
     old.started_by_device_id
         .clone_from(&start.started_by_device_id);
@@ -428,8 +429,32 @@ fn merge_replaced_sessions(winner: &mut SnapshotSession, other: &mut SnapshotSes
         }
         winner.replaced_sessions = previous.into_values().collect();
     }
+    let mut edits = std::collections::BTreeSet::new();
+    for previous in &winner.replaced_sessions {
+        edits.extend(
+            previous
+                .task_edits
+                .iter()
+                .filter(|(key, _)| key > &previous.started_version)
+                .cloned(),
+        );
+    }
     let mut end = &winner.started_version;
     for previous in winner.replaced_sessions.iter_mut().rev() {
+        if previous.phase == "focus" {
+            for edit in edits.split_off(&(previous.started_version.clone(), None)) {
+                if &edit.0 < end {
+                    if previous.task_edits.is_empty()
+                        && previous.task_version == previous.started_version
+                    {
+                        previous
+                            .task_edits
+                            .insert((previous.started_version.clone(), previous.task_id.clone()));
+                    }
+                    previous.task_edits.insert(edit);
+                }
+            }
+        }
         truncate_replaced_session(previous, end);
         end = &previous.started_version;
     }
@@ -437,6 +462,7 @@ fn merge_replaced_sessions(winner: &mut SnapshotSession, other: &mut SnapshotSes
 
 // Later controls belong to the next incarnation, regardless of merge order.
 fn truncate_replaced_session(session: &mut SnapshotSession, end: &VersionKey) {
+    super::reducer::restore_natural_completion_if_earlier(session, end.at_ms);
     session.task_edits.retain(|(key, _)| key < end);
     if let Some((version, id)) = session.task_edits.last() {
         session.task_version.clone_from(version);
@@ -481,20 +507,10 @@ fn truncate_replaced_session(session: &mut SnapshotSession, end: &VersionKey) {
 
 fn merge_finish_evidence(winner: &mut SnapshotSession, other: &SnapshotSession) {
     if other.explicitly_finished() && other.last_version > winner.last_version {
-        // A later incomplete finish disproves natural completion. Before the limit,
-        // an undated legacy pause could have happened after the winning finish.
-        if winner.explicitly_finished()
-            && winner.started_version == other.started_version
-            && winner.last_activation_version == winner.started_version
-            && winner.elapsed_at_anchor_ms == winner.elapsed_limit_ms()
-            && other.last_activation_version.is_empty()
-            && other.elapsed_at_anchor_ms < other.elapsed_limit_ms()
-            && other.legacy_pauses.is_empty()
-        {
-            winner.elapsed_at_anchor_ms = other.elapsed_at_anchor_ms;
-            winner.last_activation_version = VersionKey::default();
-        }
         winner.later_finishes.insert(other.last_version.clone());
+    }
+    if winner.explicitly_finished() && winner.started_version == other.started_version {
+        winner.retain_inferred_elapsed(other);
     }
 }
 
@@ -532,7 +548,10 @@ fn merge_observations(
             winner.last_activation_version = max_act;
         }
     } else {
-        if winner.observations.is_empty() && winner.legacy_pauses.is_empty() {
+        if winner.observations.is_empty()
+            && winner.legacy_pauses.is_empty()
+            && winner.inferred_elapsed_ms.is_none()
+        {
             return;
         }
         winner.resolve_finish();

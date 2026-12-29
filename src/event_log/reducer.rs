@@ -727,6 +727,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         replaced_sessions: Vec::new(),
         task_edits: BTreeSet::new(),
         later_finishes: BTreeSet::new(),
+        inferred_elapsed_ms: None,
         started_version: args.version.clone(),
         last_activation_version: args.version.clone(),
         task_version: args.version.clone(),
@@ -845,9 +846,14 @@ fn apply_timer_finish(
             existing.later_finishes.insert(version);
             return EventOutcome::ignored("stale timer finish");
         }
-        existing.replace_later_finish(&version);
+        existing.replace_later_finish();
     }
     existing.retain_legacy_anchor();
+    if existing.displaced_legacy_pause() && version < existing.last_version {
+        existing
+            .last_activation_version
+            .clone_from(&existing.started_version);
+    }
     let invalidates_activation =
         version < existing.last_version || version < effective_activation_version(existing);
     restore_natural_completion_if_earlier(existing, version.at_ms);
@@ -1430,13 +1436,35 @@ pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) 
         }
     }
     for session in state.sessions.values_mut() {
+        reconcile_archived_sessions(session, &boundaries);
         resolve_task_edits(session, &boundaries);
     }
     (state.current_timer_id, state.current_timer_version) =
         super::merge::select_current_timer(&state.sessions, &state.current_cleared_version);
 }
 
-fn restore_natural_completion_if_earlier(session: &mut SnapshotSession, at_ms: i64) {
+fn reconcile_archived_sessions(session: &mut SnapshotSession, boundaries: &[(VersionKey, String)]) {
+    let mut end = &session.started_version;
+    for prior in session.replaced_sessions.iter_mut().rev() {
+        let activation = effective_activation_version(prior);
+        if let Some((key, id)) = boundaries
+            .iter()
+            .filter(|(key, id)| id != &prior.timer_id && key > &activation && key < end)
+            .min_by_key(|(key, _)| key)
+        {
+            restore_natural_completion_if_earlier(prior, key.at_ms);
+            if prior.is_active() {
+                auto_complete_session(prior, key.at_ms);
+                if prior.is_active() {
+                    supersede_session(prior, key, id);
+                }
+            }
+        }
+        end = &prior.started_version;
+    }
+}
+
+pub(super) fn restore_natural_completion_if_earlier(session: &mut SnapshotSession, at_ms: i64) {
     let is_natural_auto = session.status == "completed"
         && session.terminal_event_id.is_none()
         && session.ended_at_ms.is_some_and(|ended| at_ms < ended);

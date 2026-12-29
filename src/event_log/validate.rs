@@ -214,7 +214,11 @@ fn validate_snapshot_session_timing(session: &SnapshotSession) -> Result<(), Cor
         ));
     }
     let limit = session.elapsed_limit_ms();
-    if !(0..=limit).contains(&session.elapsed_at_anchor_ms) {
+    if !(0..=limit).contains(&session.elapsed_at_anchor_ms)
+        || session
+            .inferred_elapsed_ms
+            .is_some_and(|elapsed| !(0..=limit).contains(&elapsed))
+    {
         return Err(CoreError::InvalidInput(
             "invalid snapshot session elapsedAtAnchorMs".into(),
         ));

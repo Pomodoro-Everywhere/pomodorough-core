@@ -277,6 +277,9 @@ pub(crate) struct SnapshotSession {
     // A late restart can put a competing finish into a different session.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) later_finishes: std::collections::BTreeSet<VersionKey>,
+    // A later v1 finish can disprove natural completion, but cannot date a pause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inferred_elapsed_ms: Option<i64>,
     pub(crate) started_version: VersionKey,
     #[serde(default)]
     pub(crate) last_activation_version: VersionKey,
@@ -301,8 +304,27 @@ impl SnapshotSession {
         self.observations.iter().any(|(version, elapsed, _)| {
             self.legacy_cancellations.contains(version) && *elapsed < self.elapsed_limit_ms()
         }) || (self.explicitly_finished()
-            && self.last_activation_version.is_empty()
+            && (self.last_activation_version.is_empty() || self.uses_inferred_elapsed())
             && self.elapsed_at_anchor_ms < self.elapsed_limit_ms())
+    }
+
+    fn uses_inferred_elapsed(&self) -> bool {
+        self.inferred_elapsed_ms.is_some()
+            && self.last_activation_version == self.started_version
+            && self.last_version.at_ms - self.started_at_ms >= self.elapsed_limit_ms()
+    }
+
+    pub(crate) fn retain_inferred_elapsed(&mut self, other: &Self) {
+        let evidence = if other.explicitly_finished()
+            && other.last_activation_version.is_empty()
+            && other.legacy_pauses.is_empty()
+            && other.elapsed_at_anchor_ms < other.elapsed_limit_ms()
+        {
+            Some(other.elapsed_at_anchor_ms)
+        } else {
+            other.inferred_elapsed_ms
+        };
+        self.inferred_elapsed_ms = self.inferred_elapsed_ms.into_iter().chain(evidence).min();
     }
 
     pub(crate) fn retain_legacy_anchor(&mut self) {
@@ -351,11 +373,14 @@ impl SnapshotSession {
         }
     }
 
-    pub(crate) fn replace_later_finish(&mut self, earlier: &VersionKey) {
+    pub(crate) fn replace_later_finish(&mut self) {
         self.later_finishes.insert(self.last_version.clone());
         if self.last_activation_version.is_empty() && self.legacy_pauses.is_empty() {
-            let span = earlier.at_ms.saturating_sub(self.started_at_ms).max(0);
-            self.elapsed_at_anchor_ms = self.elapsed_at_anchor_ms.min(span);
+            if self.elapsed_at_anchor_ms < self.elapsed_limit_ms() {
+                self.inferred_elapsed_ms = Some(self.elapsed_at_anchor_ms);
+            }
+            self.last_activation_version
+                .clone_from(&self.started_version);
         }
     }
 
@@ -380,7 +405,7 @@ impl SnapshotSession {
         self.resolve_finish_at(self.last_version.at_ms);
     }
 
-    pub(crate) fn resolve_finish_at(&mut self, stopped_at_ms: i64) {
+    fn restore_legacy_pause(&mut self) -> bool {
         if !self.legacy_pauses.is_empty() && self.last_activation_version <= self.started_version {
             if let Some((_, elapsed)) = self
                 .legacy_pauses
@@ -394,7 +419,7 @@ impl SnapshotSession {
             {
                 self.elapsed_at_anchor_ms = (*elapsed).min(self.elapsed_limit_ms());
                 self.last_activation_version = VersionKey::default();
-                return;
+                return true;
             }
             if self
                 .legacy_pauses
@@ -404,6 +429,13 @@ impl SnapshotSession {
                 self.last_activation_version
                     .clone_from(&self.started_version);
             }
+        }
+        false
+    }
+
+    pub(crate) fn resolve_finish_at(&mut self, stopped_at_ms: i64) {
+        if self.restore_legacy_pause() {
+            return;
         }
         let (anchor, elapsed, running) = self
             .observations
@@ -429,6 +461,11 @@ impl SnapshotSession {
             .saturating_add(delta)
             .clamp(0, self.elapsed_limit_ms());
         self.last_activation_version = anchor;
+        if self.uses_inferred_elapsed() {
+            self.elapsed_at_anchor_ms = self
+                .elapsed_at_anchor_ms
+                .min(self.inferred_elapsed_ms.unwrap());
+        }
     }
 
     pub(crate) fn elapsed_limit_ms(&self) -> i64 {
