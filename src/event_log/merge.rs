@@ -479,16 +479,32 @@ fn truncate_replaced_session(session: &mut SnapshotSession, end: &VersionKey) {
     }
 }
 
+fn merge_finish_evidence(winner: &mut SnapshotSession, other: &SnapshotSession) {
+    if other.explicitly_finished() && other.last_version > winner.last_version {
+        // A later incomplete finish disproves natural completion. Before the limit,
+        // an undated legacy pause could have happened after the winning finish.
+        if winner.explicitly_finished()
+            && winner.started_version == other.started_version
+            && winner.last_activation_version == winner.started_version
+            && winner.elapsed_at_anchor_ms == winner.elapsed_limit_ms()
+            && other.last_activation_version.is_empty()
+            && other.elapsed_at_anchor_ms < other.elapsed_limit_ms()
+            && other.legacy_pauses.is_empty()
+        {
+            winner.elapsed_at_anchor_ms = other.elapsed_at_anchor_ms;
+            winner.last_activation_version = VersionKey::default();
+        }
+        winner.later_finishes.insert(other.last_version.clone());
+    }
+}
+
 fn merge_observations(
     winner: &mut SnapshotSession,
     mut other: SnapshotSession,
     max_act: VersionKey,
 ) {
     merge_replaced_sessions(winner, &mut other);
-    // A later finish without an activation key cannot date its pause relative to this finish.
-    if other.explicitly_finished() && other.last_version > winner.last_version {
-        winner.later_finishes.insert(other.last_version.clone());
-    }
+    merge_finish_evidence(winner, &other);
     winner.later_finishes.extend(other.later_finishes);
     winner.prior_starts.extend(other.prior_starts);
     winner.prior_limits.extend(other.prior_limits);
