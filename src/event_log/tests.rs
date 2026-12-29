@@ -767,6 +767,48 @@ fn conditional_z(id: &str, at: i64, parent: &str) -> Value {
 }
 
 #[test]
+fn late_control_outcome_before_compacted_restart_matches_replay() {
+    let now = BASE_MS + 150000;
+    let events = [
+        focus_start("x", 0),
+        conditional_z("z", 60000, "x"),
+        on_z(control("pause", 80000, 20000)),
+        on_z(focus_start("restart", 90000)),
+    ];
+    let (base, retained) = compact_with_retained(None, &events, 4, now);
+    for kind in ["finish", "pause"] {
+        let mut late = on_z(control(kind, 75000, 15000));
+        late["id"] = json!("late");
+        late["deviceId"] = json!("offline");
+        let tail = [late];
+        let expected = reduce(None, &[&events[..], &tail].concat(), now);
+        let actual = reduce(Some(&base), &[&retained[..], &tail].concat(), now);
+        assert_eq!(expected["outcomes"]["late"]["status"], "applied");
+        assert_eq!(actual["outcomes"]["late"], expected["outcomes"]["late"]);
+    }
+}
+
+#[test]
+fn late_control_outcome_before_recovered_resume_matches_replay() {
+    let now = BASE_MS + 150000;
+    let mut events = [
+        focus_start("x", 0),
+        legacy_z("z", 60000),
+        on_z(control("resume", 80000, 20000)),
+    ];
+    let old = legacy_checkpoint(&events, true);
+    events[1] = conditional_z("z", 60000, "x");
+    let joined = merge_snaps(&old, &compact(None, &events[..2], 2, now));
+    for kind in ["pause", "cancel"] {
+        let tail = [on_z(control(kind, 75000, 15000))];
+        let expected = reduce(None, &[&events[..], &tail].concat(), now);
+        let actual = reduce(Some(&joined), &tail, now);
+        assert_eq!(expected["outcomes"][kind]["status"], "applied");
+        assert_eq!(actual["outcomes"][kind], expected["outcomes"][kind]);
+    }
+}
+
+#[test]
 fn recovered_finish_precedes_earlier_dependency() {
     let now = BASE_MS + 150000;
     let x = focus_start("x", 20000);
