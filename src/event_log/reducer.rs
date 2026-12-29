@@ -858,7 +858,21 @@ fn apply_timer_finish(
         version < existing.last_version || version < effective_activation_version(existing);
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
-    let target = state.sessions.get_mut(&timer_id).expect("checked");
+    finish_session(
+        state.sessions.get_mut(&timer_id).expect("checked"),
+        &version,
+    );
+    if state.current_timer_id.as_deref() == Some(&timer_id) {
+        state.current_timer_version = version.clone();
+    }
+    maybe_promote_current(state, &timer_id, &version);
+    if invalidates_activation {
+        reconcile_late_overlapping_sessions(state);
+    }
+    EventOutcome::applied()
+}
+
+fn finish_session(target: &mut SnapshotSession, version: &VersionKey) {
     target.superseded_by_timer_id = None;
     target.status = "completed".to_owned();
     target.anchor_at_ms = version.at_ms;
@@ -869,14 +883,6 @@ fn apply_timer_finish(
     target.last_intent_type = Some("finish".to_owned());
     target.last_version = version.clone();
     target.resolve_finish();
-    if state.current_timer_id.as_deref() == Some(&timer_id) {
-        state.current_timer_version = version.clone();
-    }
-    maybe_promote_current(state, &timer_id, &version);
-    if invalidates_activation {
-        reconcile_late_overlapping_sessions(state);
-    }
-    EventOutcome::applied()
 }
 
 fn apply_timer_cancel(
@@ -1446,6 +1452,7 @@ pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) 
 fn reconcile_archived_sessions(session: &mut SnapshotSession, boundaries: &[(VersionKey, String)]) {
     let mut end = &session.started_version;
     for prior in session.replaced_sessions.iter_mut().rev() {
+        restore_archived_pause(prior, boundaries);
         let activation = effective_activation_version(prior);
         if let Some((key, id)) = boundaries
             .iter()
@@ -1461,6 +1468,24 @@ fn reconcile_archived_sessions(session: &mut SnapshotSession, boundaries: &[(Ver
             }
         }
         end = &prior.started_version;
+    }
+}
+
+// A later finish may have hidden the only surviving v1 pause before it was
+// reassigned to a restart. Recover the displacement from its original event.
+fn restore_archived_pause(prior: &mut SnapshotSession, boundaries: &[(VersionKey, String)]) {
+    if prior.status != "running" || !prior.observations.is_empty() {
+        return;
+    }
+    let Some((version, elapsed)) = prior.legacy_pauses.last().cloned() else {
+        return;
+    };
+    if let Some((_, id)) = boundaries.iter().find(|(key, _)| key == &version) {
+        prior.status = "paused".into();
+        prior.last_intent_type = Some("pause".into());
+        prior.last_activation_version = VersionKey::default();
+        prior.elapsed_at_anchor_ms = elapsed;
+        supersede_session(prior, &version, id);
     }
 }
 
