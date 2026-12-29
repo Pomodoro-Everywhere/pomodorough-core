@@ -2191,6 +2191,46 @@ fn legacy_checkpoint(events: &[Value], activation: bool) -> Value {
     base
 }
 
+fn competing_legacy_bounds() -> (Value, Value, Value) {
+    let legacy = |elapsed, end| {
+        let mut pause = control("pause", elapsed, elapsed);
+        let mut finish = control("finish", end, 0);
+        for event in [&mut pause, &mut finish] {
+            let id = format!("{}-{end}", event["id"].as_str().unwrap());
+            event["id"] = json!(id);
+            event["deviceId"] = json!(id);
+        }
+        legacy_checkpoint(&[focus_start("x", 0), pause, finish], false)
+    };
+    let a = legacy(10000, 70000);
+    let b = legacy(5000, 80000);
+    let ab = merge_snaps(&a, &b);
+    assert_eq!(ab["sessions"]["x"]["elapsedAtAnchorMs"], 10000);
+    assert_eq!(ab["sessions"]["x"]["inferredElapsedMs"], 5000);
+    (a, b, control("finish", 65000, 0))
+}
+
+#[test]
+fn tighter_inferred_bound_survives_import() {
+    let (a, b, finish) = competing_legacy_bounds();
+    let c = compact(None, &[focus_start("x", 0), finish], 2, BASE_MS + 85000);
+    let joined = merge_snaps(&merge_snaps(&a, &b), &c);
+    assert_eq!(joined["sessions"]["x"]["elapsedAtAnchorMs"], 5000);
+    assert_eq!(joined, merge_snaps(&merge_snaps(&a, &c), &b));
+    assert_eq!(
+        reduce(Some(&joined), &[], BASE_MS + 85000)["history"][0]["elapsedMs"],
+        5000
+    );
+}
+
+#[test]
+fn tighter_inferred_bound_survives_offline_finish() {
+    let (a, b, finish) = competing_legacy_bounds();
+    let ab = merge_snaps(&a, &b);
+    let replay = reduce(Some(&ab), &[finish], BASE_MS + 85000);
+    assert_eq!(replay["history"][0]["elapsedMs"], 5000);
+}
+
 #[test]
 fn equal_displacements_keep_both_activation_anchors() {
     let start = focus_start("x", 0);
