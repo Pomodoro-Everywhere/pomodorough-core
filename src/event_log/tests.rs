@@ -2232,6 +2232,97 @@ fn tighter_inferred_bound_survives_offline_finish() {
 }
 
 #[test]
+fn displaced_pause_keeps_inferred_bound() {
+    let (a, _, finish) = competing_legacy_bounds();
+    let start = focus_start("x", 0);
+    let c = compact(None, &[start.clone(), finish], 2, BASE_MS + 95000);
+    for at in [90000, 68000] {
+        let p = legacy_checkpoint(
+            &[
+                start.clone(),
+                control("pause", 20000, 20000),
+                focus_start("y", at),
+            ],
+            false,
+        );
+        let joined = merge_snaps(&merge_snaps(&a, &p), &c);
+        assert_eq!(joined["sessions"]["x"]["elapsedAtAnchorMs"], 10000);
+        assert_eq!(joined, merge_snaps(&merge_snaps(&a, &c), &p));
+    }
+}
+
+#[test]
+fn offline_finish_before_displacement_respects_wall_time() {
+    let start = focus_start("x", 0);
+    let p = legacy_checkpoint(
+        &[
+            start.clone(),
+            control("pause", 20000, 20000),
+            focus_start("y", 50000),
+        ],
+        false,
+    );
+    let f = compact(
+        None,
+        &[start, control("finish", 70000, 0)],
+        2,
+        BASE_MS + 85000,
+    );
+    let (_, _, mut earlier) = competing_legacy_bounds();
+    earlier["atMs"] = json!(BASE_MS + 5000);
+    earlier["id"] = json!("offline");
+    earlier["deviceId"] = json!("offline");
+    let result = reduce(Some(&merge_snaps(&f, &p)), &[earlier], BASE_MS + 85000);
+    assert_eq!(result["history"][0]["elapsedMs"], 5000);
+}
+
+#[test]
+fn inferred_bound_blocks_premature_break_after_restart() {
+    let (a, _, finish) = competing_legacy_bounds();
+    let start = focus_start("x", 0);
+    let now = BASE_MS + 85000;
+    let next = compact(None, &[restart("second", 64000, 60000)], 1, now);
+    let tail = [conditional_z("z", 63000, "x")];
+    let legacy = legacy_checkpoint(&[start.clone(), finish.clone()], false);
+    let modern = compact(
+        None,
+        &[start, control("pause", 64200, 5000), finish],
+        3,
+        now,
+    );
+    for peer in [&legacy, &modern] {
+        let first = merge_snaps(&merge_snaps(&a, peer), &next);
+        let second = merge_snaps(&merge_snaps(&a, &next), peer);
+        assert_eq!(
+            reduce(Some(&first), &tail, now)["outcomes"]["z"],
+            reduce(Some(&second), &tail, now)["outcomes"]["z"]
+        );
+    }
+    assert_eq!(
+        merge_snaps(&a, &legacy)["sessions"]["x"]["elapsedAtAnchorMs"],
+        10000
+    );
+}
+
+#[test]
+fn rejected_restart_restores_undated_finish_bound() {
+    let (a, _, _) = competing_legacy_bounds();
+    let parent = legacy_z("parent", 0);
+    let mut second = restart("second", 62000, 60000);
+    second["action"]["phase"] = json!("short_break");
+    let b = legacy_checkpoint(&[parent.clone(), second.clone()], false);
+    second["action"]["afterTimerId"] = json!("z");
+    let now = BASE_MS + 85000;
+    let c = compact(None, &[parent, second], 2, now);
+    let tail = [on_z(control("pause", 10000, 10000))];
+    let left = merge_snaps(&merge_snaps(&a, &b), &c);
+    let right = merge_snaps(&a, &merge_snaps(&b, &c));
+    let history = |base: &Value| reduce(Some(base), &tail, now)["history"].clone();
+    assert_eq!(history(&left), history(&right));
+    assert_eq!(history(&left)[0]["elapsedMs"], 10000);
+}
+
+#[test]
 fn equal_displacements_keep_both_activation_anchors() {
     let start = focus_start("x", 0);
     let displaced = focus_start("y", 5000);
