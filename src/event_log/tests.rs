@@ -121,6 +121,36 @@ fn task_focus_has_one_outcome_and_matches_replay_after_restart() {
 }
 
 #[test]
+fn incomplete_origin_cannot_claim_a_comparable_fingerprint() {
+    let action = json!({"type":"pref.autoStart","enabled":true});
+    let first = ev("first", "origin", 1, BASE_MS, action.clone());
+    let next = ev("next", "origin", 2, BASE_MS + 1, action.clone());
+    let third = ev("third", "origin", 3, BASE_MS + 2, action);
+    let compare = |snapshot: Option<&Value>, events: Value| {
+        let mut input = json!({"events":events,"nowMs":BASE_MS+3,"includeFingerprint":true});
+        if let Some(snapshot) = snapshot {
+            input["snapshot"] = snapshot.clone();
+        }
+        let raw = dispatch_json("eventLog.reduce.v1", &input.to_string()).unwrap();
+        serde_json::from_str::<Value>(&raw).unwrap()
+    };
+    let gap = compare(None, json!([next]));
+    assert!(gap.get("fingerprint").is_none());
+    assert_eq!(gap["vectorClock"], json!({}));
+    assert_eq!(gap["autoStartBreaks"], true);
+    let repaired = compare(None, json!([next, first, next]));
+    assert!(repaired["fingerprint"].is_string());
+    assert_eq!(repaired["vectorClock"]["origin"], 2);
+    let snapshot = compact(None, std::slice::from_ref(&first), 1, BASE_MS + 3);
+    let post_snap_gap = compare(Some(&snapshot), json!([third]));
+    assert!(post_snap_gap.get("fingerprint").is_none());
+    assert_eq!(post_snap_gap["vectorClock"], json!({"origin": 1}));
+    let post_snap_repaired = compare(Some(&snapshot), json!([third, next]));
+    assert!(post_snap_repaired["fingerprint"].is_string());
+    assert_eq!(post_snap_repaired["vectorClock"], json!({"origin": 3}));
+}
+
+#[test]
 fn fingerprint_survives_clock_skew_compaction_and_duplicate_delivery() {
     let start = ev(
         "start",

@@ -29,7 +29,8 @@ pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
         None => EventLogSnapshot::default(),
     };
     let events = validate::validate_and_dedup_events(input.events)?;
-    let fingerprint = if input.include_fingerprint {
+    let (_, complete) = contiguous_clock(&base.vector_clock, &events);
+    let fingerprint = if input.include_fingerprint && complete {
         Some(projection_fingerprint(&base, &events)?)
     } else {
         None
@@ -38,6 +39,38 @@ pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
     let mut output = project::project_reduced(reduced)?;
     output.fingerprint = fingerprint;
     Ok(serde_json::to_string(&output)?)
+}
+
+pub(crate) fn contiguous_clock(base: &VectorClock, events: &[Event]) -> (VectorClock, bool) {
+    let mut by_device: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
+    for event in events {
+        by_device
+            .entry(event.device_id.as_str())
+            .or_default()
+            .push(event.origin_seq);
+    }
+    let mut clock = base.clone();
+    let mut complete = true;
+    for (device_id, mut seqs) in by_device {
+        seqs.sort_unstable();
+        seqs.dedup();
+        let mut head = clock.get(device_id).copied().unwrap_or(0);
+        for seq in seqs {
+            if seq <= head {
+                continue;
+            }
+            if seq == head + 1 {
+                head = seq;
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        if head > 0 {
+            clock.insert(device_id.to_owned(), head);
+        }
+    }
+    (clock, complete)
 }
 
 fn projection_fingerprint(base: &EventLogSnapshot, events: &[Event]) -> Result<String, CoreError> {

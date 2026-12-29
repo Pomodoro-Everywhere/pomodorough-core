@@ -26,8 +26,8 @@ pub(super) fn apply_with_dependencies(
     let mut paused = BTreeMap::new();
     let mut materialized = take_legacy_children(&mut state, &pending, &mut paused);
     let mut controls = recovered_controls(&materialized, &pending);
+    let (vector_clock, _) = super::contiguous_clock(&state.vector_clock, &events);
     let events = ordered_events(events, pending);
-    let mut vector_clock = state.vector_clock.clone();
     let mut max_at_ms = state.compacted_at_ms;
     let mut outcomes = BTreeMap::new();
 
@@ -41,7 +41,6 @@ pub(super) fn apply_with_dependencies(
             outcomes.insert(event.id, outcome);
             continue;
         }
-        advance_clock(&mut vector_clock, &event.device_id, event.origin_seq);
         max_at_ms = max_at_ms.max(event.at_ms);
         let legacy = materialized.remove(&event.id);
         let outcome = apply_single(&mut state, event);
@@ -413,13 +412,6 @@ pub(crate) fn is_unresolved_dependency(outcome: Option<&EventOutcome>) -> bool {
                 | "source timer did not complete"
         )
     )
-}
-
-fn advance_clock(clock: &mut VectorClock, device_id: &str, origin_seq: i64) {
-    let entry = clock.entry(device_id.to_owned()).or_insert(0);
-    if origin_seq > *entry {
-        *entry = origin_seq;
-    }
 }
 
 fn apply_single(state: &mut EventLogSnapshot, event: Event) -> (String, EventOutcome) {
