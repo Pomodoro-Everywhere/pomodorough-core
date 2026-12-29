@@ -760,6 +760,121 @@ fn clear_survives_rejected_break() {
     }
 }
 
+fn conditional_z(id: &str, at: i64, parent: &str) -> Value {
+    let mut event = legacy_z(id, at);
+    event["action"]["afterTimerId"] = json!(parent);
+    event
+}
+
+#[test]
+fn recovered_finish_precedes_earlier_dependency() {
+    let now = BASE_MS + 150000;
+    let x = focus_start("x", 20000);
+    let old = legacy_checkpoint(&[x.clone(), legacy_z("again", 80000)], true);
+    let finish = on_z(control("finish", 10000, 0));
+    let base = compact(Some(&old), std::slice::from_ref(&finish), 3, now);
+    let current = [x, conditional_z("again", 80000, "x")];
+    let separated = merge_snaps(&base, &compact(None, &current, 2, now));
+    let start = [focus_start("z", 0)];
+    let joined = merge_snaps(&separated, &compact(None, &start, 1, now));
+    let mut b = conditional_z("b", 15000, "z");
+    b["action"]["timerId"] = json!("b");
+    let tail = [b];
+    let all = [&start[..], &[finish], &tail, &current].concat();
+    assert_eq!(
+        reduce(Some(&joined), &tail, now)["history"],
+        reduce(None, &all, now)["history"]
+    );
+}
+
+#[test]
+fn rejected_break_does_not_erase_controls_across_restart() {
+    let now = BASE_MS + 200000;
+    let x = focus_start("x", 20000);
+    let old = legacy_checkpoint(&[x.clone(), legacy_z("again", 80000)], true);
+    let controls = [
+        focus_start("y", 5000),
+        on_z(control("finish", 10000, 0)),
+        on_z(control("clear", 110000, 0)),
+    ];
+    let base = compact(Some(&old), &controls, 5, now);
+    let current = [x, conditional_z("again", 80000, "x")];
+    let separated = merge_snaps(&base, &compact(None, &current, 2, now));
+    let peer = [focus_start("z", 0), on_z(focus_start("third", 100000))];
+    let joined = merge_snaps(&separated, &compact(None, &peer, 2, now));
+    let tail = [control("pause", 30000, 10000)];
+    let all = [&peer[..], &controls, &current, &tail].concat();
+    let expected = reduce(None, &all, now);
+    let actual = reduce(Some(&joined), &tail, now);
+    assert_eq!(actual["history"], expected["history"]);
+    assert_eq!(actual["canonicalTimer"], expected["canonicalTimer"]);
+}
+
+#[test]
+fn rejected_break_returns_finish_to_surviving_start() {
+    let now = BASE_MS + 280000;
+    let peer = [
+        focus_start("z", 60000),
+        focus_start("w", 145000),
+        on_z(control("finish", 150000, 0)),
+        on_z(focus_start("third", 200000)),
+    ];
+    let current = [focus_start("x", 80000), conditional_z("again", 140000, "x")];
+    let joined = merge_snaps(
+        &compact(None, &peer, 4, now),
+        &compact(None, &current, 2, now),
+    );
+    let tail = [control("pause", 90000, 10000)];
+    let all = [&peer[..], &current, &tail].concat();
+    assert_eq!(
+        reduce(Some(&joined), &tail, now)["history"],
+        reduce(None, &all, now)["history"]
+    );
+}
+
+#[test]
+fn rejected_legacy_break_returns_post_start_finish() {
+    let now = BASE_MS + 150000;
+    let old = legacy_checkpoint(&[focus_start("x", 0), legacy_z("again", 60000)], true);
+    let prior = [
+        focus_start("z", 10000),
+        focus_start("y", 15000),
+        on_z(control("finish", 70000, 0)),
+    ];
+    let base = compact(Some(&old), &prior, 5, now);
+    let current = [focus_start("x", 0), conditional_z("again", 60000, "x")];
+    let joined = merge_snaps(&base, &compact(None, &current, 2, now));
+    let tail = [control("pause", 5000, 5000)];
+    let all = [&prior[..], &current, &tail].concat();
+    assert_eq!(
+        reduce(Some(&joined), &tail, now)["history"],
+        reduce(None, &all, now)["history"]
+    );
+}
+
+#[test]
+fn displaced_legacy_pause_blocks_break_after_later_control() {
+    let now = BASE_MS + 150000;
+    let prior = [
+        focus_start("x", 0),
+        control("pause", 10000, 10000),
+        focus_start("y", 70000),
+    ];
+    let old = legacy_checkpoint(&prior, false);
+    for next in [
+        control("resume", 80000, 10000),
+        restart("second", 100000, 60000),
+    ] {
+        let base = compact(Some(&old), std::slice::from_ref(&next), 4, now);
+        let tail = [conditional_z("z", 65000, "x")];
+        let all = [&prior[..], &[next], &tail].concat();
+        assert_eq!(
+            reduce(Some(&base), &tail, now)["history"],
+            reduce(None, &all, now)["history"]
+        );
+    }
+}
+
 fn check_break_interval(kind: &str, restart: bool) {
     let now = BASE_MS + 280000;
     let mut events = vec![
