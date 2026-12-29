@@ -689,7 +689,11 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
     }
 }
 
-fn prior_control_outcome(session: &SnapshotSession, key: &VersionKey, stale: &str) -> EventOutcome {
+fn prior_control_outcome(
+    session: &SnapshotSession,
+    key: &VersionKey,
+    stale: &'static str,
+) -> EventOutcome {
     let start = session.prior_starts.range(..key).next_back();
     if key >= &session.started_version || start.is_none() {
         return EventOutcome::ignored(stale);
@@ -707,7 +711,7 @@ fn prior_control_outcome(session: &SnapshotSession, key: &VersionKey, stale: &st
 fn later_control_outcome(
     session: &mut SnapshotSession,
     key: &VersionKey,
-    stale: &str,
+    stale: &'static str,
 ) -> Option<EventOutcome> {
     if session.status == "superseded" && key > &effective_activation_version(session) {
         restore_displaced(session);
