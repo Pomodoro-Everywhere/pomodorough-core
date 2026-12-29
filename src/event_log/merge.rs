@@ -224,7 +224,10 @@ fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.prior_starts.insert(old.started_version.clone());
     old.prior_limits
         .insert((old.started_version.clone(), old.elapsed_limit_ms()));
-    if !old.legacy_pauses.is_empty() || old.incomplete_legacy_terminal() {
+    if !old.legacy_pauses.is_empty()
+        || old.inferred_elapsed_ms.is_some()
+        || old.incomplete_legacy_terminal()
+    {
         old.prior_paused_starts.insert(old.started_version.clone());
     }
     // Legacy finished sessions retain the activation key without its observation.
@@ -510,6 +513,9 @@ fn merge_finish_evidence(winner: &mut SnapshotSession, other: &SnapshotSession) 
         winner.later_finishes.insert(other.last_version.clone());
     }
     if winner.explicitly_finished() && winner.started_version == other.started_version {
+        if !other.legacy_pauses.is_empty() {
+            winner.inferred_elapsed_ms = winner.legacy_elapsed_bound();
+        }
         winner.retain_inferred_elapsed(other);
     }
 }

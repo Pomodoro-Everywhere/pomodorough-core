@@ -314,7 +314,7 @@ impl SnapshotSession {
             && self.last_version.at_ms - self.started_at_ms >= self.elapsed_limit_ms()
     }
 
-    fn legacy_elapsed_bound(&self) -> Option<i64> {
+    pub(super) fn legacy_elapsed_bound(&self) -> Option<i64> {
         let anchor = (self.explicitly_finished()
             && self.last_activation_version.is_empty()
             && self.legacy_pauses.is_empty()
@@ -379,7 +379,7 @@ impl SnapshotSession {
 
     pub(crate) fn replace_later_finish(&mut self) {
         self.later_finishes.insert(self.last_version.clone());
-        if self.last_activation_version.is_empty() && self.legacy_pauses.is_empty() {
+        if self.last_activation_version.is_empty() {
             self.inferred_elapsed_ms = self.legacy_elapsed_bound();
             self.last_activation_version
                 .clone_from(&self.started_version);
@@ -452,6 +452,13 @@ impl SnapshotSession {
                 && self.last_activation_version < self.last_version)
         {
             self.elapsed_at_anchor_ms = self.elapsed_at_anchor_ms.min(self.elapsed_limit_ms());
+            if self.last_activation_version.is_empty()
+                && self.elapsed_at_anchor_ms == self.elapsed_limit_ms()
+            {
+                self.elapsed_at_anchor_ms = self
+                    .inferred_elapsed_ms
+                    .unwrap_or(self.elapsed_at_anchor_ms);
+            }
             return;
         }
         let delta = if running {
