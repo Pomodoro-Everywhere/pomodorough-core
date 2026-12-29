@@ -637,13 +637,9 @@ fn remember_earlier_start(existing: &mut SnapshotSession, args: StartArgs) {
         .prior_limits
         .insert((args.version.clone(), late.elapsed_limit_ms()));
     existing.prior_starts.insert(args.version);
-    if existing.phase != "focus" {
-        let earlier = &mut existing.replaced_sessions;
-        if let Err(index) =
-            earlier.binary_search_by(|s| s.started_version.cmp(&late.started_version))
-        {
-            earlier.insert(index, late);
-        }
+    let earlier = &mut existing.replaced_sessions;
+    if let Err(index) = earlier.binary_search_by(|s| s.started_version.cmp(&late.started_version)) {
+        earlier.insert(index, late);
     }
 }
 
@@ -923,6 +919,7 @@ fn apply_timer_clear(
     timer_id: String,
 ) -> EventOutcome {
     auto_complete_all(state, version.at_ms);
+    let boundaries = interruption_boundaries(state);
     let Some(target) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer cannot be cleared");
     };
@@ -951,8 +948,7 @@ fn apply_timer_retarget(
         .task_edits
         .insert((effective_task_version(target), target.task_id.clone()));
     target.task_edits.insert((version.clone(), task_id.clone()));
-    let was_active_at_edit = target.is_active() || before_terminal(target, &version);
-    if !was_active_at_edit {
+    if !active_at_edit(target, &version, &boundaries) {
         return EventOutcome::ignored("timer is not the active focus timer");
     }
     let current_attr_ver = effective_task_version(target);
@@ -1353,26 +1349,31 @@ fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, 
     }
     session.retain_legacy_anchor();
     let chosen = session.task_edits.iter().rev().find(|(key, _)| {
-        if key == &session.started_version {
-            return true;
-        }
-        if session.phase != "focus"
-            || key < &session.started_version
-            || (session.ended_at_ms.is_some() && !before_terminal(session, key))
-            || completed_before_edit(session, key)
-        {
-            return false;
-        }
-        boundaries
-            .iter()
-            .filter(|(v, _)| v < key)
-            .max_by_key(|(v, _)| v)
-            .is_some_and(|(v, id)| id == &session.timer_id && !session.cancellations.contains(v))
+        key == &session.started_version || active_at_edit(session, key, boundaries)
     });
     if let Some((version, id)) = chosen {
         session.task_version.clone_from(version);
         session.task_id.clone_from(id);
     }
+}
+
+fn active_at_edit(
+    session: &SnapshotSession,
+    key: &VersionKey,
+    boundaries: &[(VersionKey, String)],
+) -> bool {
+    if session.phase != "focus"
+        || key < &session.started_version
+        || (session.ended_at_ms.is_some() && !before_terminal(session, key))
+        || completed_before_edit(session, key)
+    {
+        return false;
+    }
+    boundaries
+        .iter()
+        .filter(|(v, _)| v < key)
+        .max_by_key(|(v, _)| v)
+        .is_some_and(|(v, id)| id == &session.timer_id && !session.cancellations.contains(v))
 }
 
 pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {

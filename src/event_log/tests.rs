@@ -923,18 +923,7 @@ fn check_nested_break(conditional: bool) {
         on_z(control("pause", 70000, 10000)),
         focus_start("y", 125000),
     ];
-    let mut old = compact(None, &prior, 4, now);
-    old["version"] = json!(1);
-    for session in old["sessions"].as_object_mut().unwrap().values_mut() {
-        for field in [
-            "observations",
-            "cancellations",
-            "taskEdits",
-            "lastActivationVersion",
-        ] {
-            session.as_object_mut().unwrap().remove(field);
-        }
-    }
+    let old = nested_legacy_checkpoint(&prior, now);
     prior[1] = conditional_z("again", 60000, "x");
     let mut next = [on_z(focus_start(
         "third",
@@ -969,6 +958,22 @@ fn check_nested_break(conditional: bool) {
         assert_eq!(actual["outcomes"]["b"], expected["outcomes"]["b"]);
         assert_eq!(actual["history"], expected["history"]);
     }
+}
+
+fn nested_legacy_checkpoint(prior: &[Value], now: i64) -> Value {
+    let mut old = compact(None, prior, 4, now);
+    old["version"] = json!(1);
+    for session in old["sessions"].as_object_mut().unwrap().values_mut() {
+        for field in [
+            "observations",
+            "cancellations",
+            "taskEdits",
+            "lastActivationVersion",
+        ] {
+            session.as_object_mut().unwrap().remove(field);
+        }
+    }
+    old
 }
 
 #[test]
@@ -2951,6 +2956,7 @@ fn reused_timer_id_does_not_inherit_old_observations() {
     let new = compact(None, &[restart], 1, now);
     let joined = merge_snaps(&old, &new);
     let mut expected = new["sessions"].clone();
+    expected["focus"]["replacedSessions"] = json!([old["sessions"]["focus"]]);
     expected["focus"]["priorStarts"] = json!([old["sessions"]["focus"]["startedVersion"]]);
     expected["focus"]["priorLimits"] = json!([[
         old["sessions"]["focus"]["startedVersion"],

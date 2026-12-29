@@ -298,14 +298,11 @@ impl SnapshotSession {
     }
 
     pub(crate) fn incomplete_legacy_terminal(&self) -> bool {
-        self.observations
-            .first()
-            .is_some_and(|(version, elapsed, _)| {
-                self.legacy_cancellations.contains(version) && *elapsed < self.elapsed_limit_ms()
-            })
-            || (self.explicitly_finished()
-                && self.last_activation_version.is_empty()
-                && self.elapsed_at_anchor_ms < self.elapsed_limit_ms())
+        self.observations.iter().any(|(version, elapsed, _)| {
+            self.legacy_cancellations.contains(version) && *elapsed < self.elapsed_limit_ms()
+        }) || (self.explicitly_finished()
+            && self.last_activation_version.is_empty()
+            && self.elapsed_at_anchor_ms < self.elapsed_limit_ms())
     }
 
     pub(crate) fn retain_legacy_anchor(&mut self) {

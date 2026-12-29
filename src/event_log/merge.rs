@@ -261,24 +261,22 @@ fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
     }
 }
 
-fn retain_replaced_session(old: &mut SnapshotSession, start: &SnapshotSession) {
-    if start.phase != "focus" {
-        let mut earlier = std::mem::take(&mut old.replaced_sessions);
-        let mut previous = old.clone();
-        previous.prior_starts.clear();
-        previous.prior_limits.clear();
-        previous.prior_paused_starts.clear();
-        previous.prior_controls.clear();
-        previous.prior_finishes.clear();
-        previous.prior_resumes.clear();
-        previous.prior_stops.clear();
-        earlier.push(previous);
-        old.replaced_sessions = earlier;
-    }
+fn retain_replaced_session(old: &mut SnapshotSession) {
+    let mut earlier = std::mem::take(&mut old.replaced_sessions);
+    let mut previous = old.clone();
+    previous.prior_starts.clear();
+    previous.prior_limits.clear();
+    previous.prior_paused_starts.clear();
+    previous.prior_controls.clear();
+    previous.prior_finishes.clear();
+    previous.prior_resumes.clear();
+    previous.prior_stops.clear();
+    earlier.push(previous);
+    old.replaced_sessions = earlier;
 }
 
 fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
-    retain_replaced_session(old, start);
+    retain_replaced_session(old);
     preserve_interruptions(old, start);
     // Retargets apply only to focus sessions, even when ordered after the restart.
     if start.phase != "focus" || old.task_version.is_empty() {
@@ -413,10 +411,6 @@ fn preserve_displaced_pause(
 }
 
 fn merge_replaced_sessions(winner: &mut SnapshotSession, other: &mut SnapshotSession) {
-    if winner.phase == "focus" {
-        winner.replaced_sessions.clear();
-        return;
-    }
     if !other.replaced_sessions.is_empty() {
         let mut previous = BTreeMap::new();
         for session in winner
@@ -442,6 +436,16 @@ fn merge_observations(
 ) {
     merge_replaced_sessions(winner, &mut other);
     if other.explicitly_finished() && other.last_version > winner.last_version {
+        if winner.explicitly_finished()
+            && other.started_version == winner.started_version
+            && other.last_activation_version.is_empty()
+            && other.legacy_pauses.is_empty()
+            && winner.last_activation_version == winner.started_version
+        {
+            other.replace_later_finish(&winner.last_version);
+            winner.elapsed_at_anchor_ms = other.elapsed_at_anchor_ms;
+            winner.last_activation_version = VersionKey::default();
+        }
         winner.later_finishes.insert(other.last_version.clone());
     }
     winner.later_finishes.extend(other.later_finishes);
