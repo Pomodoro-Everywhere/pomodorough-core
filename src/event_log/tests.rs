@@ -2313,13 +2313,22 @@ fn rejected_restart_restores_undated_finish_bound() {
     let b = legacy_checkpoint(&[parent.clone(), second.clone()], false);
     second["action"]["afterTimerId"] = json!("z");
     let now = BASE_MS + 85000;
-    let c = compact(None, &[parent, second], 2, now);
+    let c = compact(None, &[parent.clone(), second], 2, now);
     let tail = [on_z(control("pause", 10000, 10000))];
-    let left = merge_snaps(&merge_snaps(&a, &b), &c);
-    let right = merge_snaps(&a, &merge_snaps(&b, &c));
-    let history = |base: &Value| reduce(Some(base), &tail, now)["history"].clone();
-    assert_eq!(history(&left), history(&right));
-    assert_eq!(history(&left)[0]["elapsedMs"], 10000);
+    let paused = compact(None, &[parent, tail[0].clone()], 2, now);
+    let mut saved = a.clone();
+    saved["sessions"]["z"] = paused["sessions"]["z"].clone();
+    saved["vectorClock"]
+        .as_object_mut()
+        .unwrap()
+        .extend(paused["vectorClock"].as_object().unwrap().clone());
+    for (base, pending) in [(&a, tail.as_slice()), (&saved, &[][..])] {
+        let left = merge_snaps(&merge_snaps(base, &b), &c);
+        let right = merge_snaps(base, &merge_snaps(&b, &c));
+        let history = |base: &Value| reduce(Some(base), pending, now)["history"].clone();
+        assert_eq!(history(&left), history(&right));
+        assert_eq!(history(&left)[0]["elapsedMs"], 10000);
+    }
 }
 
 #[test]
