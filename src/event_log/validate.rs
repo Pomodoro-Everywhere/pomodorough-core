@@ -21,7 +21,7 @@ pub(crate) fn validate_timestamp_ms(ms: i64, field: &str) -> Result<(), CoreErro
 }
 
 pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreError> {
-    if snapshot.version != SNAPSHOT_VERSION {
+    if !matches!(snapshot.version, 1 | SNAPSHOT_VERSION) {
         return Err(CoreError::InvalidInput(
             "unsupported event log snapshot version".into(),
         ));
@@ -34,12 +34,40 @@ pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreE
         ));
     }
     validate_vector_clock(&snapshot.vector_clock)?;
+    for (id, event) in &snapshot.dependent_events {
+        validate_event(event)?;
+        if id != &event.id
+            || super::dependent_timer(&event.action).is_none()
+            || event.origin_seq
+                > snapshot
+                    .vector_clock
+                    .get(&event.device_id)
+                    .copied()
+                    .unwrap_or(0)
+        {
+            return Err(CoreError::InvalidInput("invalid dependent event".into()));
+        }
+    }
+    for (id, session) in &snapshot.recovered_children {
+        let valid = snapshot.dependent_events.get(id).is_some_and(|event| {
+            matches!(&event.action, EventAction::TimerStart { timer_id, after_timer_id: Some(_), .. }
+                if timer_id == &session.timer_id && super::model::VersionKey::from_event(event) == session.started_version)
+        });
+        let overlaps = snapshot
+            .sessions
+            .get(&session.timer_id)
+            .is_some_and(|live| live.started_version == session.started_version);
+        if !valid || overlaps {
+            return Err(CoreError::InvalidInput("invalid recovered child".into()));
+        }
+        validate_snapshot_sessions([(&session.timer_id, session)])?;
+    }
     validate_snapshot_durations(snapshot)?;
     validate_snapshot_sessions(&snapshot.sessions)
 }
 
-fn validate_snapshot_sessions(
-    sessions: &BTreeMap<String, SnapshotSession>,
+fn validate_snapshot_sessions<'a>(
+    sessions: impl IntoIterator<Item = (&'a String, &'a SnapshotSession)>,
 ) -> Result<(), CoreError> {
     for (timer_id, session) in sessions {
         validate_id(timer_id, "snapshot session key")?;
@@ -50,6 +78,113 @@ fn validate_snapshot_sessions(
             ));
         }
         validate_snapshot_session_timing(session)?;
+        validate_replaced_sessions(session)?;
+        validate_session_edits(session)?;
+        if let Some(key) = &session.cleared_at {
+            validate_id(&key.id, "clear id")?;
+            validate_id(&key.device_id, "clear deviceId")?;
+            validate_timestamp_ms(key.at_ms, "clear atMs")?;
+        }
+        for key in &session.later_finishes {
+            validate_id(&key.id, "later finish id")?;
+            validate_id(&key.device_id, "later finish deviceId")?;
+            validate_timestamp_ms(key.at_ms, "later finish atMs")?;
+            if !session.explicitly_finished() || key <= &session.last_version {
+                return Err(CoreError::InvalidInput("invalid later finish".into()));
+            }
+        }
+        for key in session.prior_starts.union(&session.prior_controls) {
+            validate_id(&key.id, "prior start id")?;
+            validate_id(&key.device_id, "prior start deviceId")?;
+            validate_timestamp_ms(key.at_ms, "prior start atMs")?;
+            if key >= &session.started_version {
+                return Err(CoreError::InvalidInput("invalid prior start".into()));
+            }
+        }
+        validate_observations(session)?;
+    }
+    Ok(())
+}
+
+fn validate_replaced_sessions(session: &SnapshotSession) -> Result<(), CoreError> {
+    let mut last = None;
+    for old in &session.replaced_sessions {
+        if !old.replaced_sessions.is_empty()
+            || !session.prior_starts.contains(&old.started_version)
+            || last.is_some_and(|key| key >= &old.started_version)
+        {
+            return Err(CoreError::InvalidInput("invalid replaced session".into()));
+        }
+        validate_snapshot_sessions([(&session.timer_id, old)])?;
+        last = Some(&old.started_version);
+    }
+    Ok(())
+}
+
+fn validate_session_edits(session: &SnapshotSession) -> Result<(), CoreError> {
+    for (key, elapsed) in &session.legacy_pauses {
+        validate_id(&key.id, "legacy pause id")?;
+        validate_id(&key.device_id, "legacy pause deviceId")?;
+        validate_timestamp_ms(key.at_ms, "legacy pause atMs")?;
+        if key <= &session.started_version || !(0..=session.elapsed_limit_ms()).contains(elapsed) {
+            return Err(CoreError::InvalidInput("invalid legacy pause".into()));
+        }
+    }
+    if !session.prior_paused_starts.is_subset(&session.prior_starts) {
+        return Err(CoreError::InvalidInput("unknown paused timer start".into()));
+    }
+    for (key, limit) in &session.prior_limits {
+        if !session.prior_starts.contains(key) || !(MIN_PLAN_MS..=MAX_OPEN_ENDED_MS).contains(limit)
+        {
+            return Err(CoreError::InvalidInput("invalid prior timer limit".into()));
+        }
+    }
+    for (key, elapsed) in session
+        .prior_resumes
+        .iter()
+        .map(|(v, e)| (v, e))
+        .chain(session.prior_stops.iter().map(|(v, e, _)| (v, e)))
+    {
+        if !session.prior_controls.contains(key) || !(0..=MAX_OPEN_ENDED_MS).contains(elapsed) {
+            return Err(CoreError::InvalidInput("invalid prior observation".into()));
+        }
+    }
+    if !session.prior_finishes.is_subset(&session.prior_controls) {
+        return Err(CoreError::InvalidInput("invalid prior finish".into()));
+    }
+    for (key, task_id) in &session.task_edits {
+        validate_id(&key.id, "task edit id")?;
+        validate_id(&key.device_id, "task edit deviceId")?;
+        validate_timestamp_ms(key.at_ms, "task edit atMs")?;
+        validate_optional_id(task_id.as_deref(), "taskId")?;
+        if key < &session.started_version {
+            return Err(CoreError::InvalidInput("invalid task edit".into()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_observations(session: &SnapshotSession) -> Result<(), CoreError> {
+    let mut cancellations = session.cancellations.clone();
+    for (key, elapsed, running) in &session.observations {
+        if !running {
+            cancellations.remove(key);
+        }
+        validate_id(&key.id, "observation id")?;
+        validate_id(&key.device_id, "observation deviceId")?;
+        validate_timestamp_ms(key.at_ms, "observation atMs")?;
+        if key <= &session.started_version || !(0..=MAX_OPEN_ENDED_MS).contains(elapsed) {
+            return Err(CoreError::InvalidInput("invalid timer observation".into()));
+        }
+    }
+    if !cancellations.is_empty()
+        || !session
+            .legacy_cancellations
+            .is_subset(&session.cancellations)
+    {
+        return Err(CoreError::InvalidInput(
+            "missing cancellation observation".into(),
+        ));
     }
     Ok(())
 }
@@ -79,7 +214,11 @@ fn validate_snapshot_session_timing(session: &SnapshotSession) -> Result<(), Cor
         ));
     }
     let limit = session.elapsed_limit_ms();
-    if !(0..=limit).contains(&session.elapsed_at_anchor_ms) {
+    if !(0..=limit).contains(&session.elapsed_at_anchor_ms)
+        || session
+            .inferred_elapsed_ms
+            .is_some_and(|elapsed| !(0..=limit).contains(&elapsed))
+    {
         return Err(CoreError::InvalidInput(
             "invalid snapshot session elapsedAtAnchorMs".into(),
         ));
@@ -147,7 +286,7 @@ pub(crate) fn validate_and_dedup_events(events: Vec<Event>) -> Result<Vec<Event>
     Ok(by_id.into_values().collect())
 }
 
-fn same_canonical_event(left: &Event, right: &Event) -> bool {
+pub(super) fn same_canonical_event(left: &Event, right: &Event) -> bool {
     left.id == right.id
         && left.device_id == right.device_id
         && left.origin_seq == right.origin_seq
@@ -172,6 +311,23 @@ pub(crate) fn validate_event(event: &Event) -> Result<(), CoreError> {
 
 fn validate_action(action: &EventAction) -> Result<(), CoreError> {
     match action {
+        EventAction::TaskStartFocus {
+            timer_id,
+            task_id,
+            title,
+            planned_duration_ms,
+            open_ended,
+        } => {
+            validate_task_upsert(task_id, title)?;
+            validate_timer_start(
+                timer_id,
+                "focus",
+                *planned_duration_ms,
+                Some(task_id),
+                *open_ended,
+                None,
+            )
+        }
         EventAction::TimerStart { .. }
         | EventAction::TimerPause { .. }
         | EventAction::TimerResume { .. }

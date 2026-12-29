@@ -43,6 +43,7 @@ All domain mutations live in one tagged enum (`action.type`):
 | Timer | `timer.clear` | `timerId` |
 | Timer | `timer.retarget` | `timerId`, `taskId` (`string \| null`) |
 | Task | `task.upsert` | `taskId`, `title` |
+| Task | `task.startFocus` | `timerId`, `taskId`, `title`, `plannedDurationMs`, `openEnded?` |
 | Task | `task.rename` | `taskId`, `newTaskId`, `title` |
 | Task | `task.delete` | `taskId` |
 | Task | `task.complete` | `taskId`, `done` |
@@ -52,6 +53,25 @@ All domain mutations live in one tagged enum (`action.type`):
 | Pref | `pref.selectedTask` | `taskId` (`string \| null`) |
 
 Unknown `action.type` values are ignored cleanly (forward compatibility).
+
+Outcomes describe the current projection. A late event can change which edit
+applies, so retain acknowledged events until a checkpoint covers them.
+
+Core 0.64.0 uses the event ID as the intent ID for `task.startFocus`.
+Persist this one event before confirming the action. Each field retains the
+newest change, so a later timer restart preserves the original task and
+selection. A mixed outcome is `partial`. All readers must
+understand this action before writers enable it.
+
+The earliest explicit finish in event order closes the session. Later finishes
+cannot extend it. An explicit finish wins over pause, resume or cancellation.
+The last observation before the finish determines elapsed time. Snapshots
+retain those observations so that a late finish can use the same anchor.
+
+Set `includeFingerprint: true` on `eventLog.reduce.v1` to compare confirmed
+projections. Compare only matching Core versions, epochs and complete frontiers.
+The version-prefixed SHA-256 covers the projection at the latest event time,
+excluding delivery outcomes. Keep pending events separate during comparison.
 
 ## 3. Server Delta Protocol (`POST /api/v2/sync`)
 
@@ -84,7 +104,7 @@ Response:
 ```
 
 - Normal delta sync returns only `events` with `seq > afterSeq` (`snapshot: null`).
-- If `afterSeq < compactedSeq` (a long-offline client catching up after log shrinkage) or `expectedLogEpoch != logEpoch`, the server returns `snapshot` + `baseSeq = compactedSeq` + tail `events` with `seq > compactedSeq`, while still accepting and appending any offline `push` events first.
+- If `afterSeq < compactedSeq`, the server returns the snapshot, `baseSeq = compactedSeq` and tail events. A mismatched positive `expectedLogEpoch` rejects the push and returns replacement state. Keep rejected edits available for recovery.
 - Bootstrap `replace_remote` uses `POST /api/v2/sync/reset`, which increments `logEpoch`, clears `sync_events` and `log_compaction`, and inserts the replacement events atomically.
 
 ## 4. Log Shrinkage (Compaction) & Long-Offline Safety
@@ -108,6 +128,11 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
 ## 6. Core Dispatch Operations
 
 - `eventLog.reduce.v1`: `{ snapshot?, events, nowMs } -> ReducedState`
-- `eventLog.compact.v1`: `{ snapshot?, events, compactedUpToSeq, nowMs } -> { snapshot, uncompactedEventIds }` (advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events, and rejects snapshots exceeding the 12 MiB reopenable checkpoint bound)
+- `eventLog.compact.v1`: `{ snapshot?, events, compactedUpToSeq, nowMs } -> { snapshot, uncompactedEventIds }` advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events. Keep every returned uncompacted event. Accepted dependent starts and their controls stay in `dependentEvents` inside the checkpoint. Reduction replays them against the parent so a late pause can invalidate an automatic break.
+- New checkpoints use an 8 MiB minus 1 KiB output budget so two fit one 16 MiB peer merge request. Upgrade larger version-1 checkpoints by compacting with an empty event array first. Inputs already above the new budget keep the 12 MiB output allowance. If the pair exceeds the 16 MiB request limit or the join exceeds its output budget, keep both inputs and recover from the authoritative log before discarding either.
+- Allocate a fresh `timerId` for every start. Controls address that ID alone. For imported histories that reused an ID, event order assigns each control to the preceding start. An offline finish cannot identify an older start across ID reuse.
+  Compaction and merge read checkpoint versions 1 and 2 and write version 2.
+  Upgrade all readers before publishing a new checkpoint. Older writers reject
+  version 2, protecting elapsed-time observations from being silently discarded.
 - `eventLog.mergeSnapshots.v1`: `{ left, right } -> { snapshot }`
 - `eventLog.planPeerDelta.v1`: `{ localClock, localCompactedClock, remoteClock, remoteCompactedClock } -> { sendSnapshot, sendAfter, requestSnapshot }`

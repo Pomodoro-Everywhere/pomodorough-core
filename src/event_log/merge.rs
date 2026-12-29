@@ -9,25 +9,31 @@ use super::reducer::{effective_activation_version, effective_task_version, resol
 /// Commutative, associative, idempotent CRDT join of two compacted snapshots.
 pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -> EventLogSnapshot {
     let vector_clock = merge_clocks(&left.vector_clock, &right.vector_clock);
-    let sessions = merge_sessions(left.sessions, right.sessions);
     let renames = merge_lww_map(left.renames, right.renames, |item| &item.version);
     let current_cleared_version = left
         .current_cleared_version
         .max(right.current_cleared_version);
-    let (current_timer_id, current_timer_version) = select_current_timer(
-        (left.current_timer_id, left.current_timer_version),
-        (right.current_timer_id, right.current_timer_version),
-        &sessions,
-        &current_cleared_version,
-    );
     let selected_task = merge_selected_task(left.selected_task, right.selected_task, &renames);
-    EventLogSnapshot {
+    let mut dependent_events = left.dependent_events;
+    for (id, event) in right.dependent_events {
+        dependent_events
+            .entry(id)
+            .and_modify(|stored| stored.seq = stored.seq.max(event.seq))
+            .or_insert(event);
+    }
+    let mut a = left.sessions;
+    let mut b = right.sessions;
+    let mut recovered = merge_sessions(left.recovered_children, right.recovered_children);
+    for sessions in [&mut a, &mut b] {
+        recovered = merge_sessions(recovered, separate_children(sessions, &dependent_events));
+    }
+    let mut merged = EventLogSnapshot {
         version: SNAPSHOT_VERSION,
         compacted_up_to_seq: left.compacted_up_to_seq.max(right.compacted_up_to_seq),
         compacted_at_ms: left.compacted_at_ms.max(right.compacted_at_ms),
         vector_clock,
-        current_timer_id,
-        current_timer_version,
+        current_timer_id: None,
+        current_timer_version: VersionKey::default(),
         current_cleared_version,
         tasks: merge_lww_map(left.tasks, right.tasks, |item| &item.version),
         renames,
@@ -36,8 +42,45 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         durations: merge_lww_map(left.durations, right.durations, |item| &item.version),
         auto_start: pick_newer(left.auto_start, right.auto_start, |item| &item.version),
         selected_task,
-        sessions,
+        sessions: merge_sessions(a, b),
+        recovered_children: recovered,
+        dependent_events,
+    };
+    super::reducer::reconcile_late_overlapping_sessions(&mut merged);
+    merged
+}
+
+pub(super) fn separate_children(
+    sessions: &mut BTreeMap<String, SnapshotSession>,
+    pending: &BTreeMap<String, super::model::Event>,
+) -> BTreeMap<String, SnapshotSession> {
+    let mut children = BTreeMap::new();
+    let mut starts: Vec<_> = pending.values().collect();
+    starts.sort_by_cached_key(|e| std::cmp::Reverse(VersionKey::from_event(e)));
+    for event in starts {
+        let super::model::EventAction::TimerStart {
+            timer_id,
+            after_timer_id: Some(_),
+            ..
+        } = &event.action
+        else {
+            continue;
+        };
+        if sessions
+            .get(timer_id)
+            .is_some_and(|s| s.started_version == VersionKey::from_event(event))
+        {
+            if let Some(mut child) = sessions.remove(timer_id) {
+                if let Some(mut previous) = child.replaced_sessions.pop() {
+                    previous.replaced_sessions = std::mem::take(&mut child.replaced_sessions);
+                    let previous = super::reducer::recover_previous(&mut child, previous);
+                    sessions.insert(timer_id.clone(), previous);
+                }
+                children.insert(event.id.clone(), child);
+            }
+        }
     }
+    children
 }
 
 pub(crate) fn plan_peer_delta(input: PlanPeerDeltaInput) -> PlanPeerDeltaOutput {
@@ -145,31 +188,386 @@ fn merge_sessions(
     left
 }
 
-fn join_session_pair(left: SnapshotSession, right: SnapshotSession) -> SnapshotSession {
+fn restore_after_finish(old: &mut SnapshotSession, start: &SnapshotSession) {
+    if old.explicitly_finished() && old.last_version <= start.started_version {
+        old.later_finishes
+            .retain(|key| key > &start.started_version);
+        if let Some(finish) = old.later_finishes.pop_first() {
+            old.anchor_at_ms = finish.at_ms;
+            old.ended_at_ms = Some(finish.at_ms);
+            old.terminal_event_id = Some(finish.id.clone());
+            old.last_version = finish;
+        } else if let Some((key, elapsed, _)) = old.observations.last().cloned() {
+            if key <= start.started_version {
+                return;
+            }
+            old.last_version = key.clone();
+            old.terminal_event_id = None;
+            old.ended_at_ms = None;
+            if old.cancellations.contains(&key) {
+                old.status = "cancelled".to_owned();
+                old.last_intent_type = Some("cancel".to_owned());
+                old.terminal_event_id = Some(key.id);
+                old.ended_at_ms = Some(key.at_ms);
+                old.anchor_at_ms = key.at_ms;
+                old.elapsed_at_anchor_ms = elapsed;
+            } else {
+                old.last_activation_version = key;
+                old.last_intent_type = None;
+            }
+        }
+    }
+}
+
+fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
+    old.retain_legacy_anchor();
+    old.prior_starts.insert(old.started_version.clone());
+    old.prior_limits
+        .insert((old.started_version.clone(), old.elapsed_limit_ms()));
+    if !old.legacy_pauses.is_empty()
+        || old.inferred_elapsed_ms.is_some()
+        || old.incomplete_legacy_terminal()
+    {
+        old.prior_paused_starts.insert(old.started_version.clone());
+    }
+    // Legacy finished sessions retain the activation key without its observation.
+    if old.last_activation_version > old.started_version
+        && old.last_activation_version < start.started_version
+    {
+        old.prior_controls
+            .insert(old.last_activation_version.clone());
+    }
+    for (key, elapsed, running) in &old.observations {
+        if key >= &start.started_version {
+            break;
+        }
+        old.prior_controls.insert(key.clone());
+        if *running {
+            old.prior_resumes.insert((key.clone(), *elapsed));
+        } else {
+            old.prior_stops
+                .insert((key.clone(), *elapsed, old.cancellations.contains(key)));
+        }
+    }
+    if old.explicitly_finished() && old.last_version < start.started_version {
+        old.prior_controls.insert(old.last_version.clone());
+        old.prior_finishes.insert(old.last_version.clone());
+        for key in old.later_finishes.range(..start.started_version.clone()) {
+            old.prior_finishes.insert(key.clone());
+            old.prior_controls.insert(key.clone());
+        }
+    }
+    old.task_edits.retain(|(v, _)| v > &start.started_version);
+    if !old.task_edits.is_empty() && start.task_edits.is_empty() {
+        old.task_edits
+            .insert((start.started_version.clone(), start.task_id.clone()));
+    }
+}
+
+fn retain_replaced_session(old: &mut SnapshotSession) {
+    let mut earlier = std::mem::take(&mut old.replaced_sessions);
+    let mut previous = old.clone();
+    previous.prior_starts.clear();
+    previous.prior_limits.clear();
+    previous.prior_paused_starts.clear();
+    previous.prior_controls.clear();
+    previous.prior_finishes.clear();
+    previous.prior_resumes.clear();
+    previous.prior_stops.clear();
+    earlier.push(previous);
+    old.replaced_sessions = earlier;
+}
+
+fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
+    old.retain_legacy_anchor();
+    retain_replaced_session(old);
+    preserve_interruptions(old, start);
+    // Retargets apply only to focus sessions, even when ordered after the restart.
+    if start.phase != "focus" || old.task_version.is_empty() {
+        old.task_id.clone_from(&start.task_id);
+        old.task_version = effective_task_version(start);
+    }
+    restore_after_finish(old, start);
+    if old.last_version <= start.started_version {
+        return;
+    }
+    old.retain_legacy_anchor();
+    old.started_version = start.started_version.clone();
+    old.legacy_pauses.clear();
+    old.inferred_elapsed_ms = None;
+    old.started_at_ms = start.started_at_ms;
+    old.started_by_device_id
+        .clone_from(&start.started_by_device_id);
+    old.phase.clone_from(&start.phase);
+    old.planned_duration_ms = start.planned_duration_ms;
+    old.open_ended = start.open_ended;
+    old.observations
+        .retain(|(key, _, _)| key > &start.started_version);
+    old.cancellations.retain(|key| key > &start.started_version);
+    old.legacy_cancellations
+        .retain(|key| key > &start.started_version);
+    if old.last_activation_version < start.started_version {
+        old.last_activation_version = start.started_version.clone();
+        if old.status == "superseded" {
+            old.last_intent_type = Some("start".to_owned());
+        }
+    }
+    if old.explicitly_finished() {
+        old.resolve_finish();
+    } else if old.status == "cancelled" {
+        old.elapsed_at_anchor_ms = old
+            .observations
+            .iter()
+            .next_back()
+            .map_or(old.elapsed_at_anchor_ms, |(_, elapsed, _)| *elapsed)
+            .min(old.elapsed_limit_ms());
+    } else {
+        old.pre_auto_anchor_at_ms = None;
+        old.pre_auto_elapsed_ms = None;
+        super::reducer::restore_displaced(old);
+    }
+}
+
+fn align_session_edits(left: &mut SnapshotSession, right: &mut SnapshotSession) {
+    // Recover v1 retargets before rebasing filters edits from an earlier session.
+    for session in [&mut *left, &mut *right] {
+        if session.task_edits.is_empty() && session.task_version > session.started_version {
+            session
+                .task_edits
+                .insert((session.task_version.clone(), session.task_id.clone()));
+        }
+    }
+    match left.started_version.cmp(&right.started_version) {
+        std::cmp::Ordering::Greater => rebase_controls(right, left),
+        std::cmp::Ordering::Less => rebase_controls(left, right),
+        std::cmp::Ordering::Equal => {}
+    }
+    let needs_baseline = left.started_version == right.started_version
+        && (!left.task_edits.is_empty() || !right.task_edits.is_empty());
+    for session in [left, right] {
+        session.retain_legacy_anchor();
+        if needs_baseline
+            && session.task_edits.is_empty()
+            && effective_task_version(session) == session.started_version
+        {
+            session
+                .task_edits
+                .insert((session.started_version.clone(), session.task_id.clone()));
+        }
+    }
+}
+
+pub(super) fn join_session_pair(
+    mut left: SnapshotSession,
+    mut right: SnapshotSession,
+) -> SnapshotSession {
+    if left == right {
+        return left;
+    }
+    align_session_edits(&mut left, &mut right);
     let left_task_ver = effective_task_version(&left);
     let right_task_ver = effective_task_version(&right);
-    let (task_id, task_version) = if right_task_ver > left_task_ver {
-        (right.task_id.clone(), right_task_ver)
-    } else if left_task_ver > right_task_ver {
-        (left.task_id.clone(), left_task_ver)
-    } else if right.task_id > left.task_id {
-        (right.task_id.clone(), right_task_ver)
-    } else {
-        (left.task_id.clone(), left_task_ver)
-    };
+    let (task_id, task_version) =
+        if (&right_task_ver, &right.task_id) > (&left_task_ver, &left.task_id) {
+            (right.task_id.clone(), right_task_ver)
+        } else {
+            (left.task_id.clone(), left_task_ver)
+        };
     let max_act = effective_activation_version(&left).max(effective_activation_version(&right));
-    let mut winner = if session_rank(&right) > session_rank(&left) {
-        right
+    let right_wins = if left.started_version == right.started_version
+        && left.explicitly_finished()
+        && right.explicitly_finished()
+        && left.last_version != right.last_version
+    {
+        right.last_version < left.last_version
     } else {
-        left
+        session_rank(&right) > session_rank(&left)
     };
+    let (mut winner, mut other) = if right_wins {
+        (right, left)
+    } else {
+        (left, right)
+    };
+    preserve_displaced_pause(&mut winner, &mut other, &max_act);
     winner.task_id = task_id;
     winner.task_version = task_version;
-    winner.last_activation_version = max_act;
+    merge_observations(&mut winner, other, max_act);
     winner
 }
 
-fn session_rank(session: &SnapshotSession) -> (&VersionKey, u8, i64) {
+fn preserve_displaced_pause(
+    winner: &mut SnapshotSession,
+    other: &mut SnapshotSession,
+    max_act: &VersionKey,
+) {
+    if !other.displaced_legacy_pause()
+        || winner.started_version != other.started_version
+        || winner
+            .observations
+            .iter()
+            .any(|(key, _, _)| key < &winner.last_version)
+        || max_act != &winner.started_version
+    {
+        return;
+    }
+    if matches!(winner.last_intent_type.as_deref(), Some("start" | "resume")) {
+        std::mem::swap(winner, other);
+    }
+}
+
+fn merge_replaced_sessions(winner: &mut SnapshotSession, other: &mut SnapshotSession) {
+    if !other.replaced_sessions.is_empty() {
+        let mut previous = BTreeMap::new();
+        for session in winner
+            .replaced_sessions
+            .drain(..)
+            .chain(other.replaced_sessions.drain(..))
+        {
+            let key = session.started_version.clone();
+            let merged = match previous.remove(&key) {
+                Some(peer) => join_session_pair(peer, session),
+                None => session,
+            };
+            previous.insert(key, merged);
+        }
+        winner.replaced_sessions = previous.into_values().collect();
+    }
+    let mut edits = std::collections::BTreeSet::new();
+    for previous in &winner.replaced_sessions {
+        edits.extend(
+            previous
+                .task_edits
+                .iter()
+                .filter(|(key, _)| key > &previous.started_version)
+                .cloned(),
+        );
+    }
+    let mut end = &winner.started_version;
+    for previous in winner.replaced_sessions.iter_mut().rev() {
+        if previous.phase == "focus" {
+            for edit in edits.split_off(&(previous.started_version.clone(), None)) {
+                if &edit.0 < end {
+                    if previous.task_edits.is_empty()
+                        && previous.task_version == previous.started_version
+                    {
+                        previous
+                            .task_edits
+                            .insert((previous.started_version.clone(), previous.task_id.clone()));
+                    }
+                    previous.task_edits.insert(edit);
+                }
+            }
+        }
+        truncate_replaced_session(previous, end);
+        end = &previous.started_version;
+    }
+}
+
+// Later controls belong to the next incarnation, regardless of merge order.
+fn truncate_replaced_session(session: &mut SnapshotSession, end: &VersionKey) {
+    super::reducer::restore_natural_completion_if_earlier(session, end.at_ms);
+    session.task_edits.retain(|(key, _)| key < end);
+    if let Some((version, id)) = session.task_edits.last() {
+        session.task_version.clone_from(version);
+        session.task_id.clone_from(id);
+    } else if &session.task_version >= end {
+        session.task_version.clone_from(&session.started_version);
+        session.task_id = None;
+    }
+    if session.task_edits.len() == 1 && session.task_version == session.started_version {
+        session.task_edits.clear();
+    }
+    session.observations.retain(|(key, _, _)| key < end);
+    session.cancellations.retain(|key| key < end);
+    session.legacy_cancellations.retain(|key| key < end);
+    session.later_finishes.retain(|key| key < end);
+    if session.last_version >= *end && !session.displaced_legacy_pause() {
+        session.inferred_elapsed_ms = session.legacy_elapsed_bound();
+        session.pre_auto_anchor_at_ms = None;
+        session.pre_auto_elapsed_ms = None;
+        session.last_intent_type = None;
+        session.last_activation_version = session.observations.last().map_or_else(
+            || session.started_version.clone(),
+            |(key, _, _)| key.clone(),
+        );
+        super::reducer::restore_displaced(session);
+        if session.cancellations.contains(&session.last_version) {
+            session.status = "cancelled".into();
+            session.last_intent_type = Some("cancel".into());
+            session.terminal_event_id = Some(session.last_version.id.clone());
+            session.ended_at_ms = Some(session.last_version.at_ms);
+            session.last_activation_version = session
+                .observations
+                .iter()
+                .rev()
+                .find(|(key, _, _)| !session.cancellations.contains(key))
+                .map_or_else(
+                    || session.started_version.clone(),
+                    |(key, _, _)| key.clone(),
+                );
+        }
+    }
+}
+
+fn merge_finish_evidence(winner: &mut SnapshotSession, other: &SnapshotSession) {
+    if other.explicitly_finished() && other.last_version > winner.last_version {
+        winner.later_finishes.insert(other.last_version.clone());
+    }
+    if winner.explicitly_finished() && winner.started_version == other.started_version {
+        if !other.legacy_pauses.is_empty() {
+            winner.inferred_elapsed_ms = winner.legacy_elapsed_bound();
+        }
+        winner.retain_inferred_elapsed(other);
+    }
+}
+
+fn merge_observations(
+    winner: &mut SnapshotSession,
+    mut other: SnapshotSession,
+    max_act: VersionKey,
+) {
+    merge_replaced_sessions(winner, &mut other);
+    merge_finish_evidence(winner, &other);
+    winner.later_finishes.extend(other.later_finishes);
+    winner.prior_starts.extend(other.prior_starts);
+    winner.prior_limits.extend(other.prior_limits);
+    winner.prior_paused_starts.extend(other.prior_paused_starts);
+    winner.prior_resumes.extend(other.prior_resumes);
+    winner.prior_stops.extend(other.prior_stops);
+    winner.prior_controls.extend(other.prior_controls);
+    winner.prior_finishes.extend(other.prior_finishes);
+    winner.task_edits.extend(other.task_edits);
+    winner.cleared_at = winner.cleared_at.take().max(other.cleared_at);
+    if winner.started_version != other.started_version {
+        return;
+    }
+    winner.observations.extend(other.observations);
+    winner.legacy_pauses.extend(other.legacy_pauses);
+    winner.cancellations.extend(other.cancellations);
+    winner
+        .legacy_cancellations
+        .extend(other.legacy_cancellations);
+    if !winner.explicitly_finished() {
+        if winner.status != "superseded"
+            || !winner.last_activation_version.is_empty()
+            || max_act > winner.started_version
+        {
+            winner.last_activation_version = max_act;
+        }
+    } else {
+        if winner.observations.is_empty()
+            && winner.legacy_pauses.is_empty()
+            && winner.inferred_elapsed_ms.is_none()
+        {
+            return;
+        }
+        winner.resolve_finish();
+    }
+}
+
+fn session_rank(
+    session: &SnapshotSession,
+) -> (&VersionKey, bool, &VersionKey, u8, &VersionKey, i64) {
     let terminal_rank = match session.status.as_str() {
         "completed" => 3,
         "cancelled" => 2,
@@ -177,34 +575,35 @@ fn session_rank(session: &SnapshotSession) -> (&VersionKey, u8, i64) {
         _ => 0,
     };
     (
-        &session.last_version,
+        &session.started_version,
+        session.explicitly_finished(),
+        if session.status == "superseded" {
+            (&session.last_activation_version).max(&session.started_version)
+        } else {
+            &session.last_version
+        },
         terminal_rank,
+        &session.last_activation_version,
         session.elapsed_at_anchor_ms,
     )
 }
 
-fn select_current_timer(
-    left: (Option<String>, VersionKey),
-    right: (Option<String>, VersionKey),
+pub(crate) fn select_current_timer(
     sessions: &BTreeMap<String, SnapshotSession>,
     cleared_version: &VersionKey,
 ) -> (Option<String>, VersionKey) {
-    let resolve =
-        |(id, explicit_ver): (Option<String>, VersionKey)| -> Option<(VersionKey, String)> {
-            let id = id?;
-            let session = sessions.get(&id)?;
-            let ver = if explicit_ver.is_empty() {
-                session.last_version.clone()
-            } else {
-                explicit_ver
-            };
-            (ver > *cleared_version).then_some((ver, id))
-        };
-    match [resolve(left), resolve(right)]
-        .into_iter()
-        .flatten()
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-    {
+    // An earlier finish can demote the previous winner after a partition heals.
+    match sessions
+        .iter()
+        .filter(|(_, s)| s.status != "superseded" && s.last_version > *cleared_version)
+        .map(|(id, s)| (s.last_version.clone(), id.clone()))
+        .max()
+        .filter(|(ver, id)| {
+            sessions[id]
+                .cleared_at
+                .as_ref()
+                .is_none_or(|clear| ver > clear)
+        }) {
         Some((ver, id)) => (Some(id), ver),
         None => (None, VersionKey::default()),
     }

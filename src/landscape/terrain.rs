@@ -128,9 +128,7 @@ fn line(mountains: &[Mountain], ground: i64) -> Vec<Point> {
     let mut points: Vec<Point> = Vec::with_capacity(stops.len());
     for x in stops {
         let point = [x, raised(mountains, ground, x)];
-        if let [.., before, last] = points.as_slice()
-            && on_one_line(before, last, &point)
-        {
+        if matches!(points.as_slice(), [.., before, last] if on_one_line(before, last, &point)) {
             points.pop();
         }
         points.push(point);
