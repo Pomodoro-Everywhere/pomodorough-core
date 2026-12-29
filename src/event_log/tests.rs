@@ -2211,6 +2211,68 @@ fn competing_legacy_bounds() -> (Value, Value, Value) {
 }
 
 #[test]
+fn full_legacy_finish_tracks_tighter_bounds() {
+    let (a, b, finish) = competing_legacy_bounds();
+    let c = legacy_checkpoint(&[focus_start("x", 0), finish], false);
+    let expected = merge_snaps(&merge_snaps(&a, &b), &c);
+    assert_eq!(expected["sessions"]["x"]["elapsedAtAnchorMs"], 5000);
+    assert_eq!(expected, merge_snaps(&merge_snaps(&a, &c), &b));
+}
+
+#[test]
+fn earlier_finish_precedes_legacy_cancel() {
+    let start = focus_start("x", 0);
+    let k = legacy_checkpoint(&[start.clone(), control("cancel", 70000, 10000)], false);
+    let now = BASE_MS + 85000;
+    for end in [5000, 65000] {
+        let finish = control("finish", end, 0);
+        let f = compact(None, &[start.clone(), finish.clone()], 2, now);
+        let replay = reduce(Some(&k), &[finish], now);
+        assert_eq!(replay["history"][0]["elapsedMs"], end.min(60000));
+        assert_eq!(
+            replay["history"],
+            reduce(Some(&merge_snaps(&k, &f)), &[], now)["history"]
+        );
+    }
+}
+
+#[test]
+fn inferred_bound_before_first_observation() {
+    let (a, _, finish) = competing_legacy_bounds();
+    let now = BASE_MS + 85000;
+    let pause = control("pause", 64200, 5000);
+    let modern = compact(
+        None,
+        &[focus_start("x", 0), pause.clone(), finish.clone()],
+        3,
+        now,
+    );
+    let child = conditional_z("z", 63000, "x");
+    let replay = reduce(Some(&a), &[child.clone(), pause, finish], now);
+    let joined = reduce(Some(&merge_snaps(&a, &modern)), &[child], now);
+    assert_eq!(joined["outcomes"]["z"], replay["outcomes"]["z"]);
+}
+
+#[test]
+fn inferred_bound_preserves_earlier_retarget() {
+    let (a, _, finish) = competing_legacy_bounds();
+    let now = BASE_MS + 85000;
+    let modern = compact(
+        None,
+        &[focus_start("x", 0), control("pause", 64200, 5000), finish],
+        3,
+        now,
+    );
+    let edited = compact(Some(&a), &[draft_edit(63000)], 4, now);
+    let task = &edited["sessions"]["x"]["taskId"];
+    assert!(task.is_string());
+    assert_eq!(
+        merge_snaps(&edited, &modern)["sessions"]["x"]["taskId"],
+        *task
+    );
+}
+
+#[test]
 fn tighter_inferred_bound_survives_import() {
     let (a, b, finish) = competing_legacy_bounds();
     let c = compact(None, &[focus_start("x", 0), finish], 2, BASE_MS + 85000);
@@ -2306,6 +2368,12 @@ fn inferred_bound_blocks_premature_break_after_restart() {
 
 #[test]
 fn rejected_restart_restores_undated_finish_bound() {
+    for at in [10000, 20000, 5000] {
+        check_rejected_restart_bound(at);
+    }
+}
+
+fn check_rejected_restart_bound(at: i64) {
     let (a, _, _) = competing_legacy_bounds();
     let parent = legacy_z("parent", 0);
     let mut second = restart("second", 62000, 60000);
@@ -2314,7 +2382,7 @@ fn rejected_restart_restores_undated_finish_bound() {
     second["action"]["afterTimerId"] = json!("z");
     let now = BASE_MS + 85000;
     let c = compact(None, &[parent.clone(), second], 2, now);
-    let tail = [on_z(control("pause", 10000, 10000))];
+    let tail = [on_z(control("pause", at, at))];
     let paused = compact(None, &[parent, tail[0].clone()], 2, now);
     let mut saved = a.clone();
     saved["sessions"]["z"] = paused["sessions"]["z"].clone();
