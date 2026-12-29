@@ -248,13 +248,9 @@ fn recovered_controls(
     let mut controls = BTreeMap::new();
     for child in children.values() {
         let id = &child.timer_id;
-        if child.task_version > child.started_version {
-            controls.insert(
-                child.task_version.clone(),
-                Retarget(id.clone(), child.task_id.clone()),
-            );
-        }
-        for (key, task) in &child.task_edits {
+        let current = (&child.task_version, &child.task_id);
+        let edits = child.task_edits.iter().map(|(key, task)| (key, task));
+        for (key, task) in std::iter::once(current).chain(edits) {
             if key > &child.started_version {
                 controls.insert(key.clone(), Retarget(id.clone(), task.clone()));
             }
