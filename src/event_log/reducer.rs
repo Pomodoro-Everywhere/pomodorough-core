@@ -1233,6 +1233,10 @@ fn supersede_session(session: &mut SnapshotSession, version: &VersionKey, replac
     if session.status == "running" {
         session.elapsed_at_anchor_ms = elapsed_at_ms(session, version.at_ms);
     }
+    mark_superseded(session, version, replacement_id);
+}
+
+fn mark_superseded(session: &mut SnapshotSession, version: &VersionKey, replacement_id: &str) {
     session.status = "superseded".to_owned();
     session.anchor_at_ms = version.at_ms;
     session.ended_at_ms = Some(version.at_ms);
@@ -1481,11 +1485,10 @@ fn restore_archived_pause(prior: &mut SnapshotSession, boundaries: &[(VersionKey
         return;
     };
     if let Some((_, id)) = boundaries.iter().find(|(key, _)| key == &version) {
-        prior.status = "paused".into();
         prior.last_intent_type = Some("pause".into());
         prior.last_activation_version = VersionKey::default();
         prior.elapsed_at_anchor_ms = elapsed;
-        supersede_session(prior, &version, id);
+        mark_superseded(prior, &version, id);
     }
 }
 
