@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use sha2::{Digest, Sha256};
+
 use crate::{CoreError, check_input_len};
 
 use super::super::model::{Event, EventLogSnapshot};
-use super::super::{contiguous_clock, merge, projection_fingerprint, validate};
+use super::super::{contiguous_clock, merge_snapshots_checked, projection_fingerprint, validate};
 use super::model::{
     ApplySyncOutcome, ApplySyncResponseInput, ApplySyncResponseOutput, BuildSyncRequestInput,
     BuildSyncRequestOutput, DEFAULT_PULL_LIMIT, DismissRejectedInput, DismissRejectedOutput,
@@ -93,7 +95,7 @@ fn apply_sync_response(
     } else {
         Vec::new()
     };
-    apply_snapshot_and_cursor(&mut state, &response, replaced);
+    apply_snapshot_and_cursor(&mut state, &response, replaced)?;
     apply_incoming_events(&mut state, &response.events);
     let (mut rejected, skewed_ids) = apply_acks(&mut state, &response, prev_epoch)?;
     merge_displaced_rejections(
@@ -104,7 +106,13 @@ fn apply_sync_response(
     );
     let restamped_count = restamp_skewed_events(&mut state, &skewed_ids, response.server_time_ms);
     if response.snapshot.is_some() {
-        prune_covered_pending_except(&mut state, &skewed_ids);
+        let covered_unacked = archive_covered_unacked_pending(
+            &mut state,
+            &skewed_ids,
+            response.server_time_ms,
+            prev_epoch,
+        );
+        rejected.extend(covered_unacked);
     }
     advance_origin_seq(&mut state, response.origin_head);
     append_rejected_archive(&mut state, &rejected);
@@ -143,7 +151,11 @@ fn replace_epoch(state: &mut EngineState, acks: &[SyncAck], now_ms: i64) -> Vec<
     displaced
 }
 
-fn apply_snapshot_and_cursor(state: &mut EngineState, response: &SyncResponse, replaced: bool) {
+fn apply_snapshot_and_cursor(
+    state: &mut EngineState,
+    response: &SyncResponse,
+    replaced: bool,
+) -> Result<(), CoreError> {
     if response.reset {
         if replaced || !response.has_more {
             state.next_origin_seq = response.origin_head.unwrap_or(0) + 1;
@@ -155,16 +167,19 @@ fn apply_snapshot_and_cursor(state: &mut EngineState, response: &SyncResponse, r
         prune_covered(state, false);
     } else if let Some(incoming) = &response.snapshot {
         state.snapshot = Some(match state.snapshot.take() {
-            Some(existing) => merge::merge_snapshots(existing, incoming.clone()),
+            Some(existing) => merge_snapshots_checked(existing, incoming.clone())?,
             None => incoming.clone(),
         });
         state.log_epoch = response.log_epoch;
         state.last_seq = state.last_seq.max(response.base_seq);
         prune_covered(state, false);
+    } else if response.log_epoch >= 1 {
+        state.log_epoch = response.log_epoch;
     }
     if let Some(snap) = &state.snapshot {
         state.max_at_ms = state.max_at_ms.max(snap.compacted_at_ms);
     }
+    Ok(())
 }
 
 fn apply_incoming_events(state: &mut EngineState, events: &[Event]) {
@@ -255,19 +270,40 @@ fn retain_acknowledged_pending(
     }
 }
 
-fn prune_covered_pending_except(state: &mut EngineState, keep_ids: &[String]) {
+fn archive_covered_unacked_pending(
+    state: &mut EngineState,
+    keep_ids: &[String],
+    server_time_ms: i64,
+    log_epoch: i64,
+) -> Vec<RejectedEdit> {
     let keep_set: BTreeSet<&str> = keep_ids.iter().map(String::as_str).collect();
     let compacted = snapshot_clock(&state.snapshot);
-    state.pending_events.retain(|id, ev| {
-        if keep_set.contains(id.as_str()) {
-            return true;
+    let mut covered_ids: Vec<(i64, String)> = state
+        .pending_events
+        .iter()
+        .filter(|(id, ev)| {
+            !keep_set.contains(id.as_str())
+                && ev.origin_seq <= compacted.get(&ev.device_id).copied().unwrap_or(0)
+        })
+        .map(|(id, ev)| (ev.origin_seq, id.clone()))
+        .collect();
+    covered_ids.sort();
+    let mut archived = Vec::with_capacity(covered_ids.len());
+    for (_, id) in covered_ids {
+        state.restamp_attempts.remove(&id);
+        if let Some(ev) = state.pending_events.remove(&id) {
+            archived.push(RejectedEdit {
+                id,
+                status: "unverified_compacted".into(),
+                code: Some("compacted_unverified".into()),
+                reason: Some("covered by server snapshot without acknowledgement".into()),
+                event: Some(ev),
+                rejected_at_ms: server_time_ms,
+                log_epoch,
+            });
         }
-        let keep = ev.origin_seq > compacted.get(&ev.device_id).copied().unwrap_or(0);
-        if !keep {
-            state.restamp_attempts.remove(id);
-        }
-        keep
-    });
+    }
+    archived
 }
 
 fn handle_rejected_ack(
@@ -305,43 +341,41 @@ fn restamp_skewed_events(
         return 0;
     }
     let skewed_set: BTreeSet<&str> = skewed_ids.iter().map(String::as_str).collect();
-    let confirmed_max = max_non_skewed_at_ms(state, &skewed_set);
+    let confirmed_max = max_confirmed_at_ms(state, server_time_ms);
     let mut cursor = server_time_ms.max(confirmed_max + 1).max(1);
-    let mut ordered: Vec<String> = skewed_set
-        .iter()
-        .filter_map(|id| {
-            state
-                .pending_events
-                .get(*id)
-                .map(|ev| (ev.origin_seq, (*id).to_owned()))
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|(_, id)| id)
-        .collect();
-    for id in ordered.drain(..) {
+    let mut to_restamp: BTreeSet<(i64, String)> = BTreeSet::new();
+    for (id, ev) in &state.pending_events {
+        if skewed_set.contains(id.as_str()) || ev.at_ms > server_time_ms + 60_000 {
+            to_restamp.insert((ev.origin_seq, id.clone()));
+        }
+    }
+    let mut non_restamped_max = confirmed_max;
+    for (id, ev) in &state.pending_events {
+        if !to_restamp.iter().any(|(_, rid)| rid == id) {
+            non_restamped_max = non_restamped_max.max(ev.at_ms);
+        }
+    }
+    for (_, id) in to_restamp {
         if let Some(ev) = state.pending_events.get_mut(&id) {
             ev.at_ms = cursor;
             cursor += 1;
-            let count = state.restamp_attempts.entry(id).or_insert(0);
-            *count += 1;
+            if skewed_set.contains(id.as_str()) {
+                *state.restamp_attempts.entry(id).or_insert(0) += 1;
+            }
         }
     }
-    state.max_at_ms = (cursor - 1).max(confirmed_max);
+    state.max_at_ms = (cursor - 1).max(non_restamped_max);
     skewed_set.len()
 }
 
-fn max_non_skewed_at_ms(state: &EngineState, skewed: &BTreeSet<&str>) -> i64 {
+fn max_confirmed_at_ms(state: &EngineState, server_time_ms: i64) -> i64 {
     let mut max_ms = state
         .snapshot
         .as_ref()
-        .map_or(0, |snap| snap.compacted_at_ms);
+        .map_or(0, |snap| snap.compacted_at_ms.min(server_time_ms));
     for ev in state.synced_events.values() {
-        max_ms = max_ms.max(ev.at_ms);
-    }
-    for (id, ev) in &state.pending_events {
-        if !skewed.contains(id.as_str()) {
-            max_ms = max_ms.max(ev.at_ms);
+        if ev.seq.is_some() {
+            max_ms = max_ms.max(ev.at_ms.min(server_time_ms));
         }
     }
     max_ms
@@ -405,7 +439,10 @@ fn check_fingerprint(
     let Some(expected) = response.fingerprint.as_deref() else {
         return Ok(None);
     };
-    if response.has_more {
+    if response.has_more || state.synced_events.values().any(|ev| ev.seq.is_none()) {
+        return Ok(None);
+    }
+    if !state.peer_cursors.is_empty() && !response.reset && response.snapshot.is_none() {
         return Ok(None);
     }
     let base = state.snapshot.clone().unwrap_or_default();
@@ -500,6 +537,15 @@ pub(crate) fn rotate_device_id_v1_json(raw: &str) -> Result<String, CoreError> {
     input.state.restamp_attempts.clear();
     let mut next_seq = max_own_synced_seq(&input.state) + 1;
     for mut ev in pending {
+        if input
+            .state
+            .synced_events
+            .get(&ev.id)
+            .is_some_and(|existing| existing.seq.is_none())
+        {
+            input.state.synced_events.remove(&ev.id);
+        }
+        ev.id = rebased_event_id(&ev.id, &input.new_device_id);
         ev.device_id = input.new_device_id.clone();
         ev.origin_seq = next_seq;
         next_seq += 1;
@@ -511,6 +557,34 @@ pub(crate) fn rotate_device_id_v1_json(raw: &str) -> Result<String, CoreError> {
         state: input.state,
         rebased_count,
     })?)
+}
+
+fn rebased_event_id(old_id: &str, new_device_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pomodorough-rebase-v1\0");
+    hasher.update(old_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(new_device_id.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "rot-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0],
+        digest[1],
+        digest[2],
+        digest[3],
+        digest[4],
+        digest[5],
+        digest[6],
+        digest[7],
+        digest[8],
+        digest[9],
+        digest[10],
+        digest[11],
+        digest[12],
+        digest[13],
+        digest[14],
+        digest[15],
+    )
 }
 
 pub(super) fn advance_origin_seq(state: &mut EngineState, origin_head: Option<i64>) {

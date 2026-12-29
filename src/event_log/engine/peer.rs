@@ -1,11 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{CoreError, check_input_len};
 
 use super::super::model::{Event, PlanPeerDeltaInput, VectorClock};
-use super::super::{compact_prefix, contiguous_clock, merge, validate};
+use super::super::{
+    compact_prefix_checked, contiguous_clock, merge, merge_snapshots_checked, validate,
+};
 use super::http::{advance_origin_seq, prune_covered, snapshot_clock};
 use super::model::{
     DEFAULT_ACTIVE_WINDOW_MS, DEFAULT_COMPACT_TRIGGER, DEFAULT_MAX_UNCOMPACTED, DEFAULT_MIN_TAIL,
@@ -115,6 +117,8 @@ pub(crate) fn build_iroh_hello_v1_json(raw: &str) -> Result<String, CoreError> {
 pub(crate) fn build_iroh_delta_v1_json(raw: &str) -> Result<String, CoreError> {
     check_input_len(raw)?;
     let input: BuildIrohDeltaInput = serde_json::from_str(raw)?;
+    validate::validate_vector_clock(&input.remote_hello.vector_clock)?;
+    validate::validate_vector_clock(&input.remote_hello.compacted_clock)?;
     let local_clock = current_vector_clock(&input.state);
     let local_compacted = snapshot_clock(&input.state.snapshot);
     let plan = merge::plan_peer_delta(PlanPeerDeltaInput {
@@ -158,13 +162,12 @@ pub(crate) fn apply_iroh_delta_v1_json(raw: &str) -> Result<String, CoreError> {
     check_input_len(raw)?;
     let mut input: ApplyIrohDeltaInput = serde_json::from_str(raw)?;
     validate::validate_timestamp_ms(input.now_ms, "nowMs")?;
+    validate::validate_vector_clock(&input.delta.vector_clock)?;
+    validate::validate_vector_clock(&input.delta.compacted_clock)?;
     if let Some(incoming) = input.delta.snapshot {
         validate::validate_snapshot(&incoming)?;
         input.state.snapshot = Some(match input.state.snapshot.take() {
-            Some(existing) => {
-                validate::validate_snapshot(&existing)?;
-                merge::merge_snapshots(existing, incoming)
-            }
+            Some(existing) => merge_snapshots_checked(existing, incoming)?,
             None => incoming,
         });
         if let Some(snap) = &input.state.snapshot {
@@ -172,19 +175,7 @@ pub(crate) fn apply_iroh_delta_v1_json(raw: &str) -> Result<String, CoreError> {
         }
         prune_covered(&mut input.state, false);
     }
-    let compacted = snapshot_clock(&input.state.snapshot);
-    let mut accepted_count = 0usize;
-    for ev in input.delta.events {
-        validate::validate_event(&ev)?;
-        if ev.origin_seq <= compacted.get(&ev.device_id).copied().unwrap_or(0) {
-            continue;
-        }
-        input.state.max_at_ms = input.state.max_at_ms.max(ev.at_ms);
-        if !input.state.synced_events.contains_key(&ev.id) {
-            accepted_count += 1;
-        }
-        input.state.synced_events.insert(ev.id.clone(), ev);
-    }
+    let accepted_count = merge_incoming_peer_events(&mut input.state, input.delta.events)?;
     if !input.delta.device_id.is_empty() {
         input.state.peer_cursors.insert(
             input.delta.device_id,
@@ -201,11 +192,75 @@ pub(crate) fn apply_iroh_delta_v1_json(raw: &str) -> Result<String, CoreError> {
     })?)
 }
 
+fn merge_incoming_peer_events(
+    state: &mut EngineState,
+    events: Vec<Event>,
+) -> Result<usize, CoreError> {
+    let compacted = snapshot_clock(&state.snapshot);
+    let mut accepted_count = 0usize;
+    for mut ev in events {
+        validate::validate_event(&ev)?;
+        if ev.origin_seq <= compacted.get(&ev.device_id).copied().unwrap_or(0) {
+            continue;
+        }
+        if let Some(existing) = state.synced_events.get(&ev.id) {
+            if !validate::same_canonical_event(existing, &ev) {
+                return Err(CoreError::InvalidInput(format!(
+                    "conflicting duplicate peer event id: {}",
+                    ev.id
+                )));
+            }
+            // Preserve server-assigned seq if already confirmed over HTTP.
+            ev.seq = existing.seq.or(ev.seq);
+        } else {
+            accepted_count += 1;
+        }
+        state.max_at_ms = state.max_at_ms.max(ev.at_ms);
+        state.synced_events.insert(ev.id.clone(), ev);
+    }
+    Ok(accepted_count)
+}
+
 pub(crate) fn maybe_compact_v1_json(raw: &str) -> Result<String, CoreError> {
     check_input_len(raw)?;
     let mut input: MaybeCompactInput = serde_json::from_str(raw)?;
     validate::validate_timestamp_ms(input.now_ms, "nowMs")?;
-    let pol = input.policy.as_ref();
+    let candidates =
+        select_compaction_candidates(&input.state, input.now_ms, input.policy.as_ref());
+    if candidates.is_empty() {
+        return Ok(serde_json::to_string(&MaybeCompactOutput {
+            state: input.state,
+            compacted: false,
+        })?);
+    }
+    let base = match input.state.snapshot.clone() {
+        Some(snap) => {
+            validate::validate_snapshot(&snap)?;
+            snap
+        }
+        None => Default::default(),
+    };
+    let up_to_seq = safe_compacted_seq(&base, &input.state, &candidates);
+    let out = compact_prefix_checked(&base, candidates, up_to_seq)?;
+    if out.snapshot.vector_clock == base.vector_clock {
+        return Ok(serde_json::to_string(&MaybeCompactOutput {
+            state: input.state,
+            compacted: false,
+        })?);
+    }
+    input.state.snapshot = Some(out.snapshot);
+    prune_covered(&mut input.state, false);
+    Ok(serde_json::to_string(&MaybeCompactOutput {
+        state: input.state,
+        compacted: true,
+    })?)
+}
+
+fn select_compaction_candidates(
+    state: &EngineState,
+    now_ms: i64,
+    pol: Option<&EngineCompactionPolicy>,
+) -> Vec<Event> {
     let trigger = pol
         .and_then(|p| p.trigger_row_count)
         .unwrap_or(DEFAULT_COMPACT_TRIGGER);
@@ -218,20 +273,16 @@ pub(crate) fn maybe_compact_v1_json(raw: &str) -> Result<String, CoreError> {
     let active_window = pol
         .and_then(|p| p.active_window_ms)
         .unwrap_or(DEFAULT_ACTIVE_WINDOW_MS);
-    let mut synced: Vec<Event> = input.state.synced_events.values().cloned().collect();
+    let mut synced: Vec<Event> = state.synced_events.values().cloned().collect();
     if synced.len() < trigger || synced.len() <= min_tail {
-        return Ok(serde_json::to_string(&MaybeCompactOutput {
-            state: input.state,
-            compacted: false,
-        })?);
+        return Vec::new();
     }
     synced.sort_by(|a, b| a.at_ms.cmp(&b.at_ms).then_with(|| a.id.cmp(&b.id)));
     let force = synced.len() >= hard_cap;
-    let safe_clock = (!force).then(|| peer_safe_clock(&input.state, input.now_ms, active_window));
-    let tail_floor = synced.len() - min_tail;
-    let candidates: Vec<Event> = synced
+    let safe_clock = (!force).then(|| peer_safe_clock(state, now_ms, active_window));
+    synced
         .into_iter()
-        .take(tail_floor)
+        .take(state.synced_events.len() - min_tail)
         .filter(|ev| {
             force
                 || ev.origin_seq
@@ -241,21 +292,29 @@ pub(crate) fn maybe_compact_v1_json(raw: &str) -> Result<String, CoreError> {
                         .copied()
                         .unwrap_or(0)
         })
-        .collect();
-    if candidates.is_empty() {
-        return Ok(serde_json::to_string(&MaybeCompactOutput {
-            state: input.state,
-            compacted: false,
-        })?);
-    }
-    let base = input.state.snapshot.clone().unwrap_or_default();
-    let out = compact_prefix(&base, candidates, input.state.last_seq);
-    input.state.snapshot = Some(out.snapshot);
-    prune_covered(&mut input.state, false);
-    Ok(serde_json::to_string(&MaybeCompactOutput {
-        state: input.state,
-        compacted: true,
-    })?)
+        .collect()
+}
+
+fn safe_compacted_seq(
+    base: &super::super::model::EventLogSnapshot,
+    state: &EngineState,
+    candidates: &[Event],
+) -> i64 {
+    let candidate_ids: BTreeSet<&str> = candidates.iter().map(|ev| ev.id.as_str()).collect();
+    let min_remaining_seq = state
+        .synced_events
+        .values()
+        .filter(|ev| !candidate_ids.contains(ev.id.as_str()))
+        .filter_map(|ev| ev.seq)
+        .min()
+        .unwrap_or(i64::MAX);
+    let max_candidate_seq = candidates
+        .iter()
+        .filter_map(|ev| ev.seq)
+        .filter(|&seq| seq < min_remaining_seq)
+        .max()
+        .unwrap_or(0);
+    base.compacted_up_to_seq.max(max_candidate_seq)
 }
 
 fn peer_safe_clock(state: &EngineState, now_ms: i64, active_window: i64) -> VectorClock {

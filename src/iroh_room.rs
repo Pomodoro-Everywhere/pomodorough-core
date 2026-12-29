@@ -6,6 +6,7 @@ use crate::{CoreError, check_input_len};
 
 const MAX_ROOM_PEERS: usize = 64;
 const MAX_ID_LEN: usize = 128;
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,14 +101,24 @@ fn plan_rotation_v1_json(raw: &str) -> Result<String, CoreError> {
     validate_room_state(&input.state)?;
     validate_id(&input.remove_peer_id, "removePeerId")?;
     validate_id(&input.rotated_by_device_id, "rotatedByDeviceId")?;
+    if input
+        .state
+        .revoked_peer_ids
+        .contains(&input.rotated_by_device_id)
+    {
+        return Err(CoreError::InvalidInput(
+            "revoked member cannot rotate room key".into(),
+        ));
+    }
     validate_secret(&input.new_room_secret)?;
-    if input.rotated_at_ms < 1 {
+    if !(1..=MAX_SAFE_INTEGER).contains(&input.rotated_at_ms) {
         return Err(CoreError::InvalidInput("invalid rotatedAtMs".into()));
     }
     let next_epoch = input
         .state
         .key_epoch
         .checked_add(1)
+        .filter(|&e| e <= MAX_SAFE_INTEGER as u64)
         .ok_or_else(|| CoreError::InvalidInput("keyEpoch overflow".into()))?;
     input.state.active_peer_ids.remove(&input.remove_peer_id);
     input.state.revoked_peer_ids.insert(input.remove_peer_id);
@@ -177,7 +188,7 @@ fn authorize_peer_v1_json(raw: &str) -> Result<String, CoreError> {
 
 fn validate_room_state(state: &RoomMembershipState) -> Result<(), CoreError> {
     validate_id(&state.room_id, "roomId")?;
-    if state.key_epoch < 1 {
+    if state.key_epoch < 1 || state.key_epoch > MAX_SAFE_INTEGER as u64 {
         return Err(CoreError::InvalidInput("invalid keyEpoch".into()));
     }
     if state.active_peer_ids.len() > MAX_ROOM_PEERS {
@@ -196,7 +207,16 @@ fn validate_rotation(
     if rotation.room_id != state.room_id {
         return Err(CoreError::InvalidInput("mismatched rotation roomId".into()));
     }
-    if rotation.from_key_epoch != state.key_epoch || rotation.to_key_epoch <= state.key_epoch {
+    validate_id(&rotation.rotated_by_device_id, "rotatedByDeviceId")?;
+    if !(1..=MAX_SAFE_INTEGER).contains(&rotation.rotated_at_ms) {
+        return Err(CoreError::InvalidInput("invalid rotatedAtMs".into()));
+    }
+    let expected_next = state
+        .key_epoch
+        .checked_add(1)
+        .filter(|&e| e <= MAX_SAFE_INTEGER as u64)
+        .ok_or_else(|| CoreError::InvalidInput("keyEpoch overflow".into()))?;
+    if rotation.from_key_epoch != state.key_epoch || rotation.to_key_epoch != expected_next {
         return Err(CoreError::InvalidInput("invalid rotation keyEpoch".into()));
     }
     if state

@@ -969,3 +969,138 @@ fn iroh_room_key_rotation_revokes_member_and_updates_retained_peers() {
     );
     assert_eq!(auth_ok["authorized"], true);
 }
+
+#[test]
+fn core_review_regression_guards() {
+    let now = 1_766_728_800_000_i64;
+    // 1. Unacked snapshot-covered pending edit is archived instead of silently dropped.
+    let mut state = empty_state("dev-a");
+    state = call(
+        "eventLog.engine.recordAction.v1",
+        json!({
+            "state": state,
+            "action": { "type": "pref.autoStart", "enabled": true },
+            "nowMs": now,
+            "eventId": "ev-unacked"
+        }),
+    )["state"]
+        .clone();
+    let snap_resp = json!({
+        "serverTimeMs": now + 1_000,
+        "logEpoch": 1,
+        "reset": false,
+        "headSeq": 5,
+        "baseSeq": 5,
+        "hasMore": false,
+        "snapshot": { "version": 1, "compactedUpToSeq": 5, "compactedAtMs": now, "vectorClock": { "dev-a": 1 } },
+        "acks": [],
+        "events": []
+    });
+    let applied = call(
+        "eventLog.engine.applySyncResponse.v1",
+        json!({ "state": state, "response": snap_resp }),
+    );
+    assert!(
+        applied["state"]["pendingEvents"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        applied["state"]["rejectedEvents"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(applied["state"]["rejectedEvents"][0]["id"], "ev-unacked");
+
+    // 2. Clock-skew restamping clamps P2P future events and restamps overflow pending too.
+    let mut skew_state = empty_state("dev-skew");
+    for i in 1..=3 {
+        skew_state = call(
+            "eventLog.engine.recordAction.v1",
+            json!({
+                "state": skew_state,
+                "action": { "type": "pref.autoStart", "enabled": i % 2 == 0 },
+                "nowMs": now + 900_000 + i,
+                "eventId": format!("sk-{i}")
+            }),
+        )["state"]
+            .clone();
+    }
+    let skew_resp = json!({
+        "serverTimeMs": now,
+        "logEpoch": 2,
+        "reset": false,
+        "headSeq": 0,
+        "baseSeq": 0,
+        "hasMore": false,
+        "acks": [{ "id": "sk-1", "status": "rejected", "code": "clock_skew" }],
+        "events": []
+    });
+    let restamped = call(
+        "eventLog.engine.applySyncResponse.v1",
+        json!({ "state": skew_state, "response": skew_resp }),
+    );
+    assert_eq!(restamped["state"]["logEpoch"], 2);
+    for i in 1..=3 {
+        let at = restamped["state"]["pendingEvents"][format!("sk-{i}")]["atMs"]
+            .as_i64()
+            .unwrap();
+        assert!(
+            at <= now + 10_000,
+            "overflow pending event sk-{i} should be restamped too"
+        );
+    }
+
+    // 3. Rotation mints fresh event IDs so rebased events cannot collide with old device_id.
+    let rotated = call(
+        "eventLog.engine.rotateDeviceId.v1",
+        json!({ "state": restamped["state"], "newDeviceId": "dev-fresh" }),
+    );
+    let pending_keys: Vec<String> = rotated["state"]["pendingEvents"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(pending_keys.len(), 3);
+    assert!(pending_keys.iter().all(|k| k.starts_with("rot-")));
+
+    // 4. Iroh rotation rejects epoch jumps and revoked planners.
+    let room = json!({
+        "roomId": "r1",
+        "keyEpoch": 1,
+        "activePeerIds": ["p1", "p2"],
+        "revokedPeerIds": ["p-rev"]
+    });
+    let bad_plan = pomodorough_core::dispatch_json(
+        "iroh.planRotation.v1",
+        &json!({
+            "state": room,
+            "removePeerId": "p2",
+            "newRoomSecret": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "rotatedByDeviceId": "p-rev",
+            "rotatedAtMs": now
+        })
+        .to_string(),
+    );
+    assert!(bad_plan.is_err());
+    let bad_jump = pomodorough_core::dispatch_json(
+        "iroh.applyRotation.v1",
+        &json!({
+            "state": room,
+            "localPeerId": "p1",
+            "rotation": {
+                "type": "room_key_rotate",
+                "roomId": "r1",
+                "fromKeyEpoch": 1,
+                "toKeyEpoch": 99,
+                "newRoomSecret": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "revokedPeerIds": ["p2"],
+                "rotatedByDeviceId": "p1",
+                "rotatedAtMs": now
+            }
+        })
+        .to_string(),
+    );
+    assert!(bad_jump.is_err());
+}
