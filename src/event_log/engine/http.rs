@@ -103,6 +103,9 @@ fn apply_sync_response(
         prev_epoch,
     );
     let restamped_count = restamp_skewed_events(&mut state, &skewed_ids, response.server_time_ms);
+    if response.snapshot.is_some() {
+        prune_covered_pending_except(&mut state, &skewed_ids);
+    }
     advance_origin_seq(&mut state, response.origin_head);
     append_rejected_archive(&mut state, &rejected);
     let fingerprint_mismatch = check_fingerprint(&state, &response)?;
@@ -233,6 +236,11 @@ fn retain_acknowledged_pending(
     compacted: &BTreeMap<String, i64>,
     empty_reset: bool,
 ) {
+    if empty_reset && ack.status == "accepted" {
+        state.pending_events.remove(&ack.id);
+        state.restamp_attempts.remove(&ack.id);
+        return;
+    }
     let mut covered = false;
     if let Some(pending) = state.pending_events.get(&ack.id) {
         let floor = compacted.get(&pending.device_id).copied().unwrap_or(0);
@@ -241,10 +249,25 @@ fn retain_acknowledged_pending(
             state.synced_events.insert(ack.id.clone(), pending.clone());
         }
     }
-    if covered || (empty_reset && ack.status == "accepted") {
+    if covered {
         state.pending_events.remove(&ack.id);
         state.restamp_attempts.remove(&ack.id);
     }
+}
+
+fn prune_covered_pending_except(state: &mut EngineState, keep_ids: &[String]) {
+    let keep_set: BTreeSet<&str> = keep_ids.iter().map(String::as_str).collect();
+    let compacted = snapshot_clock(&state.snapshot);
+    state.pending_events.retain(|id, ev| {
+        if keep_set.contains(id.as_str()) {
+            return true;
+        }
+        let keep = ev.origin_seq > compacted.get(&ev.device_id).copied().unwrap_or(0);
+        if !keep {
+            state.restamp_attempts.remove(id);
+        }
+        keep
+    });
 }
 
 fn handle_rejected_ack(
