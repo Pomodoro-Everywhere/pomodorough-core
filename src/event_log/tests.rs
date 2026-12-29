@@ -1008,6 +1008,107 @@ fn later_legacy_pause_does_not_shorten_earlier_finish() {
 }
 
 #[test]
+fn dated_pause_beats_inferred_legacy_elapsed() {
+    let now = BASE_MS + 150000;
+    let first = focus_start("x", 0);
+    let a = compact(None, &[first.clone(), control("finish", 70000, 0)], 2, now);
+    let old = |id: &str, at, elapsed| {
+        let mut pause = control("pause", at, elapsed);
+        let mut finish = control("finish", at + 15000, 0);
+        for (kind, event) in [("p", &mut pause), ("f", &mut finish)] {
+            event["id"] = json!(format!("{kind}{id}"));
+            event["deviceId"] = event["id"].clone();
+        }
+        legacy_checkpoint(&[first.clone(), pause, finish], false)
+    };
+    let b = old("b", 75000, 10000);
+    let d = old("d", 65000, 20000);
+    let pause = control("pause", 5000, 5000);
+    let c = compact(None, &[first.clone(), pause.clone()], 2, now);
+    let ab = merge_snaps(&a, &b);
+    for base in [
+        merge_snaps(&ab, &c),
+        merge_snaps(&a, &merge_snaps(&b, &c)),
+        merge_snaps(&merge_snaps(&a, &c), &b),
+    ] {
+        assert_eq!(
+            reduce(Some(&base), &[], now)["history"][0]["elapsedMs"],
+            5000
+        );
+    }
+    assert_eq!(
+        reduce(Some(&ab), &[pause], now)["history"][0]["elapsedMs"],
+        5000
+    );
+    assert_eq!(
+        merge_snaps(&ab, &d)["sessions"],
+        merge_snaps(&merge_snaps(&a, &d), &b)["sessions"]
+    );
+}
+
+#[test]
+fn earlier_live_finish_accepts_dated_pause() {
+    let now = BASE_MS + 150000;
+    let first = focus_start("x", 0);
+    let mut later = control("finish", 50000, 0);
+    later["id"] = json!("later");
+    later["deviceId"] = json!("later");
+    for end in [later, focus_start("y", 50000)] {
+        let base = legacy_checkpoint(&[first.clone(), control("pause", 30000, 10000), end], false);
+        let earlier = compact(Some(&base), &[control("finish", 20000, 0)], 4, now);
+        assert_eq!(earlier["sessions"]["x"]["elapsedAtAnchorMs"], 20000);
+        let mut pause = control("pause", 5000, 5000);
+        pause["deviceId"] = json!("early");
+        pause["id"] = json!("early");
+        assert_eq!(
+            reduce(Some(&earlier), &[pause], now)["history"][0]["elapsedMs"],
+            5000
+        );
+    }
+}
+
+#[test]
+fn archived_restart_keeps_intermediate_edit() {
+    let now = BASE_MS + 150000;
+    let a = compact(
+        None,
+        &[restart("first", 0, 300000), draft_edit(80000)],
+        2,
+        now,
+    );
+    let b = compact(None, &[restart("second", 75000, 60000)], 1, now);
+    let c = compact(None, &[restart("third", 95000, 60000)], 1, now);
+    for base in [
+        merge_snaps(&merge_snaps(&a, &b), &c),
+        merge_snaps(&a, &merge_snaps(&b, &c)),
+    ] {
+        assert_eq!(
+            base["sessions"]["x"]["replacedSessions"][1]["taskId"],
+            task_id_for("Draft")
+        );
+    }
+}
+
+#[test]
+fn archived_restart_bounds_prior_terminal() {
+    let now = BASE_MS + 150000;
+    let c = compact(None, &[restart("next", 20000, 60000)], 1, now);
+    for displaced in [false, true] {
+        let mut prior = vec![focus_start("x", 0)];
+        if displaced {
+            prior.push(focus_start("y", 15000));
+        }
+        let a = compact(None, &prior, prior.len() as i64, now);
+        prior.push(control("pause", 30000, 15000));
+        let b = compact(None, &prior, prior.len() as i64, now);
+        assert_eq!(
+            merge_snaps(&merge_snaps(&a, &b), &c)["sessions"]["x"]["replacedSessions"],
+            merge_snaps(&a, &merge_snaps(&b, &c))["sessions"]["x"]["replacedSessions"]
+        );
+    }
+}
+
+#[test]
 fn archived_cancellation_is_stable() {
     let now = BASE_MS + 150000;
     let prior = [focus_start("x", 0), control("cancel", 10000, 10000)];
