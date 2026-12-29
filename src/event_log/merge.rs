@@ -482,6 +482,7 @@ fn truncate_replaced_session(session: &mut SnapshotSession, end: &VersionKey) {
     session.legacy_cancellations.retain(|key| key < end);
     session.later_finishes.retain(|key| key < end);
     if session.last_version >= *end && !session.displaced_legacy_pause() {
+        session.inferred_elapsed_ms = session.legacy_elapsed_bound();
         session.pre_auto_anchor_at_ms = None;
         session.pre_auto_elapsed_ms = None;
         session.last_intent_type = None;

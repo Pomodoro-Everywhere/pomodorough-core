@@ -575,7 +575,9 @@ fn completed_before_late_control(
     }
     parent.observations.retain(|(v, _, _)| v < child);
     if parent.observations.is_empty()
-        && (!parent.legacy_pauses.is_empty() || session.incomplete_legacy_terminal())
+        && (!parent.legacy_pauses.is_empty()
+            || session.incomplete_legacy_terminal()
+            || session.inferred_elapsed_ms.is_some())
     {
         return false;
     }
@@ -1359,6 +1361,7 @@ fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
         Some((v, elapsed, true)) => (v, *elapsed),
         // A later activation can replace the cancelled status but not its elapsed evidence.
         None if session.incomplete_legacy_terminal()
+            || session.inferred_elapsed_ms.is_some()
             || session.legacy_pauses.iter().any(|(boundary, elapsed)| {
                 key < boundary && *elapsed < session.elapsed_limit_ms()
             })

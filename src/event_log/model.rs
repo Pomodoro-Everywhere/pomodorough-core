@@ -370,6 +370,10 @@ impl SnapshotSession {
             if self.status == "cancelled" {
                 self.cancellations.insert(key.clone());
                 self.legacy_cancellations.insert(key.clone());
+                if self.last_activation_version.is_empty() {
+                    self.last_activation_version
+                        .clone_from(&self.started_version);
+                }
             } else if self.last_activation_version.is_empty() {
                 self.last_activation_version = key.clone();
             }
@@ -452,12 +456,13 @@ impl SnapshotSession {
                 && self.last_activation_version < self.last_version)
         {
             self.elapsed_at_anchor_ms = self.elapsed_at_anchor_ms.min(self.elapsed_limit_ms());
-            if self.last_activation_version.is_empty()
-                && self.elapsed_at_anchor_ms == self.elapsed_limit_ms()
-            {
-                self.elapsed_at_anchor_ms = self
-                    .inferred_elapsed_ms
-                    .unwrap_or(self.elapsed_at_anchor_ms);
+            if let Some(bound) = self.inferred_elapsed_ms.filter(|_| {
+                self.last_activation_version.is_empty()
+                    && self.elapsed_at_anchor_ms == self.elapsed_limit_ms()
+            }) {
+                self.last_activation_version
+                    .clone_from(&self.started_version);
+                self.elapsed_at_anchor_ms = bound;
             }
             return;
         }
@@ -472,8 +477,9 @@ impl SnapshotSession {
         self.last_activation_version = anchor;
         if self.uses_inferred_elapsed() {
             self.elapsed_at_anchor_ms = self
-                .elapsed_at_anchor_ms
-                .min(self.inferred_elapsed_ms.unwrap());
+                .inferred_elapsed_ms
+                .unwrap()
+                .min(self.elapsed_limit_ms());
         }
     }
 
