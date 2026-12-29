@@ -23,7 +23,8 @@ pub(super) fn apply_with_dependencies(
     now_ms: i64,
     pending: BTreeMap<String, Event>,
 ) -> ReducedLog {
-    let mut materialized = take_legacy_children(&mut state, &pending);
+    let mut paused = BTreeMap::new();
+    let mut materialized = take_legacy_children(&mut state, &pending, &mut paused);
     let mut controls = recovered_controls(&materialized, &pending);
     let events = ordered_events(events, pending);
     let mut vector_clock = state.vector_clock.clone();
@@ -44,9 +45,7 @@ pub(super) fn apply_with_dependencies(
         max_at_ms = max_at_ms.max(event.at_ms);
         let legacy = materialized.remove(&event.id);
         let outcome = apply_single(&mut state, event);
-        if let Some(child) = legacy {
-            restore_accepted_child(&mut state, child);
-        }
+        restore_child_evidence(&mut state, legacy, paused.remove(&version), version);
         if !internal {
             outcomes.insert(outcome.0, outcome.1);
         }
@@ -64,6 +63,23 @@ pub(super) fn apply_with_dependencies(
         vector_clock,
         max_at_ms,
         outcomes,
+    }
+}
+
+fn restore_child_evidence(
+    state: &mut EventLogSnapshot,
+    child: Option<SnapshotSession>,
+    paused: Option<String>,
+    version: VersionKey,
+) {
+    if let Some(child) = child {
+        restore_accepted_child(state, child);
+    }
+    if let Some(s) = paused
+        .and_then(|id| state.sessions.get_mut(&id))
+        .filter(|s| s.prior_starts.contains(&version))
+    {
+        s.prior_paused_starts.insert(version);
     }
 }
 
@@ -92,6 +108,7 @@ fn ordered_events(events: Vec<Event>, pending: BTreeMap<String, Event>) -> Vec<(
 fn take_legacy_children(
     state: &mut EventLogSnapshot,
     pending: &BTreeMap<String, Event>,
+    paused: &mut BTreeMap<VersionKey, String>,
 ) -> BTreeMap<String, SnapshotSession> {
     if pending.is_empty() {
         return Default::default();
@@ -110,9 +127,7 @@ fn take_legacy_children(
             let key = VersionKey::from_event(event);
             for child in children.values_mut().filter(|s| s.timer_id == *timer_id) {
                 if child.started_version > key {
-                    child.prior_starts.remove(&key);
-                    child.prior_paused_starts.remove(&key);
-                    child.prior_limits.retain(|(v, _)| v != &key);
+                    detach_start(child, &key, paused);
                 }
             }
             let Some(session) = state.sessions.get_mut(timer_id) else {
@@ -123,9 +138,7 @@ fn take_legacy_children(
                     children.insert(event.id.clone(), child);
                 }
             } else if session.started_version > key {
-                session.prior_starts.remove(&key);
-                session.prior_paused_starts.remove(&key);
-                session.prior_limits.retain(|(v, _)| v != &key);
+                detach_start(session, &key, paused);
             }
         }
     }
@@ -133,6 +146,18 @@ fn take_legacy_children(
         child.retain_legacy_anchor();
     }
     children
+}
+
+fn detach_start(
+    session: &mut SnapshotSession,
+    key: &VersionKey,
+    paused: &mut BTreeMap<VersionKey, String>,
+) {
+    session.prior_starts.remove(key);
+    if session.prior_paused_starts.remove(key) {
+        paused.insert(key.clone(), session.timer_id.clone());
+    }
+    session.prior_limits.retain(|(v, _)| v != key);
 }
 
 struct ChildInterval {
@@ -540,7 +565,9 @@ fn completed_before_late_control(
         return false;
     }
     parent.observations.retain(|(v, _, _)| v < child);
-    if parent.observations.is_empty() && !parent.legacy_pauses.is_empty() {
+    if parent.observations.is_empty()
+        && (!parent.legacy_pauses.is_empty() || session.incomplete_legacy_terminal())
+    {
         return false;
     }
     let activation = parent
@@ -865,6 +892,7 @@ fn apply_timer_cancel(
         if version < existing.last_version {
             existing.resolve_finish();
             reconcile_late_overlapping_sessions(state);
+            return EventOutcome::applied();
         }
         return EventOutcome::ignored("timer already finished");
     }
@@ -1308,20 +1336,9 @@ fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
         Some((_, _, false)) => return false,
         Some((v, elapsed, true)) => (v, *elapsed),
         // A later activation can replace the cancelled status but not its elapsed evidence.
-        None if session
-            .observations
-            .first()
-            .is_some_and(|(version, elapsed, _)| {
-                session.legacy_cancellations.contains(version)
-                    && *elapsed < session.elapsed_limit_ms()
-            }) =>
-        {
-            return false;
-        }
-        None if session.elapsed_at_anchor_ms < session.elapsed_limit_ms()
-            && (session.displaced_legacy_pause()
-                || (session.explicitly_finished()
-                    && session.last_activation_version.is_empty())) =>
+        None if session.incomplete_legacy_terminal()
+            || (session.elapsed_at_anchor_ms < session.elapsed_limit_ms()
+                && session.displaced_legacy_pause()) =>
         {
             return false;
         }
