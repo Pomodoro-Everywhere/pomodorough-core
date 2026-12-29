@@ -427,6 +427,35 @@ fn merge_replaced_sessions(winner: &mut SnapshotSession, other: &mut SnapshotSes
         }
         winner.replaced_sessions = previous.into_values().collect();
     }
+    let mut end = &winner.started_version;
+    for previous in winner.replaced_sessions.iter_mut().rev() {
+        truncate_replaced_session(previous, end);
+        end = &previous.started_version;
+    }
+}
+
+// Later controls belong to the next incarnation, regardless of merge order.
+fn truncate_replaced_session(session: &mut SnapshotSession, end: &VersionKey) {
+    session.task_edits.retain(|(key, _)| key < end);
+    if let Some((version, id)) = session.task_edits.last() {
+        session.task_version.clone_from(version);
+        session.task_id.clone_from(id);
+    }
+    if session.task_edits.len() == 1 && session.task_version == session.started_version {
+        session.task_edits.clear();
+    }
+    session.observations.retain(|(key, _, _)| key < end);
+    session.cancellations.retain(|key| key < end);
+    session.legacy_cancellations.retain(|key| key < end);
+    session.later_finishes.retain(|key| key < end);
+    if session.last_version >= *end {
+        session.last_intent_type = None;
+        session.last_activation_version = session.observations.last().map_or_else(
+            || session.started_version.clone(),
+            |(key, _, _)| key.clone(),
+        );
+        super::reducer::restore_displaced(session);
+    }
 }
 
 fn merge_finish_evidence(winner: &mut SnapshotSession, other: &mut SnapshotSession) {
