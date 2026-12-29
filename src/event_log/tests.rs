@@ -977,6 +977,37 @@ fn nested_legacy_checkpoint(prior: &[Value], now: i64) -> Value {
 }
 
 #[test]
+fn legacy_retarget_after_restart_is_not_archived() {
+    let old = legacy_checkpoint(&[focus_start("x", 0), draft_edit(30000)], false);
+    let next = compact(None, &[restart("next", 20000, 60000)], 1, BASE_MS + 85000);
+    let joined = merge_snaps(&old, &next);
+    let prior = &joined["sessions"]["x"]["replacedSessions"][0];
+    assert!(prior["taskId"].is_null());
+    assert_eq!(prior["taskVersion"], prior["startedVersion"]);
+}
+
+#[test]
+fn later_legacy_pause_does_not_shorten_earlier_finish() {
+    let first = focus_start("x", 0);
+    let mut later = control("finish", 20000, 0);
+    later["id"] = json!("later");
+    later["deviceId"] = json!("later");
+    let old = legacy_checkpoint(
+        &[first.clone(), control("pause", 15000, 5000), later],
+        false,
+    );
+    let next = compact(
+        None,
+        &[first, control("finish", 10000, 0)],
+        2,
+        BASE_MS + 85000,
+    );
+    for joined in [merge_snaps(&old, &next), merge_snaps(&next, &old)] {
+        assert_eq!(joined["sessions"]["x"]["elapsedAtAnchorMs"], 10000);
+    }
+}
+
+#[test]
 fn archived_cancellation_is_stable() {
     let now = BASE_MS + 150000;
     let prior = [focus_start("x", 0), control("cancel", 10000, 10000)];
