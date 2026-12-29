@@ -222,8 +222,10 @@ fn restore_after_finish(old: &mut SnapshotSession, start: &SnapshotSession) {
 fn preserve_interruptions(old: &mut SnapshotSession, start: &SnapshotSession) {
     old.retain_legacy_anchor();
     old.prior_starts.insert(old.started_version.clone());
-    old.prior_limits
-        .insert((old.started_version.clone(), old.elapsed_limit_ms()));
+    if old.legacy_pauses.is_empty() {
+        old.prior_limits
+            .insert((old.started_version.clone(), old.elapsed_limit_ms()));
+    }
     // Legacy finished sessions retain the activation key without its observation.
     if old.last_activation_version > old.started_version
         && old.last_activation_version < start.started_version

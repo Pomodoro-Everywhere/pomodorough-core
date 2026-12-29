@@ -23,32 +23,27 @@ pub(super) fn apply_with_dependencies(
     now_ms: i64,
     pending: BTreeMap<String, Event>,
 ) -> ReducedLog {
-    let (mut materialized, mut intervals) = take_legacy_children(&mut state, &pending);
+    let mut materialized = take_legacy_children(&mut state, &pending);
+    let mut controls = recovered_controls(&materialized, &pending);
     let events = ordered_events(events, pending);
-    let compacted_clock = state.vector_clock.clone();
-    let mut vector_clock = compacted_clock.clone();
+    let mut vector_clock = state.vector_clock.clone();
     let mut max_at_ms = state.compacted_at_ms;
     let mut outcomes = BTreeMap::new();
 
     for (event, internal) in events {
-        let covered =
-            compacted_clock.get(&event.device_id).copied().unwrap_or(0) >= event.origin_seq;
-        if covered && !internal {
-            outcomes.insert(
-                event.id,
-                EventOutcome::duplicate("already covered by compacted snapshot"),
-            );
+        let version = VersionKey::from_event(&event);
+        while let Some((key, control)) = controls.next_if(|(v, _)| v < &version) {
+            control.apply(&mut state, key);
+        }
+        if !internal && already_compacted(&state, &event) {
+            let outcome = EventOutcome::duplicate("already covered by compacted snapshot");
+            outcomes.insert(event.id, outcome);
             continue;
         }
         advance_clock(&mut vector_clock, &event.device_id, event.origin_seq);
         max_at_ms = max_at_ms.max(event.at_ms);
-        let legacy = materialized
-            .remove(&event.id)
-            .map(|child| recover_earlier_start(&mut state, child));
+        let legacy = materialized.remove(&event.id);
         let outcome = apply_single(&mut state, event);
-        if let Some(interval) = intervals.remove(&outcome.0) {
-            interval.restore_if_accepted(&mut state);
-        }
         if let Some(child) = legacy {
             restore_accepted_child(&mut state, child);
         }
@@ -57,6 +52,9 @@ pub(super) fn apply_with_dependencies(
         }
     }
 
+    for (key, control) in controls {
+        control.apply(&mut state, key);
+    }
     reconcile_late_overlapping_sessions(&mut state);
     auto_complete_all(&mut state, now_ms);
     resolve_all_task_edits(&mut state);
@@ -67,6 +65,15 @@ pub(super) fn apply_with_dependencies(
         max_at_ms,
         outcomes,
     }
+}
+
+fn already_compacted(state: &EventLogSnapshot, event: &Event) -> bool {
+    state
+        .vector_clock
+        .get(&event.device_id)
+        .copied()
+        .unwrap_or(0)
+        >= event.origin_seq
 }
 
 fn ordered_events(events: Vec<Event>, pending: BTreeMap<String, Event>) -> Vec<(Event, bool)> {
@@ -85,15 +92,11 @@ fn ordered_events(events: Vec<Event>, pending: BTreeMap<String, Event>) -> Vec<(
 fn take_legacy_children(
     state: &mut EventLogSnapshot,
     pending: &BTreeMap<String, Event>,
-) -> (
-    BTreeMap<String, SnapshotSession>,
-    BTreeMap<String, ChildInterval>,
-) {
+) -> BTreeMap<String, SnapshotSession> {
     if pending.is_empty() {
         return Default::default();
     }
     let mut children = std::mem::take(&mut state.recovered_children);
-    let mut intervals = BTreeMap::new();
     let mut starts: Vec<_> = pending.values().collect();
     starts.sort_by_cached_key(|e| VersionKey::from_event(e));
     // Split newest first: one peer may know a control but lack its start.
@@ -108,7 +111,7 @@ fn take_legacy_children(
             for child in children.values_mut().filter(|s| s.timer_id == *timer_id) {
                 if child.started_version > key {
                     child.prior_starts.remove(&key);
-                    remove_child_interval(child, &key).merge_into(&mut intervals, &event.id);
+                    child.prior_limits.retain(|(v, _)| v != &key);
                 }
             }
             let Some(session) = state.sessions.get_mut(timer_id) else {
@@ -120,11 +123,11 @@ fn take_legacy_children(
                 }
             } else if session.started_version > key {
                 session.prior_starts.remove(&key);
-                remove_child_interval(session, &key).merge_into(&mut intervals, &event.id);
+                session.prior_limits.retain(|(v, _)| v != &key);
             }
         }
     }
-    (children, intervals)
+    children
 }
 
 struct ChildInterval {
@@ -137,16 +140,6 @@ struct ChildInterval {
 }
 
 impl ChildInterval {
-    fn merge_into(mut self, intervals: &mut BTreeMap<String, Self>, id: &str) {
-        if let Some(peer) = intervals.remove(id) {
-            self.controls.extend(peer.controls);
-            self.finishes.extend(peer.finishes);
-            self.resumes.extend(peer.resumes);
-            self.stops.extend(peer.stops);
-        }
-        intervals.insert(id.to_owned(), self);
-    }
-
     fn restore_if_accepted(self, state: &mut EventLogSnapshot) {
         if state
             .sessions
@@ -190,17 +183,72 @@ impl ChildInterval {
     }
 }
 
-fn recover_earlier_start(
-    state: &mut EventLogSnapshot,
-    mut child: SnapshotSession,
-) -> SnapshotSession {
-    if let Some(mut previous) = state.sessions.remove(&child.timer_id) {
-        if previous.started_version < child.started_version {
-            previous = recover_previous(&mut child, previous);
-        }
-        state.sessions.insert(child.timer_id.clone(), previous);
+enum RecoveredControl {
+    Finish(String),
+    Clear(String),
+    Cancel(String, i64),
+    Activation(String, i64, bool),
+}
+
+impl RecoveredControl {
+    fn apply(self, state: &mut EventLogSnapshot, key: VersionKey) {
+        match self {
+            Self::Finish(id) => apply_timer_finish(state, key, id),
+            Self::Clear(id) => apply_timer_clear(state, key, id),
+            Self::Cancel(id, elapsed) => apply_timer_cancel(state, key, id, elapsed),
+            Self::Activation(id, elapsed, running) => apply_timer_activation(
+                state,
+                key,
+                id,
+                elapsed,
+                if running { "running" } else { "paused" },
+            ),
+        };
     }
-    child
+}
+
+// Controls target the timer ID, even when a conditional restart is rejected.
+fn recovered_controls(
+    children: &BTreeMap<String, SnapshotSession>,
+    pending: &BTreeMap<String, Event>,
+) -> std::iter::Peekable<std::collections::btree_map::IntoIter<VersionKey, RecoveredControl>> {
+    use RecoveredControl::*;
+    let mut controls = BTreeMap::new();
+    for child in children.values() {
+        let id = &child.timer_id;
+        for key in child.prior_finishes.iter().chain(&child.later_finishes) {
+            controls.insert(key.clone(), Finish(id.clone()));
+        }
+        if child.explicitly_finished() {
+            controls.insert(child.last_version.clone(), Finish(id.clone()));
+        }
+        if let Some(key) = &child.cleared_at {
+            controls.insert(key.clone(), Clear(id.clone()));
+        }
+        for (key, elapsed) in &child.prior_resumes {
+            controls.insert(key.clone(), Activation(id.clone(), *elapsed, true));
+        }
+        for (key, elapsed, cancel) in &child.prior_stops {
+            controls.insert(
+                key.clone(),
+                if *cancel {
+                    Cancel(id.clone(), *elapsed)
+                } else {
+                    Activation(id.clone(), *elapsed, false)
+                },
+            );
+        }
+        for (key, elapsed, running) in &child.observations {
+            let action = if child.cancellations.contains(key) {
+                Cancel(id.clone(), *elapsed)
+            } else {
+                Activation(id.clone(), *elapsed, *running)
+            };
+            controls.insert(key.clone(), action);
+        }
+    }
+    controls.retain(|key, _| !pending.contains_key(&key.id));
+    controls.into_iter().peekable()
 }
 
 pub(super) fn recover_previous(
@@ -483,6 +531,9 @@ fn completed_before_late_control(
         return false;
     }
     parent.observations.retain(|(v, _, _)| v < child);
+    if parent.observations.is_empty() && !parent.legacy_pauses.is_empty() {
+        return false;
+    }
     let activation = parent
         .observations
         .last()
