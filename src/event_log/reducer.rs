@@ -919,7 +919,6 @@ fn apply_timer_clear(
     timer_id: String,
 ) -> EventOutcome {
     auto_complete_all(state, version.at_ms);
-    let boundaries = interruption_boundaries(state);
     let Some(target) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer cannot be cleared");
     };
@@ -938,6 +937,7 @@ fn apply_timer_retarget(
 ) -> EventOutcome {
     reconcile_late_overlapping_sessions(state);
     auto_complete_all(state, version.at_ms);
+    let boundaries = interruption_boundaries(state);
     let Some(target) = state.sessions.get_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not the active focus timer");
     };

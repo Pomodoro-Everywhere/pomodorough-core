@@ -429,12 +429,7 @@ fn merge_replaced_sessions(winner: &mut SnapshotSession, other: &mut SnapshotSes
     }
 }
 
-fn merge_observations(
-    winner: &mut SnapshotSession,
-    mut other: SnapshotSession,
-    max_act: VersionKey,
-) {
-    merge_replaced_sessions(winner, &mut other);
+fn merge_finish_evidence(winner: &mut SnapshotSession, other: &mut SnapshotSession) {
     if other.explicitly_finished() && other.last_version > winner.last_version {
         if winner.explicitly_finished()
             && other.started_version == winner.started_version
@@ -448,6 +443,15 @@ fn merge_observations(
         }
         winner.later_finishes.insert(other.last_version.clone());
     }
+}
+
+fn merge_observations(
+    winner: &mut SnapshotSession,
+    mut other: SnapshotSession,
+    max_act: VersionKey,
+) {
+    merge_replaced_sessions(winner, &mut other);
+    merge_finish_evidence(winner, &mut other);
     winner.later_finishes.extend(other.later_finishes);
     winner.prior_starts.extend(other.prior_starts);
     winner.prior_limits.extend(other.prior_limits);
