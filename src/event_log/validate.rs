@@ -53,7 +53,11 @@ pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreE
             matches!(&event.action, EventAction::TimerStart { timer_id, after_timer_id: Some(_), .. }
                 if timer_id == &session.timer_id && super::model::VersionKey::from_event(event) == session.started_version)
         });
-        if !valid {
+        let overlaps = snapshot
+            .sessions
+            .get(&session.timer_id)
+            .is_some_and(|live| live.started_version == session.started_version);
+        if !valid || overlaps {
             return Err(CoreError::InvalidInput("invalid recovered child".into()));
         }
         validate_snapshot_sessions([(&session.timer_id, session)])?;

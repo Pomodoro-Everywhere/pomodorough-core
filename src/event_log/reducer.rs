@@ -689,6 +689,37 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
     }
 }
 
+fn prior_control_outcome(session: &SnapshotSession, key: &VersionKey, stale: &str) -> EventOutcome {
+    let start = session.prior_starts.range(..key).next_back();
+    if key >= &session.started_version || start.is_none() {
+        return EventOutcome::ignored(stale);
+    }
+    if session.prior_finishes.range(..key).next_back() > start {
+        return EventOutcome::ignored(if stale == "stale timer finish" {
+            stale
+        } else {
+            "timer already finished"
+        });
+    }
+    EventOutcome::applied()
+}
+
+fn later_control_outcome(
+    session: &mut SnapshotSession,
+    key: &VersionKey,
+    stale: &str,
+) -> Option<EventOutcome> {
+    if session.status == "superseded" && key > &effective_activation_version(session) {
+        restore_displaced(session);
+    }
+    // An earlier observation applied in event order even if a later control now owns the timer.
+    match session.last_version.cmp(key) {
+        std::cmp::Ordering::Greater => Some(EventOutcome::applied()),
+        std::cmp::Ordering::Equal => Some(EventOutcome::ignored(stale)),
+        std::cmp::Ordering::Less => None,
+    }
+}
+
 fn apply_timer_activation(
     state: &mut EventLogSnapshot,
     version: VersionKey,
@@ -701,8 +732,9 @@ fn apply_timer_activation(
         return EventOutcome::ignored("timer does not exist");
     };
     if version <= existing.started_version {
+        let outcome = prior_control_outcome(existing, &version, "stale timer transition");
         remember_prior_activation(existing, version, status, observed_elapsed_ms);
-        return EventOutcome::ignored("stale timer transition");
+        return outcome;
     }
     existing.retain_legacy_anchor();
     existing
@@ -716,11 +748,8 @@ fn apply_timer_activation(
         reconcile_late_overlapping_sessions(state);
         return EventOutcome::applied();
     }
-    if existing.status == "superseded" && version > effective_activation_version(existing) {
-        restore_displaced(existing);
-    }
-    if existing.last_version >= version {
-        return EventOutcome::ignored("stale timer transition");
+    if let Some(outcome) = later_control_outcome(existing, &version, "stale timer transition") {
+        return outcome;
     }
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
@@ -758,8 +787,9 @@ fn apply_timer_finish(
         return EventOutcome::ignored("timer is not active");
     };
     if version <= existing.started_version || version == existing.last_version {
+        let outcome = prior_control_outcome(existing, &version, "stale timer finish");
         remember_prior_control(existing, version, true);
-        return EventOutcome::ignored("stale timer finish");
+        return outcome;
     }
     if existing.explicitly_finished() {
         if version > existing.last_version {
@@ -805,8 +835,9 @@ fn apply_timer_cancel(
         return EventOutcome::ignored("timer is not active");
     };
     if version <= existing.started_version {
+        let outcome = prior_control_outcome(existing, &version, "stale timer cancel");
         remember_prior_activation(existing, version, "cancelled", observed_elapsed_ms);
-        return EventOutcome::ignored("stale timer cancel");
+        return outcome;
     }
     existing.retain_legacy_anchor();
     existing.cancellations.insert(version.clone());
@@ -820,11 +851,8 @@ fn apply_timer_cancel(
         }
         return EventOutcome::ignored("timer already finished");
     }
-    if existing.status == "superseded" && version > effective_activation_version(existing) {
-        restore_displaced(existing);
-    }
-    if existing.last_version >= version {
-        return EventOutcome::ignored("stale timer cancel");
+    if let Some(outcome) = later_control_outcome(existing, &version, "stale timer cancel") {
+        return outcome;
     }
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);

@@ -895,6 +895,84 @@ fn rejected_legacy_break_returns_post_start_finish() {
 }
 
 #[test]
+fn legacy_pause_survives_both_restart_merge_groupings() {
+    let now = BASE_MS + 150000;
+    let prior = [
+        focus_start("x", 0),
+        control("pause", 10000, 10000),
+        focus_start("y", 70000),
+    ];
+    let next = [restart("second", 100000, 60000)];
+    let a = legacy_checkpoint(&prior, false);
+    let b = compact(None, &prior[..1], 1, now);
+    let c = compact(None, &next, 1, now);
+    let left = merge_snaps(&merge_snaps(&a, &b), &c);
+    let right = merge_snaps(&a, &merge_snaps(&b, &c));
+    let tail = [conditional_z("z", 65000, "x")];
+    let expected = reduce(None, &[&prior[..], &next, &tail].concat(), now);
+    assert_eq!(
+        reduce(Some(&right), &tail, now)["history"],
+        expected["history"]
+    );
+    assert_eq!(left, right);
+}
+
+#[test]
+fn resumed_legacy_parent_completes_before_restart() {
+    let now = BASE_MS + 150000;
+    let prior = [
+        focus_start("x", 0),
+        control("pause", 10000, 10000),
+        focus_start("y", 20000),
+    ];
+    let old = legacy_checkpoint(&prior, false);
+    let next = [
+        control("resume", 30000, 10000),
+        restart("second", 100000, 60000),
+    ];
+    let base = compact(Some(&old), &next, 5, now);
+    let tail = [conditional_z("z", 90000, "x")];
+    let expected = reduce(None, &[&prior[..], &next, &tail].concat(), now);
+    assert_eq!(
+        reduce(Some(&base), &tail, now)["history"],
+        expected["history"]
+    );
+}
+
+#[test]
+fn rejected_legacy_break_returns_unanchored_controls() {
+    let now = BASE_MS + 150000;
+    for kind in ["cancel", "pause", "resume", "finish"] {
+        let mut events = vec![focus_start("x", 0), legacy_z("again", 60000)];
+        if kind == "finish" {
+            events.push(on_z(control("pause", 62000, 2000)));
+        }
+        events.push(on_z(control(kind, 65000, 5000)));
+        let mut old = legacy_checkpoint(&events, true);
+        let z = old["sessions"]["z"].as_object_mut().unwrap();
+        for field in ["observations", "cancellations", "legacyCancellations"] {
+            z.remove(field);
+        }
+        events[1] = conditional_z("again", 60000, "x");
+        let current = compact(None, &events[..2], 2, now);
+        let peer = [focus_start("z", 10000)];
+        let joined = merge_snaps(&merge_snaps(&old, &current), &compact(None, &peer, 1, now));
+        let mut tail = control("pause", 5000, 5000);
+        tail["id"] = json!("parent-pause");
+        tail["deviceId"] = json!("parent-pause");
+        events.extend(peer);
+        events.push(tail.clone());
+        let expected = reduce(None, &events, now);
+        let actual = reduce(Some(&joined), &[tail], now);
+        assert_eq!(actual["history"], expected["history"], "{kind}");
+        assert_eq!(
+            actual["canonicalTimer"], expected["canonicalTimer"],
+            "{kind}"
+        );
+    }
+}
+
+#[test]
 fn displaced_legacy_pause_blocks_break_after_later_control() {
     let now = BASE_MS + 150000;
     let prior = [
