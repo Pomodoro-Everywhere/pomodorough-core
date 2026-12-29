@@ -31,6 +31,7 @@ mod reconciliation_duration_map;
 mod reconciliation_terminal_provenance;
 mod retarget_and_replay_pages;
 mod start_parse;
+mod sync_simulator;
 mod trusted_clock;
 mod unit_negative;
 mod unit_positive;

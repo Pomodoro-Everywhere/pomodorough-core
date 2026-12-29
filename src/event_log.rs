@@ -2,11 +2,27 @@ use std::collections::BTreeMap;
 
 use crate::{CoreError, check_input_len};
 
+mod batch_validate;
+mod engine;
 mod merge;
 pub(crate) mod model;
 mod project;
 mod reducer;
 mod validate;
+
+pub(crate) fn dispatch_event_log_operation(
+    operation: &str,
+    input: &str,
+) -> Option<Result<String, CoreError>> {
+    match operation {
+        "eventLog.reduce.v1" => Some(reduce_v1_json(input)),
+        "eventLog.compact.v1" => Some(compact_v1_json(input)),
+        "eventLog.mergeSnapshots.v1" => Some(merge_snapshots_v1_json(input)),
+        "eventLog.planPeerDelta.v1" => Some(plan_peer_delta_v1_json(input)),
+        "eventLog.validateBatch.v1" => Some(batch_validate::validate_batch_v1_json(input)),
+        _ => engine::dispatch_engine_operation(operation, input),
+    }
+}
 
 #[cfg(test)]
 mod tests;
