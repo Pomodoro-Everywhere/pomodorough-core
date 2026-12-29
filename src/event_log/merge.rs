@@ -276,6 +276,7 @@ fn retain_replaced_session(old: &mut SnapshotSession) {
 }
 
 fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
+    old.retain_legacy_anchor();
     retain_replaced_session(old);
     preserve_interruptions(old, start);
     // Retargets apply only to focus sessions, even when ordered after the restart.
@@ -440,6 +441,9 @@ fn truncate_replaced_session(session: &mut SnapshotSession, end: &VersionKey) {
     if let Some((version, id)) = session.task_edits.last() {
         session.task_version.clone_from(version);
         session.task_id.clone_from(id);
+    } else if &session.task_version >= end {
+        session.task_version.clone_from(&session.started_version);
+        session.task_id = None;
     }
     if session.task_edits.len() == 1 && session.task_version == session.started_version {
         session.task_edits.clear();
@@ -448,29 +452,30 @@ fn truncate_replaced_session(session: &mut SnapshotSession, end: &VersionKey) {
     session.cancellations.retain(|key| key < end);
     session.legacy_cancellations.retain(|key| key < end);
     session.later_finishes.retain(|key| key < end);
-    if session.last_version >= *end {
+    if session.last_version >= *end && !session.displaced_legacy_pause() {
+        session.pre_auto_anchor_at_ms = None;
+        session.pre_auto_elapsed_ms = None;
         session.last_intent_type = None;
         session.last_activation_version = session.observations.last().map_or_else(
             || session.started_version.clone(),
             |(key, _, _)| key.clone(),
         );
         super::reducer::restore_displaced(session);
-    }
-}
-
-fn merge_finish_evidence(winner: &mut SnapshotSession, other: &mut SnapshotSession) {
-    if other.explicitly_finished() && other.last_version > winner.last_version {
-        if winner.explicitly_finished()
-            && other.started_version == winner.started_version
-            && other.last_activation_version.is_empty()
-            && other.legacy_pauses.is_empty()
-            && winner.last_activation_version == winner.started_version
-        {
-            other.replace_later_finish(&winner.last_version);
-            winner.elapsed_at_anchor_ms = other.elapsed_at_anchor_ms;
-            winner.last_activation_version = VersionKey::default();
+        if session.cancellations.contains(&session.last_version) {
+            session.status = "cancelled".into();
+            session.last_intent_type = Some("cancel".into());
+            session.terminal_event_id = Some(session.last_version.id.clone());
+            session.ended_at_ms = Some(session.last_version.at_ms);
+            session.last_activation_version = session
+                .observations
+                .iter()
+                .rev()
+                .find(|(key, _, _)| !session.cancellations.contains(key))
+                .map_or_else(
+                    || session.started_version.clone(),
+                    |(key, _, _)| key.clone(),
+                );
         }
-        winner.later_finishes.insert(other.last_version.clone());
     }
 }
 
@@ -480,7 +485,10 @@ fn merge_observations(
     max_act: VersionKey,
 ) {
     merge_replaced_sessions(winner, &mut other);
-    merge_finish_evidence(winner, &mut other);
+    // A later finish without an activation key cannot date its pause relative to this finish.
+    if other.explicitly_finished() && other.last_version > winner.last_version {
+        winner.later_finishes.insert(other.last_version.clone());
+    }
     winner.later_finishes.extend(other.later_finishes);
     winner.prior_starts.extend(other.prior_starts);
     winner.prior_limits.extend(other.prior_limits);

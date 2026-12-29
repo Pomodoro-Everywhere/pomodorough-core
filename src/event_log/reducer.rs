@@ -214,6 +214,7 @@ impl ChildInterval {
 }
 
 enum RecoveredControl {
+    Retarget(String, Option<String>),
     Finish(String),
     Clear(String),
     Cancel(String, i64),
@@ -223,6 +224,7 @@ enum RecoveredControl {
 impl RecoveredControl {
     fn apply(self, state: &mut EventLogSnapshot, key: VersionKey) {
         match self {
+            Self::Retarget(id, task) => apply_timer_retarget(state, key, id, task),
             Self::Finish(id) => apply_timer_finish(state, key, id),
             Self::Clear(id) => apply_timer_clear(state, key, id),
             Self::Cancel(id, elapsed) => apply_timer_cancel(state, key, id, elapsed),
@@ -246,6 +248,17 @@ fn recovered_controls(
     let mut controls = BTreeMap::new();
     for child in children.values() {
         let id = &child.timer_id;
+        if child.task_version > child.started_version {
+            controls.insert(
+                child.task_version.clone(),
+                Retarget(id.clone(), child.task_id.clone()),
+            );
+        }
+        for (key, task) in &child.task_edits {
+            if key > &child.started_version {
+                controls.insert(key.clone(), Retarget(id.clone(), task.clone()));
+            }
+        }
         for key in child.prior_finishes.iter().chain(&child.later_finishes) {
             controls.insert(key.clone(), Finish(id.clone()));
         }
@@ -944,6 +957,7 @@ fn apply_timer_retarget(
     if target.phase != "focus" || version < target.started_version {
         return EventOutcome::ignored("timer is not the active focus timer");
     }
+    target.retain_legacy_anchor();
     target
         .task_edits
         .insert((effective_task_version(target), target.task_id.clone()));
@@ -1333,6 +1347,9 @@ fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
         Some((v, elapsed, true)) => (v, *elapsed),
         // A later activation can replace the cancelled status but not its elapsed evidence.
         None if session.incomplete_legacy_terminal()
+            || session.legacy_pauses.iter().any(|(boundary, elapsed)| {
+                key < boundary && *elapsed < session.elapsed_limit_ms()
+            })
             || (session.elapsed_at_anchor_ms < session.elapsed_limit_ms()
                 && session.displaced_legacy_pause()) =>
         {
