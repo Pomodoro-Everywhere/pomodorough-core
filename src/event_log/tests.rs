@@ -1002,6 +1002,36 @@ fn reused_break_depends_only_on_its_own_parent() {
 }
 
 #[test]
+fn recovered_child_must_not_overlap_live_start() {
+    let (mut base, _) = recovered_break();
+    base["sessions"]["z"] = base["recoveredChildren"]["z"].clone();
+    let req = json!({"snapshot":base, "events":[], "nowMs":BASE_MS + 85000});
+    assert!(dispatch_json("eventLog.reduce.v1", &req.to_string()).is_err());
+}
+
+#[test]
+fn legacy_break_cannot_interrupt_focus_after_dependency_recovery() {
+    let now = BASE_MS + 220000;
+    let parent = focus_start("second", 80000);
+    let focus = focus_start("x", 100000);
+    let child = conditional_z("again", 140000, "second");
+    let a = compact(None, std::slice::from_ref(&focus), 1, now);
+    let mut b = compact(None, &[parent.clone(), legacy_z("again", 140000)], 2, now);
+    b["version"] = json!(1);
+    let c = compact(None, &[parent.clone(), child.clone()], 2, now);
+    assert_eq!(b["vectorClock"]["again"], 1);
+    assert!(b["dependentEvents"]["again"].is_null());
+    assert_eq!(b["sessions"]["z"]["startedAtMs"], BASE_MS + 140000);
+    assert_eq!(c["dependentEvents"]["again"], child);
+    let joined = merge_snaps(&merge_snaps(&a, &b), &c);
+    let expected = reduce(None, &[parent, focus, child], now);
+    assert_eq!(
+        reduce(Some(&joined), &[], now)["history"],
+        expected["history"]
+    );
+}
+
+#[test]
 fn recovered_child_requires_matching_dependency() {
     let (mut base, _) = recovered_break();
     assert!(base["recoveredChildren"]["z"].is_object());
