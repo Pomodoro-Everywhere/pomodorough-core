@@ -977,6 +977,133 @@ fn nested_legacy_checkpoint(prior: &[Value], now: i64) -> Value {
 }
 
 #[test]
+fn archived_cancellation_is_stable() {
+    let now = BASE_MS + 150000;
+    let prior = [focus_start("x", 0), control("cancel", 10000, 10000)];
+    let a = compact(None, &prior, 2, now);
+    let c = compact(None, &[restart("next", 20000, 60000)], 1, now);
+    for kind in ["pause", "resume"] {
+        let b = compact(
+            None,
+            &[&prior[..], &[control(kind, 30000, 10000)]].concat(),
+            3,
+            now,
+        );
+        assert_eq!(
+            merge_snaps(&merge_snaps(&a, &b), &c)["sessions"],
+            merge_snaps(&a, &merge_snaps(&b, &c))["sessions"]
+        );
+    }
+}
+
+#[test]
+fn rejected_restart_restores_displaced_legacy_pause() {
+    let now = BASE_MS + 150000;
+    let parent = legacy_z("parent", 0);
+    let mut second = restart("next", 65000, 60000);
+    let original = [
+        focus_start("x", 61000),
+        control("pause", 62000, 1000),
+        focus_start("y", 130000),
+    ];
+    let a = legacy_checkpoint(&original, false);
+    let b = legacy_checkpoint(&[parent.clone(), second.clone()], false);
+    second["action"]["afterTimerId"] = json!("z");
+    let c = compact(None, &[parent.clone(), second.clone()], 2, now);
+    let mut tail = on_z(control("pause", 5000, 5000));
+    tail["id"] = json!("late");
+    tail["deviceId"] = json!("late");
+    let expected = reduce(
+        None,
+        &[&original[..], &[parent, second, tail.clone()]].concat(),
+        now,
+    );
+    let base = merge_snaps(&merge_snaps(&a, &b), &c);
+    assert_eq!(
+        reduce(Some(&base), &[tail], now)["history"],
+        expected["history"]
+    );
+}
+
+#[test]
+fn rejected_restart_replays_task_edits() {
+    let now = BASE_MS + 150000;
+    let parent = legacy_z("parent", 10000);
+    let mut second = restart("next", 75000, 60000);
+    let mut first = restart("first", 0, 300000);
+    first["action"]["taskId"] = json!(task_id_for("Other"));
+    let original = [
+        first,
+        control("pause", 5000, 5000),
+        control("resume", 71000, 5000),
+        draft_edit(80000),
+    ];
+    let a = compact(None, &original, 4, now);
+    let b = legacy_checkpoint(&[parent.clone(), second.clone()], false);
+    second["action"]["afterTimerId"] = json!("z");
+    let c = compact(None, &[parent.clone(), second.clone()], 2, now);
+    let mut tail = on_z(control("pause", 15000, 5000));
+    tail["id"] = json!("late");
+    tail["deviceId"] = json!("late");
+    let expected = reduce(
+        None,
+        &[&original[..], &[parent, second, tail.clone()]].concat(),
+        now,
+    );
+    let base = merge_snaps(&merge_snaps(&a, &b), &c);
+    assert_eq!(
+        reduce(Some(&base), &[tail], now)["canonicalTimer"],
+        expected["canonicalTimer"]
+    );
+}
+
+#[test]
+fn earlier_finish_keeps_its_own_activation() {
+    let now = BASE_MS + 150000;
+    let first = focus_start("x", 0);
+    let a = compact(None, &[first.clone(), control("finish", 20000, 0)], 2, now);
+    let mut later = control("finish", 50000, 0);
+    later["id"] = json!("later");
+    later["deviceId"] = json!("later");
+    let b = legacy_checkpoint(&[first.clone(), later], false);
+    let pause = control("pause", 5000, 5000);
+    let c = compact(None, &[first, pause.clone()], 2, now);
+    let base = merge_snaps(&a, &b);
+    assert_eq!(
+        reduce(Some(&base), &[pause], now)["history"][0]["elapsedMs"],
+        5000
+    );
+    assert_eq!(
+        reduce(Some(&merge_snaps(&base, &c)), &[], now)["history"][0]["elapsedMs"],
+        5000
+    );
+}
+
+#[test]
+fn retarget_outcome_uses_legacy_pause_evidence() {
+    let now = BASE_MS + 200000;
+    for cancelled in [true, false] {
+        let end = if cancelled {
+            control("cancel", 80000, 10000)
+        } else {
+            focus_start("y", 80000)
+        };
+        let mut events = vec![focus_start("x", 0), control("pause", 10000, 10000), end];
+        let mut base = legacy_checkpoint(&events, false);
+        if !cancelled {
+            let resume = control("resume", 90000, 10000);
+            base = compact(Some(&base), std::slice::from_ref(&resume), 4, now);
+            events.push(resume);
+        }
+        events.push(draft_edit(70000));
+        let expected = reduce(None, &events, now);
+        let actual = reduce(Some(&base), &[draft_edit(70000)], now);
+        assert_eq!(actual["outcomes"]["edit"], expected["outcomes"]["edit"]);
+        assert_eq!(actual["history"], expected["history"]);
+    }
+}
+
+#[test]
 fn rejected_focus_restores_prior_session() {
     let now = BASE_MS + 150000;
     let first = focus_start("x", 0);
