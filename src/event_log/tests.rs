@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::timeline::SESSIONS_RECONCILED;
+use super::timeline::REPLAY_STEPS;
 use crate::{dispatch_json, task};
 
 const BASE_MS: i64 = 1_766_728_800_000;
@@ -4775,6 +4775,39 @@ fn review_b2_and_b3_clear_does_not_block_early_cancel_and_resume_supersedes_late
 }
 
 #[test]
+fn replay_work_for_a_retarget_does_not_grow_with_earlier_retargets() {
+    let work = |retargets: i64| {
+        let mut events = vec![ev(
+            "e1",
+            "dev",
+            1,
+            BASE_MS,
+            json!({"type":"timer.start","timerId":"f","phase":"focus","plannedDurationMs":25 * 60_000}),
+        )];
+        for i in 0..retargets {
+            let action =
+                json!({"type":"timer.retarget","timerId":"f","taskId":format!("t{}", i % 2)});
+            events.push(ev(
+                &format!("e{}", i + 2),
+                "dev",
+                i + 2,
+                BASE_MS + i + 1,
+                action,
+            ));
+        }
+        let before = REPLAY_STEPS.get();
+        reduce(None, &events, BASE_MS + retargets + 1);
+        REPLAY_STEPS.get() - before
+    };
+    let (short, long) = (work(100), work(400));
+    assert!(short > 0);
+    assert!(
+        long <= 5 * short,
+        "{short} steps for 100 retargets, {long} for 400"
+    );
+}
+
+#[test]
 fn replay_work_grows_with_events_not_with_history() {
     let cycle_ms = 31 * 60_000;
     let log = |cycles: i64| {
@@ -4805,18 +4838,18 @@ fn replay_work_grows_with_events_not_with_history() {
         events
     };
     let work = |cycles: i64| {
-        let before = SESSIONS_RECONCILED.get();
+        let before = REPLAY_STEPS.get();
         let state = reduce(None, &log(cycles), BASE_MS + (cycles + 1) * cycle_ms);
         assert_eq!(
             state["history"].as_array().unwrap().len(),
             2 * cycles as usize
         );
-        SESSIONS_RECONCILED.get() - before
+        REPLAY_STEPS.get() - before
     };
     let (short, long) = (work(100), work(400));
     assert!(short > 0);
     assert!(
         long <= 5 * short,
-        "{short} sessions for 100 cycles, {long} for 400"
+        "{short} steps for 100 cycles, {long} for 400"
     );
 }

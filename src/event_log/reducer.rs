@@ -947,17 +947,14 @@ fn apply_timer_retarget(
 ) -> EventOutcome {
     state.reconcile();
     state.auto_complete(version.at_ms);
-    let Some((target, boundaries)) = state.session_and_boundaries(&timer_id) else {
+    let target = state.sessions.get(&timer_id);
+    let Some(target) = target.filter(|t| t.phase == "focus" && version >= t.started_version) else {
         return EventOutcome::ignored("timer is not the active focus timer");
     };
-    if target.phase != "focus" || version < target.started_version {
-        return EventOutcome::ignored("timer is not the active focus timer");
-    }
+    let baseline = (effective_task_version(target), target.task_id.clone());
+    state.add_task_edits(&timer_id, [baseline, (version.clone(), task_id.clone())]);
+    let (target, boundaries) = state.session_and_boundaries(&timer_id).expect("checked");
     target.retain_legacy_anchor();
-    target
-        .task_edits
-        .insert((effective_task_version(target), target.task_id.clone()));
-    target.task_edits.insert((version.clone(), task_id.clone()));
     if !active_at_edit(target, &version, boundaries) {
         return EventOutcome::ignored("timer is not the active focus timer");
     }

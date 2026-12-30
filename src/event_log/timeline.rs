@@ -66,7 +66,6 @@ impl Boundaries {
 #[derive(Default)]
 struct SessionFacts {
     boundaries: BTreeSet<VersionKey>,
-    edits: BTreeSet<VersionKey>,
     /// Present when the session can own the current timer.
     rank: Option<VersionKey>,
     /// Its result can depend on boundaries that are not next to its own.
@@ -77,11 +76,6 @@ impl SessionFacts {
     fn of(session: &SnapshotSession) -> Self {
         Self {
             boundaries: session_boundaries(session),
-            edits: session
-                .task_edits
-                .iter()
-                .map(|(key, _)| key.clone())
-                .collect(),
             rank: (session.status != "superseded").then(|| session.last_version.clone()),
             wide: !session.replaced_sessions.is_empty()
                 || effective_activation_version(session) < session.started_version,
@@ -89,10 +83,62 @@ impl SessionFacts {
     }
 }
 
+/// The fields that reconciling can write. Comparing them tells whether a session
+/// changed without cloning its history. Reconciling only ever adds to the sets.
+#[derive(PartialEq)]
+struct Outline {
+    status: String,
+    task_id: Option<String>,
+    texts: [Option<String>; 3],
+    times: [Option<i64>; 6],
+    versions: [VersionKey; 3],
+    set_sizes: [usize; 4],
+    replaced: Vec<Outline>,
+}
+
+impl Outline {
+    fn of(session: &SnapshotSession) -> Self {
+        Self {
+            status: session.status.clone(),
+            task_id: session.task_id.clone(),
+            texts: [
+                session.terminal_event_id.clone(),
+                session.superseded_by_timer_id.clone(),
+                session.last_intent_type.clone(),
+            ],
+            times: [
+                Some(session.elapsed_at_anchor_ms),
+                Some(session.anchor_at_ms),
+                session.ended_at_ms,
+                session.pre_auto_anchor_at_ms,
+                session.pre_auto_elapsed_ms,
+                session.inferred_elapsed_ms,
+            ],
+            versions: [
+                session.last_activation_version.clone(),
+                session.task_version.clone(),
+                session.last_version.clone(),
+            ],
+            set_sizes: [
+                session.observations.len(),
+                session.cancellations.len(),
+                session.legacy_cancellations.len(),
+                session.legacy_pauses.len(),
+            ],
+            replaced: session.replaced_sessions.iter().map(Self::of).collect(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Timeline {
     boundaries: Boundaries,
+    /// Task edit versions. `add_task_edits` updates these one by one, because
+    /// one session can hold thousands.
     edits: Boundaries,
+    edits_by_session: BTreeMap<String, BTreeSet<VersionKey>>,
+    /// Sessions that were replaced as a whole, so any edit may have changed.
+    edits_dirty: BTreeSet<String>,
     ranks: BTreeSet<(VersionKey, String)>,
     wide: BTreeSet<String>,
     facts: BTreeMap<String, SessionFacts>,
@@ -112,6 +158,24 @@ impl Timeline {
         self.dirty.insert(id.to_owned());
     }
 
+    fn record_edits(&mut self, id: String, session: Option<&SnapshotSession>) {
+        for key in self.edits_by_session.remove(&id).unwrap_or_default() {
+            self.edits.remove(&key, &id);
+        }
+        let edits = session.map(|session| &session.task_edits);
+        for (key, _) in edits.into_iter().flatten() {
+            self.add_edit(&id, key.clone());
+        }
+    }
+
+    fn add_edit(&mut self, id: &str, key: VersionKey) {
+        #[cfg(test)]
+        REPLAY_STEPS.set(REPLAY_STEPS.get() + 1);
+        self.edits.insert(key.clone(), id);
+        let edits = self.edits_by_session.entry(id.to_owned()).or_default();
+        edits.insert(key);
+    }
+
     fn record(&mut self, id: String, session: Option<&SnapshotSession>) {
         let old = self.facts.remove(&id).unwrap_or_default();
         let new = session.map(SessionFacts::of).unwrap_or_default();
@@ -122,12 +186,6 @@ impl Timeline {
         for key in new.boundaries.difference(&old.boundaries) {
             self.boundaries.insert(key.clone(), &id);
             self.mark_neighbours(key);
-        }
-        for key in old.edits.difference(&new.edits) {
-            self.edits.remove(key, &id);
-        }
-        for key in new.edits.difference(&old.edits) {
-            self.edits.insert(key.clone(), &id);
         }
         if old.rank != new.rank {
             if let Some(rank) = old.rank {
@@ -163,6 +221,17 @@ impl Timeline {
     }
 }
 
+fn reconcile_changes(session: &mut SnapshotSession, boundaries: &Boundaries) -> bool {
+    #[cfg(test)]
+    let full = session.clone();
+    let before = Outline::of(session);
+    reconcile_session(session, boundaries);
+    let changed = Outline::of(session) != before;
+    #[cfg(test)]
+    assert_eq!(changed, *session != full, "outline misses a written field");
+    changed
+}
+
 fn set_member(set: &mut BTreeSet<String>, id: &str, member: bool) {
     if member {
         set.insert(id.to_owned());
@@ -182,8 +251,9 @@ pub(super) struct Replay {
 
 #[cfg(test)]
 thread_local! {
-    /// Sessions reconciled on this thread, so tests can bound replay work.
-    pub(super) static SESSIONS_RECONCILED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Sessions reconciled and task edits indexed on this thread, so tests can
+    /// bound replay work.
+    pub(super) static REPLAY_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Deref for Replay {
@@ -199,6 +269,7 @@ impl Replay {
         let ids: BTreeSet<_> = log.sessions.keys().cloned().collect();
         let timeline = Timeline {
             touched: ids.clone(),
+            edits_dirty: ids.clone(),
             dirty: ids,
             ..Timeline::default()
         };
@@ -219,6 +290,7 @@ impl Replay {
         &mut self.log
     }
 
+    /// Every write except to `task_edits`, which needs `add_task_edits`.
     pub(super) fn session_mut(&mut self, id: &str) -> Option<&mut SnapshotSession> {
         let session = self.log.sessions.get_mut(id)?;
         self.timeline.mark(id);
@@ -227,13 +299,30 @@ impl Replay {
 
     pub(super) fn insert_session(&mut self, session: SnapshotSession) {
         self.timeline.mark(&session.timer_id);
+        self.timeline.edits_dirty.insert(session.timer_id.clone());
         self.log.sessions.insert(session.timer_id.clone(), session);
     }
 
     pub(super) fn remove_session(&mut self, id: &str) -> Option<SnapshotSession> {
         let session = self.log.sessions.remove(id)?;
         self.timeline.mark(id);
+        self.timeline.edits_dirty.insert(id.to_owned());
         Some(session)
+    }
+
+    pub(super) fn add_task_edits(
+        &mut self,
+        id: &str,
+        edits: impl IntoIterator<Item = (VersionKey, Option<String>)>,
+    ) {
+        let Some(session) = self.log.sessions.get_mut(id) else {
+            return;
+        };
+        self.timeline.mark(id);
+        for (key, task_id) in edits {
+            self.timeline.add_edit(id, key.clone());
+            session.task_edits.insert((key, task_id));
+        }
     }
 
     /// A session with the boundaries of every session as they are now.
@@ -248,6 +337,10 @@ impl Replay {
     }
 
     fn sync(&mut self) {
+        for id in std::mem::take(&mut self.timeline.edits_dirty) {
+            let session = self.log.sessions.get(&id);
+            self.timeline.record_edits(id, session);
+        }
         for id in std::mem::take(&mut self.timeline.dirty) {
             let session = self.log.sessions.get(&id);
             self.timeline.record(id, session);
@@ -287,10 +380,10 @@ impl Replay {
         if self.reconciles > 256 && !self.reconciles.is_power_of_two() {
             return None;
         }
-        let reconciled = SESSIONS_RECONCILED.get();
+        let reconciled = REPLAY_STEPS.get();
         let mut fresh = Self::new(self.log.clone());
         fresh.reconcile_stale();
-        SESSIONS_RECONCILED.set(reconciled);
+        REPLAY_STEPS.set(reconciled);
         Some(fresh.log)
     }
 
@@ -299,14 +392,12 @@ impl Replay {
         let mut ids = std::mem::take(&mut self.timeline.stale);
         ids.extend(self.timeline.wide.iter().cloned());
         #[cfg(test)]
-        SESSIONS_RECONCILED.set(SESSIONS_RECONCILED.get() + ids.len());
+        REPLAY_STEPS.set(REPLAY_STEPS.get() + ids.len());
         for id in ids {
             let Some(session) = self.log.sessions.get_mut(&id) else {
                 continue;
             };
-            let before = session.clone();
-            reconcile_session(session, &self.timeline.boundaries);
-            if *session != before {
+            if reconcile_changes(session, &self.timeline.boundaries) {
                 self.timeline.mark(&id);
             }
         }
