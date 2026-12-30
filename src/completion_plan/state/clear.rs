@@ -39,10 +39,17 @@ pub(crate) fn phase_change_clears(status: &str) -> bool {
     matches!(status, "completed" | "cancelled" | "superseded")
 }
 
-pub(super) fn target(timer: Option<CanonicalTimer>) -> Option<String> {
+// A skip from focus enters the break that a finished focus earned. A clear would end that break on
+// every other device.
+pub(super) fn target(timer: Option<CanonicalTimer>, source_phase: &str) -> Option<String> {
     timer
         .filter(|timer| phase_change_clears(&timer.status))
+        .filter(|timer| source_phase != "focus" || !is_finished_focus(timer))
         .map(|timer| timer.id)
+}
+
+fn is_finished_focus(timer: &CanonicalTimer) -> bool {
+    timer.status == "completed" && timer.phase == "focus"
 }
 
 pub(super) fn peer(input: PeerClear) -> Result<Output, CoreError> {
@@ -69,8 +76,7 @@ fn cleared_focus(input: &PeerClear) -> bool {
         return false;
     };
     input.after_timer.is_none()
-        && before.status == "completed"
-        && before.phase == "focus"
+        && is_finished_focus(before)
         && input.history.iter().any(|item| {
             item.timer_id == before.id && item.status == "completed" && item.phase == before.phase
         })

@@ -964,7 +964,7 @@ fn divergence_detection_flags_mismatch_and_batch_validation_reports_codes() {
         "snapshot": null,
         "acks": [],
         "events": [],
-        "fingerprint": "0.66.0:0000000000000000000000000000000000000000000000000000000000000000"
+        "fingerprint": "0.66.1:0000000000000000000000000000000000000000000000000000000000000000"
     });
     let out = call(
         "eventLog.engine.applySyncResponse.v1",

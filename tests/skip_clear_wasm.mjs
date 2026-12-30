@@ -58,6 +58,10 @@ add("skip-without-timer", plainSkip, true, skipped(undefined));
 for (const status of ["completed", "cancelled", "superseded"]) {
   add(`skip-${status}`, { ...plainSkip, canonicalTimer: timer(status) }, true, skipped("timer-a"));
 }
+add("skip-into-break", { ...plainSkip, sourcePhase: "focus", canonicalTimer: timer("completed") }, true, (value) => {
+  assert.equal(value.selection.phase, "short_break");
+  assert.equal(value.clearTimerId, undefined);
+});
 add("skip-running", { ...plainSkip, canonicalTimer: timer("running") }, true, skipped(undefined));
 add("skip-malformed-timer", { ...plainSkip, canonicalTimer: [] }, false, rejects(/canonicalTimer must be a JSON object/));
 add("skip-positional-selection", { ...plainSkip, selection: ["short_break", "4", false], canonicalTimer: timer("completed") },
@@ -77,5 +81,5 @@ for (const [index, item] of cases.entries()) {
   assert.equal(envelope.ok, item.ok, `${item.name}: ${envelope.error ?? "unexpected success"}`);
   item.check(item.ok ? envelope.value : envelope.error);
 }
-assert.deepEqual([cases.length, cases.filter((item) => !item.ok).length], [12, 3], "skip clear case counts");
+assert.deepEqual([cases.length, cases.filter((item) => !item.ok).length], [13, 3], "skip clear case counts");
 console.log(`Skip clear: ${cases.length} raw native/WASM parity calls passed (3 rejections)`);
