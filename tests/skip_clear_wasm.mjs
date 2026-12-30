@@ -60,6 +60,10 @@ for (const status of ["completed", "cancelled", "superseded"]) {
 }
 add("skip-running", { ...plainSkip, canonicalTimer: timer("running") }, true, skipped(undefined));
 add("skip-malformed-timer", { ...plainSkip, canonicalTimer: [] }, false, rejects(/canonicalTimer must be a JSON object/));
+add("skip-positional-selection", { ...plainSkip, selection: ["short_break", "4", false], canonicalTimer: timer("completed") },
+  false, rejects(/selection must be a JSON object/));
+add("peer-clear-break-row", { ...peerClear(false, null), history: [{ ...history[0], phase: "short_break" }] },
+  true, followed("short_break", "noClearedCompletion"));
 add("peer-clear", peerClear(false, null), true, followed("focus", "completionCleared"));
 add("peer-clear-explicit", peerClear(true, null), true, followed("short_break", "explicitSelection"));
 add("peer-clear-replaced", peerClear(false, timer("running")), true, followed("short_break", "noClearedCompletion"));
@@ -73,5 +77,5 @@ for (const [index, item] of cases.entries()) {
   assert.equal(envelope.ok, item.ok, `${item.name}: ${envelope.error ?? "unexpected success"}`);
   item.check(item.ok ? envelope.value : envelope.error);
 }
-assert.deepEqual([cases.length, cases.filter((item) => !item.ok).length], [10, 2], "skip clear case counts");
-console.log(`Skip clear: ${cases.length} raw native/WASM parity calls passed (2 rejections)`);
+assert.deepEqual([cases.length, cases.filter((item) => !item.ok).length], [12, 3], "skip clear case counts");
+console.log(`Skip clear: ${cases.length} raw native/WASM parity calls passed (3 rejections)`);

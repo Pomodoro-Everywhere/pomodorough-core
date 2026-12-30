@@ -130,7 +130,8 @@ pub(crate) fn plan_json(input: &str) -> Result<String, CoreError> {
     crate::strict_json::object(&value, "completion state")?;
     let shape = match value["kind"].as_str() {
         Some("install") => Some(&crate::completion_schema::INSTALL),
-        Some("skip") => Some(&clear::SKIP_SHAPE),
+        // A skip without the timer key keeps its shipped admission and errors.
+        Some("skip") if value.get("canonicalTimer").is_some() => Some(&clear::SKIP_SHAPE),
         Some("peerClear") => Some(&clear::PEER_SHAPE),
         _ => None,
     };

@@ -5,11 +5,16 @@ use super::{
     CanonicalTimer, CoreError, HistoryItem, Output, Selection, validate_completion_history,
     validate_optional_timer, validate_selection,
 };
-use crate::completion_schema::{HISTORY, SELECTION, TIMER};
+use crate::completion_schema::{HISTORY, INTERVAL, SELECTION, TIMER};
 use crate::strict_json::shape::{Field, Shape};
 
-pub(super) const SKIP_SHAPE: Shape =
-    Shape::Fields(&[Field::optional("canonicalTimer", Shape::Nullable(&TIMER))]);
+/// Shape of a skip that names a timer. It can authorize a clear for every device.
+pub(super) const SKIP_SHAPE: Shape = Shape::Fields(&[
+    Field::optional("canonicalTimer", Shape::Nullable(&TIMER)),
+    Field::optional("selection", SELECTION),
+    Field::optional("history", Shape::Array(&HISTORY)),
+    Field::optional("calendarIntervals", Shape::Array(&INTERVAL)),
+]);
 pub(super) const PEER_SHAPE: Shape = Shape::Fields(&[
     Field::optional("selection", SELECTION),
     Field::optional("beforeTimer", Shape::Nullable(&TIMER)),
@@ -66,8 +71,7 @@ fn cleared_focus(input: &PeerClear) -> bool {
     input.after_timer.is_none()
         && before.status == "completed"
         && before.phase == "focus"
-        && input
-            .history
-            .iter()
-            .any(|item| item.timer_id == before.id && item.status == "completed")
+        && input.history.iter().any(|item| {
+            item.timer_id == before.id && item.status == "completed" && item.phase == before.phase
+        })
 }

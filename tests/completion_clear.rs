@@ -75,6 +75,24 @@ fn skip_rejects_a_malformed_canonical_timer() {
 }
 
 #[test]
+fn skip_with_a_timer_rejects_positional_records() {
+    for (field, positional) in [
+        ("selection", json!(["short_break", "4", false])),
+        ("history", json!([["history-a", "timer-a"]])),
+        (
+            "calendarIntervals",
+            json!([["2026-08-25T00:00:00Z", "2026-08-26T00:00:00Z"]]),
+        ),
+    ] {
+        let mut request = skip();
+        request["canonicalTimer"] = timer("completed", "focus");
+        request[field] = positional;
+        let error = dispatch(&request).unwrap_err();
+        assert!(error.contains("must be a JSON object"), "{field}: {error}");
+    }
+}
+
+#[test]
 fn peer_clear_of_a_completed_focus_returns_to_focus() {
     for phase in ["short_break", "long_break", "focus"] {
         let result = plan(&peer_clear(phase, false));
@@ -112,6 +130,11 @@ fn peer_clear_ignores_changes_that_did_not_clear_a_completed_focus() {
             "finish undone",
             "history",
             json!([row("cancelled", "focus")]),
+        ),
+        (
+            "row describes a break",
+            "history",
+            json!([row("completed", "short_break")]),
         ),
     ] {
         let mut request = peer_clear("short_break", false);
