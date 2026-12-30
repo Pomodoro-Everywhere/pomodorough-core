@@ -634,6 +634,34 @@ fn timer_reduce_v1_latest_start_and_resume_supersede_active_timer() {
 }
 
 #[test]
+fn timer_reduce_v1_ending_a_displaced_session_keeps_the_running_timer() {
+    for (kind, status, elapsed) in [
+        ("finish", "completed", 44_000),
+        ("cancel", "cancelled", 120_000),
+    ] {
+        let commands = vec![
+            command("start-a", "device-a", "timer-a", "start", 1, 100, 0, 0),
+            command("start-b", "device-b", "timer-b", "start", 1, 200, 44_000, 0),
+            command(
+                "end-a", "device-a", "timer-a", kind, 2, 300, 120_000, 120_000,
+            ),
+        ];
+        for arrival in permutations(&commands) {
+            let result = reduce(arrival, 121_000);
+            assert_outcome(&result, "end-a", "applied", "");
+            let ended = session(&result, "timer-a").unwrap();
+            assert_eq!(ended["status"], status);
+            assert_eq!(ended["elapsedAtAnchorMs"], elapsed);
+            assert_eq!(ended["terminalCommandId"], "end-a");
+            assert_eq!(result["canonicalTimer"]["id"], "timer-b");
+            assert_eq!(result["canonicalTimer"]["status"], "running");
+            assert_eq!(result["canonicalTimer"]["anchorAt"], "2026-07-15T10:00:44Z");
+            assert_eq!(result["history"].as_array().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
 fn timer_reduce_v1_running_canonical_keeps_anchor_elapsed() {
     let result = reduce(
         vec![command(
@@ -935,8 +963,11 @@ fn matrix_canonical(state: &str, kind: &str, target: &str) -> Option<(&'static s
     if state == "absent" {
         return (kind == "start").then_some(("timer-state", "running"));
     }
+    if state == "superseded" && matches!(kind, "finish" | "cancel" | "clear") {
+        return Some(("timer-current", "running"));
+    }
     if kind == "clear" {
-        return (state == "superseded").then_some(("timer-current", "running"));
+        return None;
     }
     Some((
         "timer-state",
