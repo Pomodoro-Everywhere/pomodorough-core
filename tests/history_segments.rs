@@ -57,6 +57,43 @@ fn break_event(id: &str, seq: i64, at_ms: i64, timer_id: &str, after: &str) -> V
     })
 }
 
+fn compact(events: Vec<Value>, now_ms: i64, seal_before_ms: Option<i64>) -> Value {
+    call(
+        "eventLog.compact.v1",
+        json!({
+            "compactedUpToSeq": events.len(), "events": events,
+            "nowMs": now_ms, "sealHistoryBeforeMs": seal_before_ms
+        }),
+    )
+}
+
+fn device_event(id: &str, device_id: &str, seq: i64, at_ms: i64, action: Value) -> Value {
+    json!({ "id": id, "deviceId": device_id, "originSeq": seq, "atMs": at_ms, "action": action })
+}
+
+fn merge_both_ways(left: &Value, right: &Value) -> Value {
+    let merged = call(
+        "eventLog.mergeSnapshots.v1",
+        json!({ "left": left, "right": right }),
+    );
+    let reversed = call(
+        "eventLog.mergeSnapshots.v1",
+        json!({ "left": right, "right": left }),
+    );
+    assert_eq!(merged, reversed);
+    merged["snapshot"].clone()
+}
+
+fn assert_concurrent_merge_refused(left: &Value, right: &Value) {
+    for (left, right) in [(left, right), (right, left)] {
+        let err = call_err(
+            "eventLog.mergeSnapshots.v1",
+            json!({ "left": left, "right": right }),
+        );
+        assert!(err.contains("concurrent events"), "unexpected err: {err}");
+    }
+}
+
 #[test]
 fn sealing_breaks_snapshot_ceiling_and_preserves_exact_history() {
     let mut snapshot = Value::Null;
@@ -274,7 +311,7 @@ fn late_offline_events_and_task_renames_behave_deterministically() {
 }
 
 #[test]
-fn merge_is_commutative_and_tampered_segments_fail_closed() {
+fn concurrent_sealed_merge_and_tampered_segments_fail_closed() {
     let old_ms = JAN_2025_MS + DAY_MS;
     let cutoff = JAN_2025_MS + 60 * DAY_MS;
     let left = call(
@@ -308,19 +345,8 @@ fn merge_is_commutative_and_tampered_segments_fail_closed() {
             "compactedUpToSeq": 3, "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
         }),
     );
-    let ab = call(
-        "eventLog.mergeSnapshots.v1",
-        json!({ "left": left["snapshot"], "right": right["snapshot"] }),
-    );
-    let ba = call(
-        "eventLog.mergeSnapshots.v1",
-        json!({ "left": right["snapshot"], "right": left["snapshot"] }),
-    );
-    assert_eq!(ab["snapshot"], ba["snapshot"]);
-    assert_eq!(
-        ab["snapshot"]["historySegments"].as_object().unwrap().len(),
-        2
-    );
+    // Neither peer has seen the other's sealed sessions, so no join can be proven complete.
+    assert_concurrent_merge_refused(&left["snapshot"], &right["snapshot"]);
 
     // Tamper with segment body -> projectSegments fails closed against expectedRefs.
     let mut tampered = left["emittedSegments"][0]["segment"].clone();
@@ -548,56 +574,111 @@ fn merging_sealed_snapshot_with_stale_unsealed_peer_preserves_archived_finish() 
     let start = start_event("ev-m-1", 1, t, "t-shared", None);
     let finish = finish_event("ev-m-2", 2, t + 600_000, "t-shared");
     let live = start_event("ev-m-3", 3, cutoff + 1000, "t-live", None);
-    let offline_b = json!({
-        "id": "ev-b-1", "deviceId": "dev-b-002", "originSeq": 1, "atMs": t + 5_000_000,
-        "action": { "type": "timer.start", "timerId": "t-offline", "phase": "focus", "plannedDurationMs": 1_500_000 }
-    });
+    let sealed = compact(
+        vec![start.clone(), finish, live],
+        cutoff + DAY_MS,
+        Some(cutoff),
+    );
+    let stale = compact(vec![start.clone()], t + 10_000_000, None);
 
-    let peer_l = call(
-        "eventLog.compact.v1",
-        json!({
-            "events": [start.clone(), finish, live],
-            "compactedUpToSeq": 3,
-            "nowMs": cutoff + DAY_MS,
-            "sealHistoryBeforeMs": cutoff
-        }),
-    );
-    let peer_r = call(
-        "eventLog.compact.v1",
-        json!({
-            "events": [start, offline_b],
-            "compactedUpToSeq": 2,
-            "nowMs": t + 10_000_000
-        }),
-    );
-    let merged_lr = call(
-        "eventLog.mergeSnapshots.v1",
-        json!({ "left": peer_l["snapshot"], "right": peer_r["snapshot"] }),
-    );
-    let merged_rl = call(
-        "eventLog.mergeSnapshots.v1",
-        json!({ "left": peer_r["snapshot"], "right": peer_l["snapshot"] }),
-    );
-    assert_eq!(merged_lr["snapshot"], merged_rl["snapshot"]);
-    // Stale running t-shared from R must not resurrect over L's sealed 600_000 ms finish.
-    assert!(merged_lr["snapshot"]["sessions"].get("t-shared").is_none());
-    // Unseen offline session from R must be preserved.
-    assert!(merged_lr["snapshot"]["sessions"].get("t-offline").is_some());
-
+    // The stale running session must not resurrect over the sealed 600_000 ms finish.
+    let merged = merge_both_ways(&sealed["snapshot"], &stale["snapshot"]);
+    assert_eq!(merged, sealed["snapshot"]);
     let projected = call(
         "eventLog.projectSegments.v1",
+        json!({ "segments": [sealed["emittedSegments"][0]["segment"]], "snapshot": merged }),
+    );
+    let history = projected["history"].as_array().unwrap();
+    let item = history.iter().find(|h| h["timerId"] == "t-shared").unwrap();
+    assert_eq!(item["elapsedMs"], 600_000);
+
+    // A session the sealed peer never saw is refused, not dropped.
+    let offline = device_event(
+        "ev-b-1",
+        "dev-b-002",
+        1,
+        t + 5_000_000,
+        json!({ "type": "timer.start", "timerId": "t-offline", "phase": "focus", "plannedDurationMs": 1_500_000 }),
+    );
+    let concurrent = compact(vec![start, offline], t + 10_000_000, None);
+    assert_concurrent_merge_refused(&sealed["snapshot"], &concurrent["snapshot"]);
+}
+
+#[test]
+fn merging_sealed_snapshot_keeps_the_peer_that_saw_every_event() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    let events = vec![
+        start_event("ev-d-1", 1, t, "t-old", None),
+        finish_event("ev-d-2", 2, t + 600_000, "t-old"),
+        start_event("ev-d-3", 3, cutoff + 1_000, "t-live", None),
+    ];
+    let sealed = compact(events.clone(), cutoff + DAY_MS, Some(cutoff));
+    assert_eq!(
+        merge_both_ways(&sealed["snapshot"], &sealed["snapshot"]),
+        sealed["snapshot"]
+    );
+    let empty = compact(Vec::new(), cutoff, None);
+    assert_eq!(
+        merge_both_ways(&sealed["snapshot"], &empty["snapshot"]),
+        sealed["snapshot"]
+    );
+
+    // Same events: the sealed form wins in both directions.
+    let unsealed = compact(events.clone(), cutoff + DAY_MS, None);
+    assert_eq!(
+        merge_both_ways(&sealed["snapshot"], &unsealed["snapshot"]),
+        sealed["snapshot"]
+    );
+
+    // An unsealed peer that saw more still holds the old session, so nothing is lost.
+    let mut more = events;
+    more.push(finish_event("ev-d-4", 4, cutoff + 900_000, "t-live"));
+    let newer = compact(more, cutoff + DAY_MS, None);
+    let merged = merge_both_ways(&sealed["snapshot"], &newer["snapshot"]);
+    assert_eq!(merged, newer["snapshot"]);
+    assert_eq!(merged["version"], 2);
+    assert!(merged["sessions"].get("t-old").is_some());
+}
+
+#[test]
+fn equal_clock_sealed_merge_is_commutative_across_seal_layouts_and_cursors() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 90 * DAY_MS;
+    let events = vec![
+        start_event("ev-e-1", 1, t, "t-one", None),
+        finish_event("ev-e-2", 2, t + 600_000, "t-one"),
+        start_event("ev-e-3", 3, t + DAY_MS, "t-two", None),
+        finish_event("ev-e-4", 4, t + DAY_MS + 600_000, "t-two"),
+        start_event("ev-e-5", 5, cutoff + 1_000, "t-par", None),
+        finish_event("ev-e-6", 6, cutoff + 601_000, "t-par"),
+        break_event("ev-e-7", 7, cutoff + 601_000, "t-brk", "t-par"),
+    ];
+    let at_once = compact(events.clone(), cutoff + DAY_MS, Some(cutoff));
+    // t-two is still running here, so only t-one seals in the first step.
+    let first = compact(events[..3].to_vec(), cutoff + DAY_MS, Some(cutoff));
+    let stepwise = call(
+        "eventLog.compact.v1",
         json!({
-            "segments": [peer_l["emittedSegments"][0]["segment"]],
-            "snapshot": merged_lr["snapshot"]
+            "snapshot": first["snapshot"], "events": events[3..], "compactedUpToSeq": 9,
+            "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
         }),
     );
-    let item = projected["history"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|h| h["timerId"] == "t-shared")
-        .expect("t-shared from archive");
-    assert_eq!(item["elapsedMs"], 600_000);
+    let refs = |out: &Value| {
+        out["snapshot"]["historySegments"]
+            .as_object()
+            .unwrap()
+            .len()
+    };
+    assert_eq!((refs(&at_once), refs(&stepwise)), (1, 2));
+
+    let mut numbered = at_once["snapshot"].clone();
+    numbered["dependentEvents"]["ev-e-7"]["seq"] = json!(7);
+    let merged = merge_both_ways(&numbered, &stepwise["snapshot"]);
+    assert_eq!(merged["compactedUpToSeq"], 9);
+    assert_eq!(merged["dependentEvents"]["ev-e-7"]["seq"], 7);
+    assert_eq!(merge_both_ways(&merged, &numbered), merged);
+    assert_eq!(merge_both_ways(&merged, &stepwise["snapshot"]), merged);
 }
 
 #[test]
@@ -683,90 +764,140 @@ fn sealed_fingerprint_uses_cutoff_prefix_and_avoids_false_mismatch() {
     );
 }
 
-#[test]
-fn merging_sealed_snapshot_rejects_unseen_explicit_finish_and_partial_dependent_component() {
-    let t = JAN_2025_MS + DAY_MS;
-    let cutoff = JAN_2025_MS + 60 * DAY_MS;
-    let start = start_event("ev-uf-1", 1, t, "t-old", None);
-    let cancel = json!({
-        "id": "ev-uf-2", "deviceId": "dev-a-001", "originSeq": 2, "atMs": t + 600_000,
-        "action": { "type": "timer.cancel", "timerId": "t-old", "observedElapsedMs": 600_000 }
-    });
-    let newer = start_event("ev-uf-3", 3, cutoff + 1_000, "t-newer", None);
-    let peer_a = call(
-        "eventLog.compact.v1",
-        json!({
-            "events": [start.clone(), cancel, newer],
-            "compactedUpToSeq": 3, "nowMs": cutoff + 3_000_000, "sealHistoryBeforeMs": cutoff
-        }),
-    );
-    // The unseen finish is refused whether it loses or wins against the sealed cancel.
-    for finish_at in [t + 300_000, cutoff + 2_000] {
-        let b_finish = json!({
-            "id": "ev-uf-b1", "deviceId": "dev-b-002", "originSeq": 1, "atMs": finish_at,
-            "action": { "type": "timer.finish", "timerId": "t-old" }
-        });
-        let peer_b = call(
-            "eventLog.compact.v1",
-            json!({
-                "events": [start.clone(), b_finish],
-                "compactedUpToSeq": 2, "nowMs": cutoff + 3_000_000
-            }),
-        );
-        for (left, right) in [(&peer_a, &peer_b), (&peer_b, &peer_a)] {
-            let err = call_err(
-                "eventLog.mergeSnapshots.v1",
-                json!({ "left": left["snapshot"], "right": right["snapshot"] }),
-            );
-            assert!(
-                err.contains("already-sealed timer"),
-                "finish at {finish_at}: unexpected err: {err}"
-            );
-        }
-    }
-
-    // Partially sealed dependent-break component also fails closed.
-    let p_start = start_event("ev-dc-1", 1, t, "t-par", None);
-    let p_fin = finish_event("ev-dc-2", 2, t + 600_000, "t-par");
-    let c_start = json!({
-        "id": "ev-dc-3", "deviceId": "dev-a-001", "originSeq": 3, "atMs": t + 600_001,
-        "action": { "type": "timer.start", "timerId": "t-ch", "phase": "short_break", "plannedDurationMs": 300_000, "afterTimerId": "t-par" }
-    });
-    let c_cancel = json!({
-        "id": "ev-dc-4", "deviceId": "dev-a-001", "originSeq": 4, "atMs": t + 700_000,
-        "action": { "type": "timer.cancel", "timerId": "t-ch", "observedElapsedMs": 100_000 }
-    });
-    let dc_live = start_event("ev-dc-5", 5, cutoff + 1_000, "t-dc-live", None);
-    let c_fin_b = json!({
-        "id": "ev-dc-b1", "deviceId": "dev-b-002", "originSeq": 1, "atMs": cutoff + 2_000,
-        "action": { "type": "timer.finish", "timerId": "t-ch" }
-    });
-    let dc_a = call(
-        "eventLog.compact.v1",
-        json!({
-            "events": [p_start.clone(), p_fin.clone(), c_start.clone(), c_cancel, dc_live],
-            "compactedUpToSeq": 5, "nowMs": cutoff + 3_000_000, "sealHistoryBeforeMs": cutoff
-        }),
-    );
-    let dc_b = call(
-        "eventLog.compact.v1",
-        json!({
-            "events": [p_start, p_fin, c_start, c_fin_b],
-            "compactedUpToSeq": 4, "nowMs": cutoff + 3_000_000
-        }),
-    );
-    let dc_err = call_err(
-        "eventLog.mergeSnapshots.v1",
-        json!({ "left": dc_a["snapshot"], "right": dc_b["snapshot"] }),
-    );
-    assert!(
-        dc_err.contains("partially sealed dependent"),
-        "unexpected err: {dc_err}"
-    );
+/// Seals `events` plus a live session at the cutoff, so every closed session is archived.
+fn sealed_with_live(mut events: Vec<Value>, cutoff: i64) -> Value {
+    let live = json!({ "type": "timer.start", "timerId": "t-live", "phase": "focus", "plannedDurationMs": 1_500_000 });
+    events.push(device_event(
+        "ev-live",
+        "dev-c-003",
+        1,
+        cutoff + 1_000,
+        live,
+    ));
+    let sealed = compact(events, cutoff + DAY_MS, Some(cutoff));
+    assert!(sealed.get("uncompactedEventIds").is_none());
+    sealed["snapshot"].clone()
 }
 
 #[test]
-fn archived_history_combines_observations_across_competing_sealed_rows_and_rejects_year_10000() {
+fn merging_sealed_snapshot_refuses_controls_the_sealed_peer_never_saw() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    let start = start_event("ev-uf-1", 1, t, "t-old", None);
+    let finish = finish_event("ev-uf-2", 2, t + 600_000, "t-old");
+    let cancel = device_event(
+        "ev-uf-2",
+        "dev-a-001",
+        2,
+        t + 600_000,
+        json!({ "type": "timer.cancel", "timerId": "t-old", "observedElapsedMs": 600_000 }),
+    );
+    let sealed_cancel = sealed_with_live(vec![start.clone(), cancel], cutoff);
+    let sealed_finish = sealed_with_live(vec![start.clone(), finish.clone()], cutoff);
+    for finish_at in [t + 300_000, cutoff + 2_000] {
+        let unseen = json!({ "type": "timer.finish", "timerId": "t-old" });
+        let unseen = device_event("ev-uf-b1", "dev-b-002", 1, finish_at, unseen);
+        let peer = compact(vec![start.clone(), unseen], cutoff + DAY_MS, None);
+        assert_concurrent_merge_refused(&sealed_cancel, &peer["snapshot"]);
+    }
+
+    // A shared finish must not hide a pause that would shorten the archived 600_000 ms.
+    let pause = json!({ "type": "timer.pause", "timerId": "t-old", "observedElapsedMs": 300_000 });
+    let pause = device_event("ev-uf-b1", "dev-b-002", 1, t + 300_000, pause);
+    let paused = compact(
+        vec![start.clone(), pause.clone(), finish.clone()],
+        cutoff + DAY_MS,
+        None,
+    );
+    let session = &paused["snapshot"]["sessions"]["t-old"];
+    assert_eq!(session["elapsedAtAnchorMs"], 300_000);
+    assert_concurrent_merge_refused(&sealed_finish, &paused["snapshot"]);
+}
+
+#[test]
+fn merging_sealed_snapshot_ignores_orphan_controls_when_the_stale_peer_only_saw_the_start() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    let start = start_event("ev-or-1", 1, t, "t-old", None);
+    let sealed = sealed_with_live(
+        vec![
+            start.clone(),
+            finish_event("ev-or-2", 2, t + 600_000, "t-old"),
+        ],
+        cutoff,
+    );
+    // A late control for the sealed timer stays in dependentEvents.
+    let late = json!({ "type": "timer.pause", "timerId": "t-old", "observedElapsedMs": 60_000 });
+    let late = device_event("ev-or-b1", "dev-b-002", 1, t + 60_000, late);
+    let sealed = call(
+        "eventLog.compact.v1",
+        json!({
+            "snapshot": sealed, "events": [late], "compactedUpToSeq": 4,
+            "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
+        }),
+    )["snapshot"]
+        .clone();
+    assert!(sealed["dependentEvents"].get("ev-or-b1").is_some());
+
+    let stale = compact(vec![start], t + 60_000, None);
+    let merged = merge_both_ways(&sealed, &stale["snapshot"]);
+    assert_eq!(merged, sealed);
+    assert!(merged["sessions"].get("t-old").is_none());
+}
+
+#[test]
+fn merging_sealed_snapshot_refuses_unseen_dependent_break_events() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    let parent = vec![
+        start_event("ev-dc-1", 1, t, "t-par", None),
+        finish_event("ev-dc-2", 2, t + 600_000, "t-par"),
+    ];
+    let mut family = parent.clone();
+    family.push(break_event("ev-dc-3", 3, t + 600_001, "t-ch", "t-par"));
+    let mut cancelled = family.clone();
+    cancelled.push(device_event(
+        "ev-dc-4",
+        "dev-a-001",
+        4,
+        t + 700_000,
+        json!({ "type": "timer.cancel", "timerId": "t-ch", "observedElapsedMs": 100_000 }),
+    ));
+    let finish = json!({ "type": "timer.finish", "timerId": "t-ch" });
+    // The unseen child finish is refused on either side of the seal cutoff.
+    for finish_at in [t + 800_000, cutoff + 2_000] {
+        let mut peer = family.clone();
+        peer.push(device_event(
+            "ev-dc-b1",
+            "dev-b-002",
+            1,
+            finish_at,
+            finish.clone(),
+        ));
+        let peer = compact(peer, cutoff + DAY_MS, None);
+        let sealed = sealed_with_live(cancelled.clone(), cutoff);
+        assert_concurrent_merge_refused(&sealed, &peer["snapshot"]);
+    }
+
+    // A break of a sealed parent that the sealed peer never saw is refused as well.
+    let orphan = json!({
+        "type": "timer.start", "timerId": "t-late", "phase": "short_break",
+        "plannedDurationMs": 300_000, "afterTimerId": "t-par"
+    });
+    let mut peer = parent.clone();
+    peer.push(device_event(
+        "ev-dc-b1",
+        "dev-b-002",
+        1,
+        t + 600_001,
+        orphan,
+    ));
+    let peer = compact(peer, cutoff + DAY_MS, None);
+    assert_concurrent_merge_refused(&sealed_with_live(parent, cutoff), &peer["snapshot"]);
+}
+
+#[test]
+fn archived_history_keeps_the_winning_row_elapsed_and_rejects_year_10000() {
     let t = JAN_2025_MS + DAY_MS;
     let cutoff = JAN_2025_MS + 60 * DAY_MS;
     let start = start_event("ev-co-1", 1, t, "t-obs", None);
@@ -814,7 +945,8 @@ fn archived_history_combines_observations_across_competing_sealed_rows_and_rejec
         .iter()
         .find(|h| h["timerId"] == "t-obs")
         .unwrap();
-    assert_eq!(item["elapsedMs"], 300_000);
+    // The earlier finish wins with its own elapsed time. Another row's pause cannot change it.
+    assert_eq!(item["elapsedMs"], 600_000);
 
     // Year 10000 timestamp cannot emit an unreadable segment month.
     let y10k = 253_402_300_800_000_i64;
@@ -832,66 +964,6 @@ fn archived_history_combines_observations_across_competing_sealed_rows_and_rejec
         }),
     );
     assert!(err.contains("253402301400000"), "unexpected err: {err}");
-}
-
-#[test]
-fn merging_sealed_snapshot_rejects_ambiguous_legacy_session_and_validates_origin_seqs() {
-    let t = JAN_2025_MS + DAY_MS;
-    let cutoff = JAN_2025_MS + 60 * DAY_MS;
-    let peer_l = call(
-        "eventLog.compact.v1",
-        json!({
-            "events": [
-                start_event("ev-lg-1", 1, t, "t-shared", None),
-                finish_event("ev-lg-2", 2, t + 600_000, "t-shared"),
-                start_event("ev-lg-3", 3, cutoff + 1_000, "t-live", None)
-            ],
-            "compactedUpToSeq": 3, "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
-        }),
-    );
-    // Unsealed v2 snapshot omits v3 origin sequence fields.
-    let unsealed = call(
-        "eventLog.compact.v1",
-        json!({
-            "events": [
-                start_event("ev-lg-1", 1, t, "t-shared", None),
-                finish_event("ev-lg-2", 2, t + 600_000, "t-shared")
-            ],
-            "compactedUpToSeq": 2, "nowMs": cutoff + DAY_MS
-        }),
-    );
-    assert_eq!(unsealed["snapshot"]["version"], 2);
-    assert!(
-        unsealed["snapshot"]["sessions"]["t-shared"]
-            .get("startedOriginSeq")
-            .is_none()
-    );
-    assert!(
-        unsealed["snapshot"]["sessions"]["t-shared"]
-            .get("finishOriginSeq")
-            .is_none()
-    );
-
-    // Ambiguous legacy snapshot: peer has higher clock on dev-a-001 than sealed side, no startedOriginSeq.
-    let mut ambiguous = unsealed["snapshot"].clone();
-    ambiguous["vectorClock"]["dev-a-001"] = json!(5);
-    let err = call_err(
-        "eventLog.mergeSnapshots.v1",
-        json!({ "left": peer_l["snapshot"], "right": ambiguous }),
-    );
-    assert!(err.contains("startedOriginSeq"), "unexpected err: {err}");
-
-    // Out-of-range startedOriginSeq is rejected by validate_snapshot.
-    let mut bad_seq = peer_l["snapshot"].clone();
-    bad_seq["sessions"]["t-live"]["startedOriginSeq"] = json!(9_007_199_254_740_992_i64);
-    let seq_err = call_err(
-        "eventLog.compact.v1",
-        json!({ "snapshot": bad_seq, "events": [], "compactedUpToSeq": 3, "nowMs": cutoff + DAY_MS }),
-    );
-    assert!(
-        seq_err.contains("startedOriginSeq"),
-        "unexpected err: {seq_err}"
-    );
 }
 
 #[test]

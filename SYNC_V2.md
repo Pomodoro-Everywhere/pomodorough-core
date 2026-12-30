@@ -129,7 +129,7 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
 
 - Peers exchange `{ deviceId, vectorClock, compactedClock }`.
 - Core's `eventLog.planPeerDelta.v1` decides whether the remote peer needs the local compacted snapshot and computes the exact `(deviceId, afterOriginSeq)` delta ranges to send.
-- When both peers have independently compacted, Core's `eventLog.mergeSnapshots.v1` performs a commutative, associative, idempotent CRDT join of their snapshots before applying the delta events.
+- When both peers have independently compacted, Core's `eventLog.mergeSnapshots.v1` performs a commutative, associative, idempotent CRDT join of their snapshots before applying the delta events. This applies while neither snapshot has sealed history. Section 7 describes the stricter rule for sealed snapshots.
 
 ## 6. Core Dispatch Operations
 
@@ -149,7 +149,8 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
 Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed terminal sessions (and closed parent/child dependent-break components) ending strictly before that cutoff out of `snapshot.sessions` and `snapshot.dependentEvents` into content-addressed UTC-month `emittedSegments` (chunked at 2,000 sessions per segment, `segmentId = "{YYYY-MM}:{sha256[..16]}"`).
 
 - `snapshot.historySegments` stores only the small manifest references (`version: 3` when sealing is used; `version: 2` unchanged otherwise). `eventLog.reduce.v1` emits `historySegments` alongside recent `history` and uses a layout-scoped fingerprint prefix (`<coreVersion>-sealed-<historySealedBeforeMs>-<layout16>:<sha256>`, where `<layout16>` hashes the sorted `(segmentId, sha256)` manifest entries); callers must require the complete prefix (core version, cutoff, and layout) to match before comparing digests so incompatible archive layouts do not trigger false divergence checks while matching layouts verify strictly.
-- `eventLog.mergeSnapshots.v1` fails closed when a concurrent peer carries an unseen explicit finish or a partially sealed dependent-break component for a timer already sealed in the other snapshot, signaling callers to reconcile via the authoritative log rather than silently dropping sealed observations.
+- When either input has sealed history, `eventLog.mergeSnapshots.v1` does not join session by session. A sealed session no longer carries the evidence that such a join needs. The snapshot whose `vectorClock` covers the other's clock wins whole. For equal clocks, the higher `historySealedBeforeMs` wins, then the greater segment IDs, then the greater serialized bytes. If neither clock covers the other, the call fails with `cannot merge sealed history with concurrent events`. The peers must exchange events, or reconcile from the authoritative log, before they merge again.
+- When competing sealed rows describe one timer, `eventLog.projectSegments.v1` keeps the winning row with its own elapsed time. It does not combine observations from different rows.
 - Late offline control events targeting an already-sealed timer are ignored with the reducer's standard reasons (`timer does not exist` for pause/resume, `timer is not active` for finish/cancel, `timer cannot be cleared` for clear, and `timer is not the active focus timer` for retarget).
 - Late offline new sessions (`timer.start`) dated in an already-sealed month still apply into `snapshot.sessions` and seal into a new immutable addendum segment on the next compaction.
 - Task renames continue to apply dynamically when projecting archived segments via `eventLog.projectSegments.v1`.

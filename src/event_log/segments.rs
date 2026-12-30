@@ -322,7 +322,6 @@ fn archived_from_session(session: &SnapshotSession) -> ArchivedSession {
         finish_version: (!session.last_version.is_empty()).then(|| session.last_version.clone()),
         last_activation_version: (!session.last_activation_version.is_empty())
             .then(|| session.last_activation_version.clone()),
-        observations: session.observations.clone(),
     }
 }
 
@@ -597,16 +596,6 @@ fn validate_archived_versions(session: &ArchivedSession) -> Result<(), CoreError
             validate::validate_timestamp_ms(version.at_ms, label)?;
         }
     }
-    for (key, elapsed, _) in &session.observations {
-        validate::validate_id(&key.id, "archived observation id")?;
-        validate::validate_id(&key.device_id, "archived observation deviceId")?;
-        validate::validate_timestamp_ms(key.at_ms, "archived observation atMs")?;
-        if !(0..=MAX_OPEN_ENDED_MS).contains(elapsed) {
-            return Err(CoreError::InvalidInput(
-                "invalid archived observation elapsedMs".into(),
-            ));
-        }
-    }
     Ok(())
 }
 
@@ -627,24 +616,24 @@ fn project_archived_history(
                 .push((&seg_ref.sha256, session));
         }
     }
-    let mut ordered: Vec<(&ArchivedSession, i64)> = grouped
+    let mut ordered: Vec<&ArchivedSession> = grouped
         .into_values()
-        .map(|rows| select_and_resolve_archived(&rows))
+        .map(|rows| select_archived(&rows))
         .collect();
-    ordered.sort_by(|(left, _), (right, _)| {
+    ordered.sort_by(|left, right| {
         left.ended_at_ms
             .cmp(&right.ended_at_ms)
             .then_with(|| left.timer_id.cmp(&right.timer_id))
     });
     ordered
         .into_iter()
-        .map(|(session, elapsed_ms)| history_item_from_archived(session, elapsed_ms, snapshot))
+        .map(|session| history_item_from_archived(session, snapshot))
         .collect()
 }
 
-fn select_and_resolve_archived<'a>(
-    rows: &[(&'a str, &'a ArchivedSession)],
-) -> (&'a ArchivedSession, i64) {
+// Rows for one timer can come from different seals. A row does not record which activation
+// interrupted it, so controls from two rows cannot be combined. The winning row stands alone.
+fn select_archived<'a>(rows: &[(&'a str, &'a ArchivedSession)]) -> &'a ArchivedSession {
     let (mut win_sha, mut winner) = rows[0];
     for &(sha, candidate) in &rows[1..] {
         if archived_session_wins(candidate, sha, winner, win_sha) {
@@ -652,38 +641,7 @@ fn select_and_resolve_archived<'a>(
             winner = candidate;
         }
     }
-    if rows.len() == 1 || !winner.explicit_finish {
-        return (winner, winner.elapsed_ms);
-    }
-    let (Some(sv), Some(fv)) = (&winner.started_version, &winner.finish_version) else {
-        return (winner, winner.elapsed_ms);
-    };
-    let mut combined = winner.observations.clone();
-    for &(_, row) in rows {
-        if row.started_version.as_ref() == Some(sv) {
-            combined.extend(row.observations.iter().cloned());
-        }
-    }
-    if combined.is_empty() {
-        return (winner, winner.elapsed_ms);
-    }
-    let (anchor, elapsed, running) = combined
-        .iter()
-        .rev()
-        .find(|(key, _, _)| key < fv && key > sv)
-        .cloned()
-        .unwrap_or((sv.clone(), 0, true));
-    let delta = if running {
-        winner.ended_at_ms.saturating_sub(anchor.at_ms)
-    } else {
-        0
-    };
-    let limit = if winner.open_ended {
-        MAX_OPEN_ENDED_MS
-    } else {
-        winner.planned_duration_ms
-    };
-    (winner, elapsed.saturating_add(delta).clamp(0, limit))
+    winner
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -754,7 +712,6 @@ fn archived_session_wins(
 
 fn history_item_from_archived(
     session: &ArchivedSession,
-    elapsed_ms: i64,
     snapshot: Option<&EventLogSnapshot>,
 ) -> Result<HistoryItem, CoreError> {
     let ended_at = format_ms(session.ended_at_ms)?;
@@ -773,7 +730,7 @@ fn history_item_from_archived(
         planned_duration_ms: session.planned_duration_ms,
         completed_at,
         ended_at: Some(ended_at),
-        elapsed_ms: Some(elapsed_ms),
+        elapsed_ms: Some(session.elapsed_ms),
         started_at: Some(format_ms(session.started_at_ms)?),
         open_ended: session.open_ended,
     })

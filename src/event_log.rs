@@ -303,7 +303,6 @@ fn compact_prefix(
         None => Vec::new(),
     };
     reduced.state.version = model::snapshot_version_for(&reduced.state);
-    model::strip_unsealed_v3_provenance(&mut reduced.state);
     Ok(CompactOutput {
         snapshot: reduced.state,
         uncompacted_event_ids,
@@ -367,7 +366,6 @@ pub(crate) fn merge_snapshots_checked(
     validate::validate_snapshot(&left)?;
     validate::validate_snapshot(&right)?;
     segments::validate_segment_merge(&left, &right)?;
-    merge::validate_sealed_merge(&left, &right)?;
     for (id, event) in &left.dependent_events {
         if right
             .dependent_events
@@ -380,7 +378,11 @@ pub(crate) fn merge_snapshots_checked(
         }
     }
     let budget = checkpoint_budget(&left)?.max(checkpoint_budget(&right)?);
-    let snapshot = merge::merge_snapshots(left, right);
+    let snapshot = if merge::is_sealed(&left) || merge::is_sealed(&right) {
+        merge::merge_sealed_snapshots(left, right)?
+    } else {
+        merge::merge_snapshots(left, right)
+    };
     let encoded_len = serde_json::to_vec(&CompactOutput {
         snapshot: snapshot.clone(),
         uncompacted_event_ids: Vec::new(),

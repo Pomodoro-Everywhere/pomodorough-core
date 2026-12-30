@@ -179,7 +179,7 @@ impl ChildInterval {
         {
             for key in self.controls {
                 if self.finishes.contains(&key) {
-                    apply_timer_finish(state, key, None, self.timer_id.clone());
+                    apply_timer_finish(state, key, self.timer_id.clone());
                 } else if let Some((_, elapsed)) = self.resumes.iter().find(|(v, _)| *v == key) {
                     apply_timer_activation(state, key, self.timer_id.clone(), *elapsed, "running");
                 } else if let Some((_, elapsed, cancel)) =
@@ -225,7 +225,7 @@ impl RecoveredControl {
     fn apply(self, state: &mut Replay, key: VersionKey) {
         match self {
             Self::Retarget(id, task) => apply_timer_retarget(state, key, id, task),
-            Self::Finish(id) => apply_timer_finish(state, key, None, id),
+            Self::Finish(id) => apply_timer_finish(state, key, id),
             Self::Clear(id) => apply_timer_clear(state, key, id),
             Self::Cancel(id, elapsed) => apply_timer_cancel(state, key, id, elapsed),
             Self::Activation(id, elapsed, running) => apply_timer_activation(
@@ -421,7 +421,6 @@ pub(crate) fn is_unresolved_dependency(outcome: Option<&EventOutcome>) -> bool {
 
 fn apply_single(state: &mut Replay, event: Event) -> (String, EventOutcome) {
     let event_id = event.id.clone();
-    let origin_seq = event.origin_seq;
     let version = VersionKey::from_event(&event);
     let outcome = match event.action {
         EventAction::TimerStart {
@@ -435,7 +434,6 @@ fn apply_single(state: &mut Replay, event: Event) -> (String, EventOutcome) {
             state,
             StartArgs {
                 version,
-                origin_seq,
                 timer_id,
                 phase,
                 planned_duration_ms,
@@ -452,9 +450,7 @@ fn apply_single(state: &mut Replay, event: Event) -> (String, EventOutcome) {
             timer_id,
             observed_elapsed_ms,
         } => apply_timer_activation(state, version, timer_id, observed_elapsed_ms, "running"),
-        EventAction::TimerFinish { timer_id } => {
-            apply_timer_finish(state, version, Some(origin_seq), timer_id)
-        }
+        EventAction::TimerFinish { timer_id } => apply_timer_finish(state, version, timer_id),
         EventAction::TimerCancel {
             timer_id,
             observed_elapsed_ms,
@@ -463,17 +459,12 @@ fn apply_single(state: &mut Replay, event: Event) -> (String, EventOutcome) {
         EventAction::TimerRetarget { timer_id, task_id } => {
             apply_timer_retarget(state, version, timer_id, task_id)
         }
-        other => apply_non_timer(state, version, origin_seq, other),
+        other => apply_non_timer(state, version, other),
     };
     (event_id, outcome)
 }
 
-fn apply_non_timer(
-    state: &mut Replay,
-    version: VersionKey,
-    origin_seq: i64,
-    action: EventAction,
-) -> EventOutcome {
+fn apply_non_timer(state: &mut Replay, version: VersionKey, action: EventAction) -> EventOutcome {
     if let EventAction::TaskStartFocus {
         timer_id,
         task_id,
@@ -485,7 +476,6 @@ fn apply_non_timer(
         return start_task_focus(
             state,
             version,
-            origin_seq,
             timer_id,
             task_id,
             title,
@@ -525,11 +515,9 @@ fn apply_non_timer(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn start_task_focus(
     state: &mut Replay,
     version: VersionKey,
-    origin_seq: i64,
     timer_id: String,
     task_id: String,
     title: String,
@@ -540,7 +528,6 @@ fn start_task_focus(
         state,
         StartArgs {
             version: version.clone(),
-            origin_seq,
             timer_id,
             phase: "focus".into(),
             planned_duration_ms,
@@ -563,7 +550,6 @@ fn start_task_focus(
 
 struct StartArgs {
     version: VersionKey,
-    origin_seq: i64,
     timer_id: String,
     phase: String,
     planned_duration_ms: i64,
@@ -741,8 +727,6 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         task_edits: BTreeSet::new(),
         later_finishes: BTreeSet::new(),
         inferred_elapsed_ms: None,
-        started_origin_seq: Some(args.origin_seq),
-        finish_origin_seq: None,
         started_version: args.version.clone(),
         last_activation_version: args.version.clone(),
         task_version: args.version.clone(),
@@ -842,12 +826,7 @@ fn activation_intent(status: &str) -> &'static str {
     }
 }
 
-fn apply_timer_finish(
-    state: &mut Replay,
-    version: VersionKey,
-    origin_seq: Option<i64>,
-    timer_id: String,
-) -> EventOutcome {
+fn apply_timer_finish(state: &mut Replay, version: VersionKey, timer_id: String) -> EventOutcome {
     state.auto_complete(version.at_ms);
     let Some(existing) = state.session_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
@@ -874,11 +853,7 @@ fn apply_timer_finish(
         version < existing.last_version || version < effective_activation_version(existing);
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
-    finish_session(
-        state.session_mut(&timer_id).expect("checked"),
-        &version,
-        origin_seq,
-    );
+    finish_session(state.session_mut(&timer_id).expect("checked"), &version);
     if state.current_timer_id.as_deref() == Some(&timer_id) {
         state.log_mut().current_timer_version = version.clone();
     }
@@ -889,7 +864,7 @@ fn apply_timer_finish(
     EventOutcome::applied()
 }
 
-fn finish_session(target: &mut SnapshotSession, version: &VersionKey, origin_seq: Option<i64>) {
+fn finish_session(target: &mut SnapshotSession, version: &VersionKey) {
     target.superseded_by_timer_id = None;
     target.status = "completed".to_owned();
     target.anchor_at_ms = version.at_ms;
@@ -898,7 +873,6 @@ fn finish_session(target: &mut SnapshotSession, version: &VersionKey, origin_seq
     target.pre_auto_anchor_at_ms = None;
     target.pre_auto_elapsed_ms = None;
     target.last_intent_type = Some("finish".to_owned());
-    target.finish_origin_seq = origin_seq;
     target.last_version = version.clone();
     target.resolve_finish();
 }
