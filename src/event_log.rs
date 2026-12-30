@@ -106,10 +106,19 @@ fn projection_fingerprint(base: &EventLogSnapshot, events: &[Event]) -> Result<S
     projection.outcomes.clear();
     let digest = Sha256::digest(serde_json::to_vec(&projection)?);
     if base.history_sealed_before_ms > 0 || !base.history_segments.is_empty() {
+        let mut layout = Sha256::new();
+        for seg_ref in base.history_segments.values() {
+            layout.update(seg_ref.segment_id.as_bytes());
+            layout.update(b":");
+            layout.update(seg_ref.sha256.as_bytes());
+            layout.update(b"\n");
+        }
+        let layout_hex = format!("{:x}", layout.finalize());
         Ok(format!(
-            "{}-sealed-{}:{digest:x}",
+            "{}-sealed-{}-{}:{digest:x}",
             env!("CARGO_PKG_VERSION"),
-            base.history_sealed_before_ms
+            base.history_sealed_before_ms,
+            &layout_hex[..16]
         ))
     } else {
         Ok(format!("{}:{digest:x}", env!("CARGO_PKG_VERSION")))
@@ -294,6 +303,7 @@ fn compact_prefix(
         None => Vec::new(),
     };
     reduced.state.version = model::snapshot_version_for(&reduced.state);
+    model::strip_unsealed_v3_provenance(&mut reduced.state);
     Ok(CompactOutput {
         snapshot: reduced.state,
         uncompacted_event_ids,
@@ -357,6 +367,7 @@ pub(crate) fn merge_snapshots_checked(
     validate::validate_snapshot(&left)?;
     validate::validate_snapshot(&right)?;
     segments::validate_segment_merge(&left, &right)?;
+    merge::validate_sealed_merge(&left, &right)?;
     for (id, event) in &left.dependent_events {
         if right
             .dependent_events

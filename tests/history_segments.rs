@@ -631,13 +631,255 @@ fn sealed_fingerprint_uses_cutoff_prefix_and_avoids_false_mismatch() {
         .unwrap()
         .to_owned();
     assert!(
-        sealed_fp.contains(&format!("-sealed-{cutoff}:")),
+        sealed_fp.contains(&format!("-sealed-{cutoff}-")),
         "unexpected sealed fingerprint prefix: {sealed_fp}"
     );
     assert_ne!(
         unsealed_fp.split_once(':').unwrap().0,
         sealed_fp.split_once(':').unwrap().0
     );
+    // Late pre-cutoff session compacted without sealing vs with sealing gets distinct layout prefix.
+    let late_events = vec![
+        json!({
+            "id": "ev-fp-late-1", "deviceId": "dev-b-002", "originSeq": 1, "atMs": t + 5_000_000,
+            "action": { "type": "timer.start", "timerId": "t-late", "phase": "focus", "plannedDurationMs": 1_500_000 }
+        }),
+        json!({
+            "id": "ev-fp-late-2", "deviceId": "dev-b-002", "originSeq": 2, "atMs": t + 6_500_000,
+            "action": { "type": "timer.finish", "timerId": "t-late" }
+        }),
+    ];
+    let client_compacted = call(
+        "eventLog.compact.v1",
+        json!({
+            "snapshot": sealed["snapshot"], "events": late_events,
+            "compactedUpToSeq": 5, "nowMs": cutoff + DAY_MS
+        }),
+    );
+    let server_sealed = call(
+        "eventLog.compact.v1",
+        json!({
+            "snapshot": sealed["snapshot"], "events": late_events,
+            "compactedUpToSeq": 5, "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
+        }),
+    );
+    let client_fp = call(
+        "eventLog.reduce.v1",
+        json!({ "snapshot": client_compacted["snapshot"], "events": [], "nowMs": cutoff + DAY_MS, "includeFingerprint": true }),
+    )["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let server_fp = call(
+        "eventLog.reduce.v1",
+        json!({ "snapshot": server_sealed["snapshot"], "events": [], "nowMs": cutoff + DAY_MS, "includeFingerprint": true }),
+    )["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(
+        client_fp.split_once(':').unwrap().0,
+        server_fp.split_once(':').unwrap().0
+    );
+}
+
+#[test]
+fn merging_sealed_snapshot_preserves_unseen_explicit_finish_after_cutoff() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    let start = start_event("ev-uf-1", 1, t, "t-old", None);
+    let cancel = json!({
+        "id": "ev-uf-2", "deviceId": "dev-a-001", "originSeq": 2, "atMs": t + 600_000,
+        "action": { "type": "timer.cancel", "timerId": "t-old", "observedElapsedMs": 600_000 }
+    });
+    let newer = start_event("ev-uf-3", 3, cutoff + 1_000, "t-newer", None);
+    let b_finish = json!({
+        "id": "ev-uf-b1", "deviceId": "dev-b-002", "originSeq": 1, "atMs": cutoff + 2_000,
+        "action": { "type": "timer.finish", "timerId": "t-old" }
+    });
+
+    let peer_a = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [start.clone(), cancel, newer],
+            "compactedUpToSeq": 3, "nowMs": cutoff + 3_000_000, "sealHistoryBeforeMs": cutoff
+        }),
+    );
+    let peer_b = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [start, b_finish],
+            "compactedUpToSeq": 2, "nowMs": cutoff + 3_000_000
+        }),
+    );
+    let merged = call(
+        "eventLog.mergeSnapshots.v1",
+        json!({ "left": peer_a["snapshot"], "right": peer_b["snapshot"] }),
+    );
+    let reduced = call(
+        "eventLog.reduce.v1",
+        json!({ "snapshot": merged["snapshot"], "events": [], "nowMs": cutoff + 3_000_000 }),
+    );
+    let history = reduced["history"].as_array().unwrap();
+    let old = history.iter().find(|h| h["timerId"] == "t-old").unwrap();
+    let new_item = history.iter().find(|h| h["timerId"] == "t-newer").unwrap();
+    assert_eq!(old["status"], "completed");
+    assert_eq!(new_item["elapsedMs"], 1_000);
+}
+
+#[test]
+fn merging_sealed_snapshot_rejects_ambiguous_legacy_session_and_validates_origin_seqs() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    let peer_l = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [
+                start_event("ev-lg-1", 1, t, "t-shared", None),
+                finish_event("ev-lg-2", 2, t + 600_000, "t-shared"),
+                start_event("ev-lg-3", 3, cutoff + 1_000, "t-live", None)
+            ],
+            "compactedUpToSeq": 3, "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
+        }),
+    );
+    // Unsealed v2 snapshot omits v3 origin sequence fields.
+    let unsealed = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [
+                start_event("ev-lg-1", 1, t, "t-shared", None),
+                finish_event("ev-lg-2", 2, t + 600_000, "t-shared")
+            ],
+            "compactedUpToSeq": 2, "nowMs": cutoff + DAY_MS
+        }),
+    );
+    assert_eq!(unsealed["snapshot"]["version"], 2);
+    assert!(
+        unsealed["snapshot"]["sessions"]["t-shared"]
+            .get("startedOriginSeq")
+            .is_none()
+    );
+    assert!(
+        unsealed["snapshot"]["sessions"]["t-shared"]
+            .get("finishOriginSeq")
+            .is_none()
+    );
+
+    // Ambiguous legacy snapshot: peer has higher clock on dev-a-001 than sealed side, no startedOriginSeq.
+    let mut ambiguous = unsealed["snapshot"].clone();
+    ambiguous["vectorClock"]["dev-a-001"] = json!(5);
+    let err = call_err(
+        "eventLog.mergeSnapshots.v1",
+        json!({ "left": peer_l["snapshot"], "right": ambiguous }),
+    );
+    assert!(err.contains("startedOriginSeq"), "unexpected err: {err}");
+
+    // Out-of-range startedOriginSeq is rejected by validate_snapshot.
+    let mut bad_seq = peer_l["snapshot"].clone();
+    bad_seq["sessions"]["t-live"]["startedOriginSeq"] = json!(9_007_199_254_740_992_i64);
+    let seq_err = call_err(
+        "eventLog.compact.v1",
+        json!({ "snapshot": bad_seq, "events": [], "compactedUpToSeq": 3, "nowMs": cutoff + DAY_MS }),
+    );
+    assert!(
+        seq_err.contains("startedOriginSeq"),
+        "unexpected err: {seq_err}"
+    );
+}
+
+#[test]
+fn archived_history_ranking_is_order_independent_and_matches_live_session_rank() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    // Order-independence with mixed metadata-bearing and metadata-free rows (ABC, BCA, CAB).
+    let seg_a = json!({
+        "version": 1, "month": "2025-01",
+        "sessions": [{
+            "timerId": "t-mix", "phase": "focus", "status": "cancelled",
+            "plannedDurationMs": 1_500_000, "startedAtMs": t + 10_000, "endedAtMs": t + 15_000,
+            "elapsedMs": 5_000, "startedVersion": { "atMs": t + 10_000, "deviceId": "dev-a", "id": "s-a" },
+            "finishVersion": { "atMs": t + 15_000, "deviceId": "dev-a", "id": "c-a" }
+        }]
+    });
+    let seg_b = json!({
+        "version": 1, "month": "2025-01",
+        "sessions": [{
+            "timerId": "t-mix", "phase": "focus", "status": "cancelled",
+            "plannedDurationMs": 1_500_000, "startedAtMs": t + 20_000, "endedAtMs": t + 30_000,
+            "elapsedMs": 10_000
+        }]
+    });
+    let seg_c = json!({
+        "version": 1, "month": "2025-01",
+        "sessions": [{
+            "timerId": "t-mix", "phase": "focus", "status": "completed",
+            "plannedDurationMs": 1_500_000, "startedAtMs": t, "endedAtMs": t + 20_000,
+            "elapsedMs": 20_000, "explicitFinish": true,
+            "startedVersion": { "atMs": t, "deviceId": "dev-c", "id": "s-c" },
+            "finishVersion": { "atMs": t + 20_000, "deviceId": "dev-c", "id": "f-c" }
+        }]
+    });
+    let mut results = Vec::new();
+    for perm in [
+        vec![seg_a.clone(), seg_b.clone(), seg_c.clone()],
+        vec![seg_b.clone(), seg_c.clone(), seg_a.clone()],
+        vec![seg_c.clone(), seg_a.clone(), seg_b.clone()],
+    ] {
+        let out = call("eventLog.projectSegments.v1", json!({ "segments": perm }));
+        results.push(out["history"].clone());
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[1], results[2]);
+
+    // Non-explicit terminal rows match live session_rank: cancel at +600s beats resume at +400s + auto-complete.
+    let start = start_event("ev-nr-1", 1, t, "t-nonexp", None);
+    let live = json!({
+        "id": "ev-nr-live", "deviceId": "dev-c-003", "originSeq": 1, "atMs": cutoff + 1_000,
+        "action": { "type": "timer.start", "timerId": "t-live", "phase": "focus", "plannedDurationMs": 1_500_000 }
+    });
+    let peer_a = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [
+                start.clone(),
+                json!({ "id": "ev-nr-c", "deviceId": "dev-a-001", "originSeq": 2, "atMs": t + 600_000,
+                        "action": { "type": "timer.cancel", "timerId": "t-nonexp", "observedElapsedMs": 600_000 } }),
+                live.clone()
+            ],
+            "compactedUpToSeq": 3, "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
+        }),
+    );
+    let peer_b = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [
+                start,
+                json!({ "id": "ev-nr-p", "deviceId": "dev-b-002", "originSeq": 1, "atMs": t + 300_000,
+                        "action": { "type": "timer.pause", "timerId": "t-nonexp", "observedElapsedMs": 300_000 } }),
+                json!({ "id": "ev-nr-r", "deviceId": "dev-b-002", "originSeq": 2, "atMs": t + 400_000,
+                        "action": { "type": "timer.resume", "timerId": "t-nonexp", "observedElapsedMs": 300_000 } }),
+                live
+            ],
+            "compactedUpToSeq": 4, "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
+        }),
+    );
+    let projected = call(
+        "eventLog.projectSegments.v1",
+        json!({
+            "segments": [
+                peer_b["emittedSegments"][0]["segment"],
+                peer_a["emittedSegments"][0]["segment"]
+            ]
+        }),
+    );
+    let item = projected["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["timerId"] == "t-nonexp")
+        .unwrap();
+    assert_eq!(item["status"], "cancelled");
+    assert_eq!(item["elapsedMs"], 600_000);
 }
 
 #[test]

@@ -279,6 +279,8 @@ fn archived_from_session(session: &SnapshotSession) -> ArchivedSession {
         started_version: (!session.started_version.is_empty())
             .then(|| session.started_version.clone()),
         finish_version: (!session.last_version.is_empty()).then(|| session.last_version.clone()),
+        last_activation_version: (!session.last_activation_version.is_empty())
+            .then(|| session.last_activation_version.clone()),
     }
 }
 
@@ -529,10 +531,29 @@ fn validate_archived_session(session: &ArchivedSession, month: &str) -> Result<(
     }
     validate::validate_timestamp_ms(session.started_at_ms, "archived startedAtMs")?;
     validate::validate_timestamp_ms(session.ended_at_ms, "archived endedAtMs")?;
+    validate_archived_versions(session)?;
     if utc_month_from_ms(session.ended_at_ms)? != month {
         return Err(CoreError::InvalidInput(
             "archived session month mismatch".into(),
         ));
+    }
+    Ok(())
+}
+
+fn validate_archived_versions(session: &ArchivedSession) -> Result<(), CoreError> {
+    for (label, key) in [
+        ("archived startedVersion", &session.started_version),
+        ("archived finishVersion", &session.finish_version),
+        (
+            "archived lastActivationVersion",
+            &session.last_activation_version,
+        ),
+    ] {
+        if let Some(version) = key {
+            validate::validate_id(&version.id, label)?;
+            validate::validate_id(&version.device_id, label)?;
+            validate::validate_timestamp_ms(version.at_ms, label)?;
+        }
     }
     Ok(())
 }
@@ -571,32 +592,70 @@ fn project_archived_history(
         .collect()
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ArchivedTerminalRank<'a> {
+    NonExplicit {
+        rank_version: Option<&'a super::model::VersionKey>,
+        terminal_rank: u8,
+        last_activation_version: Option<&'a super::model::VersionKey>,
+        elapsed_ms: i64,
+        ended_at_ms: i64,
+        sha: &'a str,
+    },
+    Explicit {
+        finish_version: std::cmp::Reverse<Option<&'a super::model::VersionKey>>,
+        ended_at_ms: std::cmp::Reverse<i64>,
+        sha: std::cmp::Reverse<&'a str>,
+    },
+}
+
+fn archived_session_rank<'a>(
+    session: &'a ArchivedSession,
+    sha: &'a str,
+) -> (
+    Option<&'a super::model::VersionKey>,
+    ArchivedTerminalRank<'a>,
+) {
+    let terminal = if session.explicit_finish {
+        ArchivedTerminalRank::Explicit {
+            finish_version: std::cmp::Reverse(session.finish_version.as_ref()),
+            ended_at_ms: std::cmp::Reverse(session.ended_at_ms),
+            sha: std::cmp::Reverse(sha),
+        }
+    } else {
+        let rank_version = if session.status == "superseded" {
+            session
+                .last_activation_version
+                .as_ref()
+                .max(session.started_version.as_ref())
+        } else {
+            session.finish_version.as_ref()
+        };
+        let terminal_rank = match session.status.as_str() {
+            "completed" => 3,
+            "cancelled" => 2,
+            "superseded" => 1,
+            _ => 0,
+        };
+        ArchivedTerminalRank::NonExplicit {
+            rank_version,
+            terminal_rank,
+            last_activation_version: session.last_activation_version.as_ref(),
+            elapsed_ms: session.elapsed_ms,
+            ended_at_ms: session.ended_at_ms,
+            sha,
+        }
+    };
+    (session.started_version.as_ref(), terminal)
+}
+
 fn archived_session_wins(
     candidate: &ArchivedSession,
     candidate_sha: &str,
     existing: &ArchivedSession,
     existing_sha: &str,
 ) -> bool {
-    if let (Some(c_start), Some(e_start)) = (&candidate.started_version, &existing.started_version)
-        && c_start != e_start
-    {
-        return c_start > e_start;
-    }
-    if candidate.explicit_finish != existing.explicit_finish {
-        return candidate.explicit_finish;
-    }
-    if candidate.explicit_finish {
-        return (
-            candidate.finish_version.as_ref(),
-            candidate.ended_at_ms,
-            candidate_sha,
-        ) < (
-            existing.finish_version.as_ref(),
-            existing.ended_at_ms,
-            existing_sha,
-        );
-    }
-    (candidate.ended_at_ms, candidate_sha) > (existing.ended_at_ms, existing_sha)
+    archived_session_rank(candidate, candidate_sha) > archived_session_rank(existing, existing_sha)
 }
 
 fn history_item_from_archived(

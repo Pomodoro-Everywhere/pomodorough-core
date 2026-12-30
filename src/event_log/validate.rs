@@ -82,6 +82,7 @@ fn validate_snapshot_sessions<'a>(
             ));
         }
         validate_snapshot_session_timing(session)?;
+        validate_session_origin_seqs(session)?;
         validate_replaced_sessions(session)?;
         validate_session_edits(session)?;
         if let Some(key) = &session.cleared_at {
@@ -106,6 +107,24 @@ fn validate_snapshot_sessions<'a>(
             }
         }
         validate_observations(session)?;
+    }
+    Ok(())
+}
+
+fn validate_session_origin_seqs(session: &SnapshotSession) -> Result<(), CoreError> {
+    if let Some(seq) = session.started_origin_seq {
+        if !(1..=MAX_SAFE_INTEGER).contains(&seq) {
+            return Err(CoreError::InvalidInput(
+                "invalid snapshot session startedOriginSeq".into(),
+            ));
+        }
+    }
+    if let Some(seq) = session.finish_origin_seq {
+        if !(1..=MAX_SAFE_INTEGER).contains(&seq) {
+            return Err(CoreError::InvalidInput(
+                "invalid snapshot session finishOriginSeq".into(),
+            ));
+        }
     }
     Ok(())
 }

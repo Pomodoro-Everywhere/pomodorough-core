@@ -290,6 +290,8 @@ pub(crate) struct SnapshotSession {
     pub(crate) inferred_elapsed_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) started_origin_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finish_origin_seq: Option<i64>,
     pub(crate) started_version: VersionKey,
     #[serde(default)]
     pub(crate) last_activation_version: VersionKey,
@@ -697,6 +699,8 @@ pub(crate) struct ArchivedSession {
     pub(crate) started_version: Option<VersionKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) finish_version: Option<VersionKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_activation_version: Option<VersionKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -724,6 +728,27 @@ pub(crate) fn snapshot_version_for(state: &EventLogSnapshot) -> u32 {
         SNAPSHOT_VERSION_SEGMENTS
     } else {
         SNAPSHOT_VERSION
+    }
+}
+
+pub(crate) fn strip_unsealed_v3_provenance(snapshot: &mut EventLogSnapshot) {
+    if snapshot.version != SNAPSHOT_VERSION {
+        return;
+    }
+    for session in snapshot
+        .sessions
+        .values_mut()
+        .chain(snapshot.recovered_children.values_mut())
+    {
+        clear_session_provenance(session);
+    }
+}
+
+fn clear_session_provenance(session: &mut SnapshotSession) {
+    session.started_origin_seq = None;
+    session.finish_origin_seq = None;
+    for replaced in &mut session.replaced_sessions {
+        clear_session_provenance(replaced);
     }
 }
 
