@@ -324,3 +324,22 @@ fn a_displaced_name_that_the_task_gets_back_keeps_its_late_history() {
     assert_eq!(tasks_by_timer(&carried["history"])["on-b-late"], id("B"));
     assert_eq!(carried["canonicalTimer"]["taskId"], id("B"));
 }
+
+#[test]
+fn a_name_in_between_that_is_added_again_takes_nothing_from_the_task() {
+    let mut operations = two_renames();
+    operations.extend(rename_plan("device-d", "A", "D", 25));
+    operations.push(upsert("u-c2", "C", 40));
+    assert_eq!(titles(&operations), ["C", "D"]);
+    // Neither B nor A had these focuses on C when it was added again.
+    let mut commands = finished("on-b", "B", 50, 55).to_vec();
+    commands.extend(finished("through-a", "A", 6, 45));
+    commands.extend(finished("on-new-c", "C", 60, 65));
+    commands.push(assigned(command("device-a", 9, "live", "start", 100), "B"));
+    let carried = carry(&reduce(commands), operations).unwrap();
+    let tasks = tasks_by_timer(&carried["history"]);
+    assert_eq!(tasks["on-b"], id("D"));
+    assert_eq!(tasks["through-a"], id("D"));
+    assert_eq!(tasks["on-new-c"], id("C"));
+    assert_eq!(carried["canonicalTimer"]["taskId"], id("D"));
+}

@@ -120,8 +120,9 @@ A name is displaced only when it exists for its rename alone:
 
 Otherwise both tasks stay. A title that is added again after it was displaced
 is a new task. So is one that a later rename merges another task into, from a
-device that still saw it. The edge then moves only rows that ended before that
-operation. A focus that was still in progress stays on B: the merge may have
+device that still saw it. Of the rows recorded on that title, the edge then
+moves only those that ended before that operation. Rows that an earlier edge
+brought there belong to the renamed task and always move. A focus that was still in progress stays on B: the merge may have
 retargeted it there from the other task, and the log cannot tell.
 
 Pending queues (`projection.apply.v2`, `workspace.*`, `reconcile.*`) do not

@@ -53,9 +53,11 @@ struct DisplacedBounds {
 #[derive(Clone, Copy)]
 struct Stay {
     start: DateTime<Utc>,
-    /// The end, or the last rename that moved it when that is later. A focus
-    /// that ran through a rename was retargeted, so its start is too early.
-    last: DateTime<Utc>,
+    /// A focus that ran through a rename was retargeted, so only its end tells
+    /// whether a displaced name collected it.
+    end: DateTime<Utc>,
+    /// The rename that moved it to its current name, if any.
+    joined: Option<DateTime<Utc>>,
     /// It came from a displaced name. A device that knew only that name can use
     /// it after the task's later renames, so their time bounds do not apply.
     from_displaced: bool,
@@ -264,7 +266,7 @@ pub(crate) fn carry(
 fn move_along(task_id: &mut Option<String>, stay: &mut Stay, edge: &RenameEdge) {
     if task_id.as_deref() == Some(edge.from.as_str()) && edge.covers(*stay) {
         *task_id = Some(edge.to.clone());
-        stay.last = stay.last.max(edge.at);
+        stay.joined = Some(edge.at);
         stay.from_displaced |= edge.displaced.is_some();
     }
 }
@@ -273,10 +275,17 @@ impl RenameEdge {
     fn covers(&self, stay: Stay) -> bool {
         match &self.displaced {
             None => stay.from_displaced || stay.start <= self.at,
-            Some(bounds) => {
-                stay.last >= bounds.since && bounds.until.is_none_or(|until| stay.last < until)
-            }
+            Some(bounds) => bounds.cover(stay),
         }
+    }
+}
+
+impl DisplacedBounds {
+    /// What a rename brought to the name belongs to the task, however late it
+    /// ended. Only what was recorded on the name can belong to a later task.
+    fn cover(&self, stay: Stay) -> bool {
+        stay.joined.is_some_and(|joined| joined >= self.since)
+            || stay.end >= self.since && self.until.is_none_or(|until| stay.end < until)
     }
 }
 
@@ -292,7 +301,8 @@ fn row_stay(row: &HistoryItem, starts: &SessionStarts) -> Result<Stay, CoreError
         start.ok_or_else(|| CoreError::InvalidInput("history row has no end time".into()))?;
     Ok(Stay {
         start,
-        last: end.unwrap_or(start),
+        end: end.unwrap_or(start),
+        joined: None,
         from_displaced: false,
     })
 }
@@ -319,11 +329,12 @@ fn timer_stay(
     let anchor = parse_time(&timer.anchor_at)?;
     Ok(Stay {
         start: starts.get(&timer.id).copied().unwrap_or(anchor),
-        last: if has_ended(timer) {
+        end: if has_ended(timer) {
             anchor
         } else {
             DateTime::<Utc>::MAX_UTC
         },
+        joined: None,
         from_displaced: false,
     })
 }
@@ -349,7 +360,8 @@ mod tests {
         let start = parse_time(at).unwrap();
         let mut stay = Stay {
             start,
-            last: start,
+            end: start,
+            joined: None,
             from_displaced: false,
         };
         move_along(&mut task, &mut stay, &edge("a", "b", at));
