@@ -105,7 +105,15 @@ fn projection_fingerprint(base: &EventLogSnapshot, events: &[Event]) -> Result<S
     // A compacted peer has no per-event outcomes for its prefix.
     projection.outcomes.clear();
     let digest = Sha256::digest(serde_json::to_vec(&projection)?);
-    Ok(format!("{}:{digest:x}", env!("CARGO_PKG_VERSION")))
+    if base.history_sealed_before_ms > 0 || !base.history_segments.is_empty() {
+        Ok(format!(
+            "{}-sealed-{}:{digest:x}",
+            env!("CARGO_PKG_VERSION"),
+            base.history_sealed_before_ms
+        ))
+    } else {
+        Ok(format!("{}:{digest:x}", env!("CARGO_PKG_VERSION")))
+    }
 }
 
 pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {

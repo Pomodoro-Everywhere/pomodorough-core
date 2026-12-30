@@ -491,3 +491,196 @@ fn post_cutoff_control_for_sealed_timer_does_not_stall_compaction() {
     assert!(compacted.get("uncompactedEventIds").is_none());
     assert_eq!(compacted["snapshot"]["vectorClock"]["dev-b-002"], 2);
 }
+
+#[test]
+fn sealing_preserves_interruption_boundary_of_retained_session() {
+    let t = JAN_2025_MS + DAY_MS;
+    // Start A at t, start B at t+10s (interrupting A), finish B at t+15s, finish A at t+20s.
+    // Cutoff at t+18s would seal B while retaining A; B must stay until A is also sealable.
+    let events = vec![
+        start_event("ev-a-start", 1, t, "t-a", None),
+        start_event("ev-b-start", 2, t + 10_000, "t-b", None),
+        finish_event("ev-b-finish", 3, t + 15_000, "t-b"),
+        finish_event("ev-a-finish", 4, t + 20_000, "t-a"),
+    ];
+    let unsealed = call(
+        "eventLog.reduce.v1",
+        json!({ "events": events, "nowMs": t + 60_000 }),
+    );
+    let expected_a = unsealed["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["timerId"] == "t-a")
+        .unwrap()["elapsedMs"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(expected_a, 10_000);
+
+    let compacted = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": events,
+            "compactedUpToSeq": 4,
+            "nowMs": t + 60_000,
+            "sealHistoryBeforeMs": t + 18_000
+        }),
+    );
+    let after = call(
+        "eventLog.reduce.v1",
+        json!({ "snapshot": compacted["snapshot"], "events": [], "nowMs": t + 60_000 }),
+    );
+    let got_a = after["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["timerId"] == "t-a")
+        .unwrap()["elapsedMs"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(got_a, 10_000);
+}
+
+#[test]
+fn merging_sealed_snapshot_with_stale_unsealed_peer_preserves_archived_finish() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    let start = start_event("ev-m-1", 1, t, "t-shared", None);
+    let finish = finish_event("ev-m-2", 2, t + 600_000, "t-shared");
+    let live = start_event("ev-m-3", 3, cutoff + 1000, "t-live", None);
+    let offline_b = json!({
+        "id": "ev-b-1", "deviceId": "dev-b-002", "originSeq": 1, "atMs": t + 5_000_000,
+        "action": { "type": "timer.start", "timerId": "t-offline", "phase": "focus", "plannedDurationMs": 1_500_000 }
+    });
+
+    let peer_l = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [start.clone(), finish, live],
+            "compactedUpToSeq": 3,
+            "nowMs": cutoff + DAY_MS,
+            "sealHistoryBeforeMs": cutoff
+        }),
+    );
+    let peer_r = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [start, offline_b],
+            "compactedUpToSeq": 2,
+            "nowMs": t + 10_000_000
+        }),
+    );
+    let merged_lr = call(
+        "eventLog.mergeSnapshots.v1",
+        json!({ "left": peer_l["snapshot"], "right": peer_r["snapshot"] }),
+    );
+    let merged_rl = call(
+        "eventLog.mergeSnapshots.v1",
+        json!({ "left": peer_r["snapshot"], "right": peer_l["snapshot"] }),
+    );
+    assert_eq!(merged_lr["snapshot"], merged_rl["snapshot"]);
+    // Stale running t-shared from R must not resurrect over L's sealed 600_000 ms finish.
+    assert!(merged_lr["snapshot"]["sessions"].get("t-shared").is_none());
+    // Unseen offline session from R must be preserved.
+    assert!(merged_lr["snapshot"]["sessions"].get("t-offline").is_some());
+
+    let projected = call(
+        "eventLog.projectSegments.v1",
+        json!({
+            "segments": [peer_l["emittedSegments"][0]["segment"]],
+            "snapshot": merged_lr["snapshot"]
+        }),
+    );
+    let item = projected["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["timerId"] == "t-shared")
+        .expect("t-shared from archive");
+    assert_eq!(item["elapsedMs"], 600_000);
+}
+
+#[test]
+fn sealed_fingerprint_uses_cutoff_prefix_and_avoids_false_mismatch() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    let events = vec![
+        start_event("ev-fp-1", 1, t, "t-old", None),
+        finish_event("ev-fp-2", 2, t + 1_500_000, "t-old"),
+        start_event("ev-fp-3", 3, cutoff + 1000, "t-cur", None),
+    ];
+    let unsealed_fp = call(
+        "eventLog.reduce.v1",
+        json!({ "events": events, "nowMs": cutoff + DAY_MS, "includeFingerprint": true }),
+    )["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sealed = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": events, "compactedUpToSeq": 3,
+            "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
+        }),
+    );
+    let sealed_fp = call(
+        "eventLog.reduce.v1",
+        json!({ "snapshot": sealed["snapshot"], "events": [], "nowMs": cutoff + DAY_MS, "includeFingerprint": true }),
+    )["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        sealed_fp.contains(&format!("-sealed-{cutoff}:")),
+        "unexpected sealed fingerprint prefix: {sealed_fp}"
+    );
+    assert_ne!(
+        unsealed_fp.split_once(':').unwrap().0,
+        sealed_fp.split_once(':').unwrap().0
+    );
+}
+
+#[test]
+fn archived_history_prefers_earliest_explicit_finish_across_segments() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    let start = start_event("ev-ef-1", 1, t, "t-race", None);
+    let live = json!({
+        "id": "ev-ef-live", "deviceId": "dev-c-003", "originSeq": 1, "atMs": cutoff + 1000,
+        "action": { "type": "timer.start", "timerId": "t-live", "phase": "focus", "plannedDurationMs": 1_500_000 }
+    });
+    let early = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [start.clone(), finish_event("ev-ef-early", 2, t + 600_000, "t-race"), live.clone()],
+            "compactedUpToSeq": 3, "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
+        }),
+    );
+    let late = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [
+                start,
+                json!({
+                    "id": "ev-ef-late", "deviceId": "dev-b-002", "originSeq": 1, "atMs": t + 900_000,
+                    "action": { "type": "timer.finish", "timerId": "t-race" }
+                }),
+                live,
+            ],
+            "compactedUpToSeq": 3, "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
+        }),
+    );
+    let projected = call(
+        "eventLog.projectSegments.v1",
+        json!({
+            "segments": [late["emittedSegments"][0]["segment"], early["emittedSegments"][0]["segment"]]
+        }),
+    );
+    let item = projected["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["timerId"] == "t-race")
+        .expect("t-race in archived history");
+    assert_eq!(item["elapsedMs"], 600_000);
+}

@@ -288,6 +288,8 @@ pub(crate) struct SnapshotSession {
     // A later v1 finish can disprove natural completion, but cannot date a pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) inferred_elapsed_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started_origin_seq: Option<i64>,
     pub(crate) started_version: VersionKey,
     #[serde(default)]
     pub(crate) last_activation_version: VersionKey,
@@ -689,6 +691,12 @@ pub(crate) struct ArchivedSession {
     pub(crate) elapsed_ms: i64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) open_ended: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) explicit_finish: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started_version: Option<VersionKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finish_version: Option<VersionKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

@@ -1,30 +1,111 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use super::dependent_timer;
 use super::model::{
-    EventLogSnapshot, PlanPeerDeltaInput, PlanPeerDeltaOutput, SnapshotSelectedTask,
+    Event, EventLogSnapshot, PlanPeerDeltaInput, PlanPeerDeltaOutput, SnapshotSelectedTask,
     SnapshotSession, VectorClock, VersionKey, snapshot_version_for,
 };
 use super::reducer::{effective_activation_version, effective_task_version, resolve_rename_target};
 use super::timeline::Replay;
 
+struct SealedIndex {
+    sealed: bool,
+    clock: VectorClock,
+    sessions: BTreeSet<String>,
+    dep_events: BTreeSet<String>,
+    dep_timers: BTreeSet<String>,
+    recovered_timers: BTreeSet<String>,
+}
+
+impl SealedIndex {
+    fn from_snapshot(snapshot: &EventLogSnapshot) -> Self {
+        let dep_timers = snapshot
+            .dependent_events
+            .values()
+            .filter_map(|ev| dependent_timer(&ev.action).map(str::to_owned))
+            .collect();
+        let recovered_timers = snapshot
+            .recovered_children
+            .values()
+            .map(|session| session.timer_id.clone())
+            .collect();
+        Self {
+            sealed: snapshot.history_sealed_before_ms > 0,
+            clock: snapshot.vector_clock.clone(),
+            sessions: snapshot.sessions.keys().cloned().collect(),
+            dep_events: snapshot.dependent_events.keys().cloned().collect(),
+            dep_timers,
+            recovered_timers,
+        }
+    }
+
+    fn sealed_session(&self, session: &SnapshotSession) -> bool {
+        self.sealed
+            && !self.sessions.contains(&session.timer_id)
+            && !self.dep_timers.contains(&session.timer_id)
+            && !self.recovered_timers.contains(&session.timer_id)
+            && session.started_origin_seq.is_some_and(|seq| {
+                seq <= self
+                    .clock
+                    .get(&session.started_version.device_id)
+                    .copied()
+                    .unwrap_or(0)
+            })
+    }
+
+    fn sealed_dependent_event(&self, ev: &Event) -> bool {
+        self.sealed
+            && !self.dep_events.contains(&ev.id)
+            && dependent_timer(&ev.action).is_none_or(|tid| !self.sessions.contains(tid))
+            && ev.origin_seq <= self.clock.get(&ev.device_id).copied().unwrap_or(0)
+    }
+}
+
 /// Commutative, associative, idempotent CRDT join of two compacted snapshots.
 pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -> EventLogSnapshot {
+    let left_idx = SealedIndex::from_snapshot(&left);
+    let right_idx = SealedIndex::from_snapshot(&right);
     let vector_clock = merge_clocks(&left.vector_clock, &right.vector_clock);
     let renames = merge_lww_map(left.renames, right.renames, |item| &item.version);
     let current_cleared_version = left
         .current_cleared_version
         .max(right.current_cleared_version);
     let selected_task = merge_selected_task(left.selected_task, right.selected_task, &renames);
-    let mut dependent_events = left.dependent_events;
+    let mut dependent_events: BTreeMap<String, Event> = left
+        .dependent_events
+        .into_iter()
+        .filter(|(_, ev)| !right_idx.sealed_dependent_event(ev))
+        .collect();
     for (id, event) in right.dependent_events {
+        if left_idx.sealed_dependent_event(&event) {
+            continue;
+        }
         dependent_events
             .entry(id)
             .and_modify(|stored| stored.seq = stored.seq.max(event.seq))
             .or_insert(event);
     }
-    let mut a = left.sessions;
-    let mut b = right.sessions;
-    let mut recovered = merge_sessions(left.recovered_children, right.recovered_children);
+    let mut a: BTreeMap<String, SnapshotSession> = left
+        .sessions
+        .into_iter()
+        .filter(|(_, session)| !right_idx.sealed_session(session))
+        .collect();
+    let mut b: BTreeMap<String, SnapshotSession> = right
+        .sessions
+        .into_iter()
+        .filter(|(_, session)| !left_idx.sealed_session(session))
+        .collect();
+    let left_rec = left
+        .recovered_children
+        .into_iter()
+        .filter(|(_, session)| !right_idx.sealed_session(session))
+        .collect();
+    let right_rec = right
+        .recovered_children
+        .into_iter()
+        .filter(|(_, session)| !left_idx.sealed_session(session))
+        .collect();
+    let mut recovered = merge_sessions(left_rec, right_rec);
     for sessions in [&mut a, &mut b] {
         recovered = merge_sessions(recovered, separate_children(sessions, &dependent_events));
     }
@@ -304,6 +385,7 @@ fn rebase_controls(old: &mut SnapshotSession, start: &SnapshotSession) {
         return;
     }
     old.retain_legacy_anchor();
+    old.started_origin_seq = start.started_origin_seq;
     old.started_version = start.started_version.clone();
     old.legacy_pauses.clear();
     old.inferred_elapsed_ms = None;
@@ -553,6 +635,7 @@ fn merge_observations(
     if winner.started_version != other.started_version {
         return;
     }
+    winner.started_origin_seq = winner.started_origin_seq.or(other.started_origin_seq);
     winner.observations.extend(other.observations);
     winner.legacy_pauses.extend(other.legacy_pauses);
     winner.cancellations.extend(other.cancellations);

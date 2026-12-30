@@ -421,6 +421,7 @@ pub(crate) fn is_unresolved_dependency(outcome: Option<&EventOutcome>) -> bool {
 
 fn apply_single(state: &mut Replay, event: Event) -> (String, EventOutcome) {
     let event_id = event.id.clone();
+    let origin_seq = event.origin_seq;
     let version = VersionKey::from_event(&event);
     let outcome = match event.action {
         EventAction::TimerStart {
@@ -434,6 +435,7 @@ fn apply_single(state: &mut Replay, event: Event) -> (String, EventOutcome) {
             state,
             StartArgs {
                 version,
+                origin_seq,
                 timer_id,
                 phase,
                 planned_duration_ms,
@@ -459,12 +461,17 @@ fn apply_single(state: &mut Replay, event: Event) -> (String, EventOutcome) {
         EventAction::TimerRetarget { timer_id, task_id } => {
             apply_timer_retarget(state, version, timer_id, task_id)
         }
-        other => apply_non_timer(state, version, other),
+        other => apply_non_timer(state, version, origin_seq, other),
     };
     (event_id, outcome)
 }
 
-fn apply_non_timer(state: &mut Replay, version: VersionKey, action: EventAction) -> EventOutcome {
+fn apply_non_timer(
+    state: &mut Replay,
+    version: VersionKey,
+    origin_seq: i64,
+    action: EventAction,
+) -> EventOutcome {
     if let EventAction::TaskStartFocus {
         timer_id,
         task_id,
@@ -476,6 +483,7 @@ fn apply_non_timer(state: &mut Replay, version: VersionKey, action: EventAction)
         return start_task_focus(
             state,
             version,
+            origin_seq,
             timer_id,
             task_id,
             title,
@@ -515,9 +523,11 @@ fn apply_non_timer(state: &mut Replay, version: VersionKey, action: EventAction)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_task_focus(
     state: &mut Replay,
     version: VersionKey,
+    origin_seq: i64,
     timer_id: String,
     task_id: String,
     title: String,
@@ -528,6 +538,7 @@ fn start_task_focus(
         state,
         StartArgs {
             version: version.clone(),
+            origin_seq,
             timer_id,
             phase: "focus".into(),
             planned_duration_ms,
@@ -550,6 +561,7 @@ fn start_task_focus(
 
 struct StartArgs {
     version: VersionKey,
+    origin_seq: i64,
     timer_id: String,
     phase: String,
     planned_duration_ms: i64,
@@ -727,6 +739,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         task_edits: BTreeSet::new(),
         later_finishes: BTreeSet::new(),
         inferred_elapsed_ms: None,
+        started_origin_seq: Some(args.origin_seq),
         started_version: args.version.clone(),
         last_activation_version: args.version.clone(),
         task_version: args.version.clone(),

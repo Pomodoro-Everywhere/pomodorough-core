@@ -78,6 +78,7 @@ fn collect_sealable_timer_ids(
     candidates.extend(dep_max_at.keys().cloned());
     let mut visited = BTreeSet::new();
     let mut sealable = BTreeSet::new();
+    let mut sealable_components = Vec::new();
     for timer_id in candidates {
         if !visited.insert(timer_id.clone()) {
             continue;
@@ -86,10 +87,86 @@ fn collect_sealable_timer_ids(
         if component.iter().all(|id| {
             is_timer_locally_sealable(snapshot, resolved, &dep_max_at, &child_parents, id, cutoff)
         }) {
-            sealable.extend(component);
+            sealable.extend(component.iter().cloned());
+            sealable_components.push(component);
         }
     }
+    prune_overlapping_sealable(snapshot, resolved, &mut sealable_components, &mut sealable);
     sealable
+}
+
+fn prune_overlapping_sealable(
+    snapshot: &EventLogSnapshot,
+    resolved: &BTreeMap<String, SnapshotSession>,
+    components: &mut Vec<Vec<String>>,
+    sealable: &mut BTreeSet<String>,
+) {
+    while let Some(min_retained) = earliest_retained_start_ms(snapshot, resolved, sealable) {
+        let mut dropped = false;
+        components.retain(|component| {
+            let overlaps = component.iter().any(|id| {
+                resolved
+                    .get(id)
+                    .is_some_and(|session| session_latest_activity_ms(session) >= min_retained)
+            });
+            if overlaps {
+                for id in component {
+                    sealable.remove(id);
+                }
+                dropped = true;
+            }
+            !overlaps
+        });
+        if !dropped {
+            break;
+        }
+    }
+}
+
+fn earliest_retained_start_ms(
+    snapshot: &EventLogSnapshot,
+    resolved: &BTreeMap<String, SnapshotSession>,
+    sealable: &BTreeSet<String>,
+) -> Option<i64> {
+    let session_min = resolved
+        .iter()
+        .filter(|(id, _)| !sealable.contains(id.as_str()))
+        .map(|(_, session)| session_earliest_start_ms(session))
+        .min();
+    let dep_min = snapshot
+        .dependent_events
+        .values()
+        .filter(|ev| {
+            matches!(
+                ev.action,
+                EventAction::TimerStart { .. } | EventAction::TaskStartFocus { .. }
+            ) && dependent_timer(&ev.action).is_none_or(|id| !sealable.contains(id))
+        })
+        .map(|ev| ev.at_ms)
+        .min();
+    match (session_min, dep_min) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn session_earliest_start_ms(session: &SnapshotSession) -> i64 {
+    let mut earliest = session.started_at_ms;
+    if let Some(first) = session.prior_starts.first() {
+        earliest = earliest.min(first.at_ms);
+    }
+    for replaced in &session.replaced_sessions {
+        earliest = earliest.min(replaced.started_at_ms);
+    }
+    earliest
+}
+
+fn session_latest_activity_ms(session: &SnapshotSession) -> i64 {
+    session
+        .ended_at_ms
+        .unwrap_or(session.anchor_at_ms)
+        .max(session.last_version.at_ms)
+        .max(session.last_activation_version.at_ms)
 }
 
 type DependencyGraph = (
@@ -198,6 +275,10 @@ fn archived_from_session(session: &SnapshotSession) -> ArchivedSession {
             .elapsed_at_anchor_ms
             .clamp(0, session.elapsed_limit_ms()),
         open_ended: session.open_ended,
+        explicit_finish: session.explicitly_finished(),
+        started_version: (!session.started_version.is_empty())
+            .then(|| session.started_version.clone()),
+        finish_version: (!session.last_version.is_empty()).then(|| session.last_version.clone()),
     }
 }
 
@@ -471,8 +552,7 @@ fn project_archived_history(
                 by_timer
                     .get(session.timer_id.as_str())
                     .is_none_or(|(existing_sha, existing)| {
-                        (session.ended_at_ms, seg_ref.sha256.as_str())
-                            > (existing.ended_at_ms, *existing_sha)
+                        archived_session_wins(session, &seg_ref.sha256, existing, existing_sha)
                     });
             if replace {
                 by_timer.insert(&session.timer_id, (&seg_ref.sha256, session));
@@ -489,6 +569,34 @@ fn project_archived_history(
         .into_iter()
         .map(|session| history_item_from_archived(session, snapshot))
         .collect()
+}
+
+fn archived_session_wins(
+    candidate: &ArchivedSession,
+    candidate_sha: &str,
+    existing: &ArchivedSession,
+    existing_sha: &str,
+) -> bool {
+    if let (Some(c_start), Some(e_start)) = (&candidate.started_version, &existing.started_version)
+        && c_start != e_start
+    {
+        return c_start > e_start;
+    }
+    if candidate.explicit_finish != existing.explicit_finish {
+        return candidate.explicit_finish;
+    }
+    if candidate.explicit_finish {
+        return (
+            candidate.finish_version.as_ref(),
+            candidate.ended_at_ms,
+            candidate_sha,
+        ) < (
+            existing.finish_version.as_ref(),
+            existing.ended_at_ms,
+            existing_sha,
+        );
+    }
+    (candidate.ended_at_ms, candidate_sha) > (existing.ended_at_ms, existing_sha)
 }
 
 fn history_item_from_archived(

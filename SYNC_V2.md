@@ -148,7 +148,7 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
 
 Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed terminal sessions (and closed parent/child dependent-break components) ending strictly before that cutoff out of `snapshot.sessions` and `snapshot.dependentEvents` into content-addressed UTC-month `emittedSegments` (chunked at 2,000 sessions per segment, `segmentId = "{YYYY-MM}:{sha256[..16]}"`).
 
-- `snapshot.historySegments` stores only the small manifest references (`version: 3` when sealing is used; `version: 2` unchanged otherwise). `eventLog.reduce.v1` emits `historySegments` alongside recent `history` and covers them in `fingerprint`.
-- Late offline control events (`pause`, `resume`, `finish`, `cancel`, `clear`, `retarget`) targeting an already-sealed timer are ignored (`unknown_timer`).
+- `snapshot.historySegments` stores only the small manifest references (`version: 3` when sealing is used; `version: 2` unchanged otherwise). `eventLog.reduce.v1` emits `historySegments` alongside recent `history` and uses a cutoff-scoped fingerprint prefix (`<coreVersion>-sealed-<historySealedBeforeMs>:<sha256>`) so sealed and unsealed replicas do not trigger false divergence checks while replicas sharing a cutoff verify strictly.
+- Late offline control events targeting an already-sealed timer are ignored with the reducer's standard reasons (`timer does not exist` for pause/resume, `timer is not active` for finish/cancel, `timer cannot be cleared` for clear, and `timer is not the active focus timer` for retarget).
 - Late offline new sessions (`timer.start`) dated in an already-sealed month still apply into `snapshot.sessions` and seal into a new immutable addendum segment on the next compaction.
 - Task renames continue to apply dynamically when projecting archived segments via `eventLog.projectSegments.v1`.
