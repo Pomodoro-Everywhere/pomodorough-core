@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::archive::requires_archived_history;
 use super::model::{
     Event, EventAction, EventLogSnapshot, EventOutcome, SnapshotAutoStart, SnapshotCompletion,
     SnapshotDuration, SnapshotPlan, SnapshotRename, SnapshotSelectedTask, SnapshotSession,
     SnapshotTask, VectorClock, VersionKey,
 };
 use super::timeline::{Boundaries, Replay};
+
+pub(super) const REQUIRES_ARCHIVED_HISTORY: &str = "requires archived history";
 
 pub(crate) struct ReducedLog {
     pub(crate) state: EventLogSnapshot,
@@ -18,6 +21,25 @@ pub(crate) fn apply_events(base: EventLogSnapshot, events: Vec<Event>, now_ms: i
     apply_with_dependencies(base, events, now_ms, BTreeMap::new())
 }
 
+/// Why the checkpoint alone decides that an event has no effect here, if it does.
+fn skipped_outcome(state: &EventLogSnapshot, event: &Event) -> Option<EventOutcome> {
+    if already_compacted(state, event) {
+        return Some(EventOutcome::duplicate(
+            "already covered by compacted snapshot",
+        ));
+    }
+    requires_archived_history(state, event)
+        .then(|| EventOutcome::ignored(REQUIRES_ARCHIVED_HISTORY))
+}
+
+/// An event that waits for sealed history has no effect yet, so the clock must not cover it.
+fn applied_clock(state: &EventLogSnapshot, events: &[Event]) -> VectorClock {
+    let applicable = events
+        .iter()
+        .filter(|event| !requires_archived_history(state, event));
+    super::contiguous_clock(&state.vector_clock, applicable).0
+}
+
 pub(super) fn apply_with_dependencies(
     mut state: EventLogSnapshot,
     events: Vec<Event>,
@@ -27,7 +49,7 @@ pub(super) fn apply_with_dependencies(
     let mut paused = BTreeMap::new();
     let mut materialized = take_legacy_children(&mut state, &pending, &mut paused);
     let mut controls = recovered_controls(&materialized, &pending);
-    let (vector_clock, _) = super::contiguous_clock(&state.vector_clock, &events);
+    let vector_clock = applied_clock(&state, &events);
     let events = ordered_events(events, pending);
     let mut max_at_ms = state.compacted_at_ms;
     let mut state = Replay::new(state);
@@ -38,8 +60,7 @@ pub(super) fn apply_with_dependencies(
         while let Some((key, control)) = controls.next_if(|(v, _)| v < &version) {
             control.apply(&mut state, key);
         }
-        if !internal && already_compacted(&state, &event) {
-            let outcome = EventOutcome::duplicate("already covered by compacted snapshot");
+        if let Some(outcome) = skipped_outcome(&state, &event).filter(|_| !internal) {
             outcomes.insert(event.id, outcome);
             continue;
         }
@@ -415,6 +436,7 @@ pub(crate) fn is_unresolved_dependency(outcome: Option<&EventOutcome>) -> bool {
                 | "timer cannot be cleared"
                 | "timer is not the active focus timer"
                 | "source timer did not complete"
+                | REQUIRES_ARCHIVED_HISTORY
         )
     )
 }

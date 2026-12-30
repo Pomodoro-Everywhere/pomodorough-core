@@ -1,13 +1,94 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+
+use crate::CoreError;
 
 use super::model::{
     EventLogSnapshot, PlanPeerDeltaInput, PlanPeerDeltaOutput, SNAPSHOT_VERSION,
-    SnapshotSelectedTask, SnapshotSession, VectorClock, VersionKey,
+    SNAPSHOT_VERSION_SEGMENTS, SnapshotSelectedTask, SnapshotSession, VectorClock, VersionKey,
+    snapshot_version_for,
 };
 use super::reducer::{effective_activation_version, effective_task_version, resolve_rename_target};
 use super::timeline::Replay;
 
+pub(crate) fn is_sealed(snapshot: &EventLogSnapshot) -> bool {
+    snapshot_version_for(snapshot) == SNAPSHOT_VERSION_SEGMENTS
+}
+
+/// The greatest `compactedUpToSeq` that a sealed join of these snapshots may report.
+///
+/// Only a sealed snapshot keeps it below every event that it leaves out. The join has not seen
+/// what an unsealed side left out, so it must not repeat that side's value.
+pub(crate) fn sealed_up_to_seq(left: &EventLogSnapshot, right: &EventLogSnapshot) -> i64 {
+    [left, right]
+        .into_iter()
+        .filter(|snapshot| is_sealed(snapshot))
+        .map(|snapshot| snapshot.compacted_up_to_seq)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Joins two snapshots when at least one has sealed history.
+///
+/// A sealed session no longer carries the evidence a CRDT join needs. The join is therefore
+/// limited to snapshots where one has already seen every event of the other. That snapshot
+/// holds the complete result, because compaction only retires events that its clock covers.
+pub(crate) fn merge_sealed_snapshots(
+    left: EventLogSnapshot,
+    right: EventLogSnapshot,
+) -> Result<EventLogSnapshot, CoreError> {
+    let (mut newer, older) = match compare_sealed_snapshots(&left, &right)? {
+        Ordering::Less => (right, left),
+        Ordering::Equal | Ordering::Greater => (left, right),
+    };
+    newer.compacted_up_to_seq = if is_sealed(&newer) {
+        sealed_up_to_seq(&newer, &older)
+    } else {
+        newer.compacted_up_to_seq.max(older.compacted_up_to_seq)
+    };
+    newer.compacted_at_ms = newer.compacted_at_ms.max(older.compacted_at_ms);
+    for (id, event) in &mut newer.dependent_events {
+        if let Some(other) = older.dependent_events.get(id) {
+            event.seq = event.seq.max(other.seq);
+        }
+    }
+    let separated = separate_children(&mut newer.sessions, &newer.dependent_events);
+    newer.recovered_children = merge_sessions(newer.recovered_children, separated);
+    newer.version = snapshot_version_for(&newer);
+    let mut merged = Replay::new(newer);
+    merged.reconcile();
+    Ok(merged.into_log())
+}
+
+fn compare_sealed_snapshots(
+    left: &EventLogSnapshot,
+    right: &EventLogSnapshot,
+) -> Result<Ordering, CoreError> {
+    let left_covers = clock_covers(&left.vector_clock, &right.vector_clock);
+    let right_covers = clock_covers(&right.vector_clock, &left.vector_clock);
+    match (left_covers, right_covers) {
+        (true, false) => Ok(Ordering::Greater),
+        (false, true) => Ok(Ordering::Less),
+        (false, false) => Err(CoreError::InvalidInput(
+            "cannot merge sealed history with concurrent events; exchange events or reconcile from the authoritative log".into(),
+        )),
+        // The same events can be sealed in different steps. Any fixed choice keeps peers equal.
+        (true, true) => Ok(left
+            .history_sealed_before_ms
+            .cmp(&right.history_sealed_before_ms)
+            .then_with(|| left.history_segments.keys().cmp(right.history_segments.keys()))
+            .then(serde_json::to_vec(left)?.cmp(&serde_json::to_vec(right)?))),
+    }
+}
+
+fn clock_covers(clock: &VectorClock, other: &VectorClock) -> bool {
+    other
+        .iter()
+        .all(|(device_id, &seq)| clock.get(device_id).copied().unwrap_or(0) >= seq)
+}
+
 /// Commutative, associative, idempotent CRDT join of two compacted snapshots.
+/// Neither may have sealed history; `merge_sealed_snapshots` handles those.
 pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -> EventLogSnapshot {
     let vector_clock = merge_clocks(&left.vector_clock, &right.vector_clock);
     let renames = merge_lww_map(left.renames, right.renames, |item| &item.version);
@@ -46,6 +127,9 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         sessions: merge_sessions(a, b),
         recovered_children: recovered,
         dependent_events,
+        history_sealed_before_ms: 0,
+        history_segments: BTreeMap::new(),
+        archived_timer_keys: BTreeMap::new(),
     });
     merged.reconcile();
     merged.into_log()

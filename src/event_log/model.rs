@@ -6,9 +6,11 @@ use serde_json::Value;
 use crate::timer::{CanonicalTimer, HistoryItem};
 
 pub(crate) const SNAPSHOT_VERSION: u32 = 2;
+pub(crate) const SNAPSHOT_VERSION_SEGMENTS: u32 = 3;
 pub(crate) const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 // A peer merge carries two checkpoints plus the enclosing request.
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = crate::MAX_INPUT_BYTES / 2 - 1024;
+pub(crate) const MAX_SEGMENT_SESSIONS: usize = 2_000;
 pub(crate) const MIN_PLAN_MS: i64 = 60_000;
 pub(crate) const MAX_PLAN_MS: i64 = 14_400_000;
 pub(crate) const MAX_OPEN_ENDED_MS: i64 = 86_400_000;
@@ -146,6 +148,13 @@ pub(crate) struct EventLogSnapshot {
     pub(crate) dependent_events: BTreeMap<String, Event>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) recovered_children: BTreeMap<String, SnapshotSession>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub(crate) history_sealed_before_ms: i64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) history_segments: BTreeMap<String, HistorySegmentRef>,
+    /// Shortened hashes of the timers in each segment. They tell which late events need it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) archived_timer_keys: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) tasks: BTreeMap<String, SnapshotTask>,
     #[serde(default)]
@@ -175,6 +184,9 @@ impl Default for EventLogSnapshot {
             sessions: BTreeMap::new(),
             dependent_events: BTreeMap::new(),
             recovered_children: BTreeMap::new(),
+            history_sealed_before_ms: 0,
+            history_segments: BTreeMap::new(),
+            archived_timer_keys: BTreeMap::new(),
             tasks: BTreeMap::new(),
             renames: BTreeMap::new(),
             completions: BTreeMap::new(),
@@ -606,6 +618,8 @@ pub(crate) struct ReduceOutput {
     pub(crate) fingerprint: Option<String>,
     pub(crate) canonical_timer: Option<CanonicalTimer>,
     pub(crate) history: Vec<HistoryItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) history_segments: Vec<HistorySegmentRef>,
     pub(crate) tasks: Vec<crate::sync_projection::Task>,
     pub(crate) task_completions: Vec<ProjectedTaskCompletion>,
     pub(crate) task_plans: Vec<ProjectedTaskPlan>,
@@ -615,6 +629,9 @@ pub(crate) struct ReduceOutput {
     pub(crate) vector_clock: VectorClock,
     pub(crate) max_at_ms: i64,
     pub(crate) outcomes: BTreeMap<String, EventOutcome>,
+    /// Events held back until the caller reduces again with the sealed segments.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) history_required_event_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -627,6 +644,9 @@ pub(crate) struct ReduceInput {
     #[serde(default)]
     pub(crate) events: Vec<Event>,
     pub(crate) now_ms: i64,
+    /// Every segment the snapshot references. Needed only when a late event reaches sealed history.
+    #[serde(default)]
+    pub(crate) segments: Option<Vec<HistorySegment>>,
 }
 
 #[derive(Deserialize)]
@@ -638,6 +658,11 @@ pub(crate) struct CompactInput {
     pub(crate) events: Vec<Event>,
     pub(crate) compacted_up_to_seq: i64,
     pub(crate) now_ms: i64,
+    #[serde(default)]
+    pub(crate) seal_history_before_ms: Option<i64>,
+    /// Every segment the snapshot references. Needed only when a late event reaches sealed history.
+    #[serde(default)]
+    pub(crate) segments: Option<Vec<HistorySegment>>,
 }
 
 #[derive(Serialize)]
@@ -646,6 +671,94 @@ pub(crate) struct CompactOutput {
     pub(crate) snapshot: EventLogSnapshot,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) uncompacted_event_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) emitted_segments: Vec<EmittedHistorySegment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HistorySegmentRef {
+    pub(crate) segment_id: String,
+    pub(crate) month: String,
+    pub(crate) sha256: String,
+    /// Binds `archivedTimerKeys`, which decides what may compact without the segment.
+    pub(crate) timer_keys_sha256: String,
+    pub(crate) session_count: u32,
+    pub(crate) min_ended_at_ms: i64,
+    pub(crate) max_ended_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ArchivedSession {
+    pub(crate) timer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal_event_id: Option<String>,
+    pub(crate) phase: String,
+    pub(crate) status: String,
+    pub(crate) planned_duration_ms: i64,
+    pub(crate) started_at_ms: i64,
+    pub(crate) ended_at_ms: i64,
+    pub(crate) elapsed_ms: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) open_ended: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HistorySegment {
+    pub(crate) version: u32,
+    pub(crate) month: String,
+    pub(crate) sessions: Vec<ArchivedSession>,
+    pub(crate) evidence: SegmentEvidence,
+}
+
+/// The snapshot entries that sealing moved into a segment, unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SegmentEvidence {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) sessions: BTreeMap<String, SnapshotSession>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) dependent_events: BTreeMap<String, Event>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) recovered_children: BTreeMap<String, SnapshotSession>,
+}
+
+impl SegmentEvidence {
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.sessions.extend(other.sessions);
+        self.dependent_events.extend(other.dependent_events);
+        self.recovered_children.extend(other.recovered_children);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EmittedHistorySegment {
+    pub(crate) segment_id: String,
+    pub(crate) month: String,
+    pub(crate) sha256: String,
+    /// Binds `archivedTimerKeys`, which decides what may compact without the segment.
+    pub(crate) timer_keys_sha256: String,
+    pub(crate) session_count: u32,
+    pub(crate) min_ended_at_ms: i64,
+    pub(crate) max_ended_at_ms: i64,
+    pub(crate) segment: HistorySegment,
+}
+
+pub(crate) fn snapshot_version_for(state: &EventLogSnapshot) -> u32 {
+    if state.history_sealed_before_ms > 0 || !state.history_segments.is_empty() {
+        SNAPSHOT_VERSION_SEGMENTS
+    } else {
+        SNAPSHOT_VERSION
+    }
+}
+
+pub(crate) fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }
 
 #[derive(Deserialize)]
@@ -653,6 +766,9 @@ pub(crate) struct CompactOutput {
 pub(crate) struct MergeSnapshotsInput {
     pub(crate) left: EventLogSnapshot,
     pub(crate) right: EventLogSnapshot,
+    /// Every segment either side references. Needed to join concurrent sealed snapshots.
+    #[serde(default)]
+    pub(crate) segments: Option<Vec<HistorySegment>>,
 }
 
 #[derive(Deserialize)]
