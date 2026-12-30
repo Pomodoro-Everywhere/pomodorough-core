@@ -701,6 +701,8 @@ pub(crate) struct ArchivedSession {
     pub(crate) finish_version: Option<VersionKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_activation_version: Option<VersionKey>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) observations: std::collections::BTreeSet<(VersionKey, i64, bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

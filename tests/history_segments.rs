@@ -684,7 +684,7 @@ fn sealed_fingerprint_uses_cutoff_prefix_and_avoids_false_mismatch() {
 }
 
 #[test]
-fn merging_sealed_snapshot_preserves_unseen_explicit_finish_after_cutoff() {
+fn merging_sealed_snapshot_rejects_unseen_explicit_finish_and_partial_dependent_component() {
     let t = JAN_2025_MS + DAY_MS;
     let cutoff = JAN_2025_MS + 60 * DAY_MS;
     let start = start_event("ev-uf-1", 1, t, "t-old", None);
@@ -693,11 +693,6 @@ fn merging_sealed_snapshot_preserves_unseen_explicit_finish_after_cutoff() {
         "action": { "type": "timer.cancel", "timerId": "t-old", "observedElapsedMs": 600_000 }
     });
     let newer = start_event("ev-uf-3", 3, cutoff + 1_000, "t-newer", None);
-    let b_finish = json!({
-        "id": "ev-uf-b1", "deviceId": "dev-b-002", "originSeq": 1, "atMs": cutoff + 2_000,
-        "action": { "type": "timer.finish", "timerId": "t-old" }
-    });
-
     let peer_a = call(
         "eventLog.compact.v1",
         json!({
@@ -705,26 +700,138 @@ fn merging_sealed_snapshot_preserves_unseen_explicit_finish_after_cutoff() {
             "compactedUpToSeq": 3, "nowMs": cutoff + 3_000_000, "sealHistoryBeforeMs": cutoff
         }),
     );
+    // The unseen finish is refused whether it loses or wins against the sealed cancel.
+    for finish_at in [t + 300_000, cutoff + 2_000] {
+        let b_finish = json!({
+            "id": "ev-uf-b1", "deviceId": "dev-b-002", "originSeq": 1, "atMs": finish_at,
+            "action": { "type": "timer.finish", "timerId": "t-old" }
+        });
+        let peer_b = call(
+            "eventLog.compact.v1",
+            json!({
+                "events": [start.clone(), b_finish],
+                "compactedUpToSeq": 2, "nowMs": cutoff + 3_000_000
+            }),
+        );
+        for (left, right) in [(&peer_a, &peer_b), (&peer_b, &peer_a)] {
+            let err = call_err(
+                "eventLog.mergeSnapshots.v1",
+                json!({ "left": left["snapshot"], "right": right["snapshot"] }),
+            );
+            assert!(
+                err.contains("already-sealed timer"),
+                "finish at {finish_at}: unexpected err: {err}"
+            );
+        }
+    }
+
+    // Partially sealed dependent-break component also fails closed.
+    let p_start = start_event("ev-dc-1", 1, t, "t-par", None);
+    let p_fin = finish_event("ev-dc-2", 2, t + 600_000, "t-par");
+    let c_start = json!({
+        "id": "ev-dc-3", "deviceId": "dev-a-001", "originSeq": 3, "atMs": t + 600_001,
+        "action": { "type": "timer.start", "timerId": "t-ch", "phase": "short_break", "plannedDurationMs": 300_000, "afterTimerId": "t-par" }
+    });
+    let c_cancel = json!({
+        "id": "ev-dc-4", "deviceId": "dev-a-001", "originSeq": 4, "atMs": t + 700_000,
+        "action": { "type": "timer.cancel", "timerId": "t-ch", "observedElapsedMs": 100_000 }
+    });
+    let dc_live = start_event("ev-dc-5", 5, cutoff + 1_000, "t-dc-live", None);
+    let c_fin_b = json!({
+        "id": "ev-dc-b1", "deviceId": "dev-b-002", "originSeq": 1, "atMs": cutoff + 2_000,
+        "action": { "type": "timer.finish", "timerId": "t-ch" }
+    });
+    let dc_a = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [p_start.clone(), p_fin.clone(), c_start.clone(), c_cancel, dc_live],
+            "compactedUpToSeq": 5, "nowMs": cutoff + 3_000_000, "sealHistoryBeforeMs": cutoff
+        }),
+    );
+    let dc_b = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [p_start, p_fin, c_start, c_fin_b],
+            "compactedUpToSeq": 4, "nowMs": cutoff + 3_000_000
+        }),
+    );
+    let dc_err = call_err(
+        "eventLog.mergeSnapshots.v1",
+        json!({ "left": dc_a["snapshot"], "right": dc_b["snapshot"] }),
+    );
+    assert!(
+        dc_err.contains("partially sealed dependent"),
+        "unexpected err: {dc_err}"
+    );
+}
+
+#[test]
+fn archived_history_combines_observations_across_competing_sealed_rows_and_rejects_year_10000() {
+    let t = JAN_2025_MS + DAY_MS;
+    let cutoff = JAN_2025_MS + 60 * DAY_MS;
+    let start = start_event("ev-co-1", 1, t, "t-obs", None);
+    let live = json!({
+        "id": "ev-co-live", "deviceId": "dev-c-003", "originSeq": 1, "atMs": cutoff + 1_000,
+        "action": { "type": "timer.start", "timerId": "t-live", "phase": "focus", "plannedDurationMs": 1_500_000 }
+    });
+    let peer_a = call(
+        "eventLog.compact.v1",
+        json!({
+            "events": [
+                start.clone(),
+                finish_event("ev-co-fa", 2, t + 600_000, "t-obs"),
+                live.clone()
+            ],
+            "compactedUpToSeq": 3, "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
+        }),
+    );
     let peer_b = call(
         "eventLog.compact.v1",
         json!({
-            "events": [start, b_finish],
-            "compactedUpToSeq": 2, "nowMs": cutoff + 3_000_000
+            "events": [
+                start,
+                json!({ "id": "ev-co-pb", "deviceId": "dev-b-002", "originSeq": 1, "atMs": t + 300_000,
+                        "action": { "type": "timer.pause", "timerId": "t-obs", "observedElapsedMs": 300_000 } }),
+                json!({ "id": "ev-co-fb", "deviceId": "dev-b-002", "originSeq": 2, "atMs": t + 900_000,
+                        "action": { "type": "timer.finish", "timerId": "t-obs" } }),
+                live
+            ],
+            "compactedUpToSeq": 4, "nowMs": cutoff + DAY_MS, "sealHistoryBeforeMs": cutoff
         }),
     );
-    let merged = call(
-        "eventLog.mergeSnapshots.v1",
-        json!({ "left": peer_a["snapshot"], "right": peer_b["snapshot"] }),
+    let projected = call(
+        "eventLog.projectSegments.v1",
+        json!({
+            "segments": [
+                peer_a["emittedSegments"][0]["segment"],
+                peer_b["emittedSegments"][0]["segment"]
+            ]
+        }),
     );
-    let reduced = call(
-        "eventLog.reduce.v1",
-        json!({ "snapshot": merged["snapshot"], "events": [], "nowMs": cutoff + 3_000_000 }),
+    let item = projected["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["timerId"] == "t-obs")
+        .unwrap();
+    assert_eq!(item["elapsedMs"], 300_000);
+
+    // Year 10000 timestamp cannot emit an unreadable segment month.
+    let y10k = 253_402_300_800_000_i64;
+    let err = call_err(
+        "eventLog.compact.v1",
+        json!({
+            "events": [
+                start_event("ev-y10k-1", 1, y10k, "t-y10k", None),
+                finish_event("ev-y10k-2", 2, y10k + 600_000, "t-y10k"),
+                start_event("ev-y10k-3", 3, y10k + 2_000_000, "t-y10k-live", None)
+            ],
+            "compactedUpToSeq": 3,
+            "nowMs": y10k + 3_000_000,
+            "sealHistoryBeforeMs": y10k + 1_000_000
+        }),
     );
-    let history = reduced["history"].as_array().unwrap();
-    let old = history.iter().find(|h| h["timerId"] == "t-old").unwrap();
-    let new_item = history.iter().find(|h| h["timerId"] == "t-newer").unwrap();
-    assert_eq!(old["status"], "completed");
-    assert_eq!(new_item["elapsedMs"], 1_000);
+    assert!(err.contains("253402301400000"), "unexpected err: {err}");
 }
 
 #[test]

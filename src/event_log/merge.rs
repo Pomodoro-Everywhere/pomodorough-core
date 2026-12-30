@@ -4,8 +4,9 @@ use crate::CoreError;
 
 use super::dependent_timer;
 use super::model::{
-    Event, EventLogSnapshot, PlanPeerDeltaInput, PlanPeerDeltaOutput, SnapshotSelectedTask,
-    SnapshotSession, VectorClock, VersionKey, snapshot_version_for, strip_unsealed_v3_provenance,
+    Event, EventAction, EventLogSnapshot, PlanPeerDeltaInput, PlanPeerDeltaOutput,
+    SnapshotSelectedTask, SnapshotSession, VectorClock, VersionKey, snapshot_version_for,
+    strip_unsealed_v3_provenance,
 };
 use super::reducer::{effective_activation_version, effective_task_version, resolve_rename_target};
 use super::timeline::Replay;
@@ -66,13 +67,19 @@ impl SealedIndex {
         if !session.explicitly_finished() {
             return Ok(true);
         }
-        origin_seen(
+        let finish_seen = origin_seen(
             &self.clock,
             peer_clock,
             &session.last_version.device_id,
             session.finish_origin_seq,
             "finishOriginSeq",
-        )
+        )?;
+        if !finish_seen {
+            return Err(CoreError::InvalidInput(
+                "cannot merge unseen explicit finish for already-sealed timer".into(),
+            ));
+        }
+        Ok(true)
     }
 
     fn sealed_dependent_event(&self, ev: &Event) -> bool {
@@ -81,6 +88,92 @@ impl SealedIndex {
             && dependent_timer(&ev.action).is_none_or(|tid| !self.sessions.contains(tid))
             && ev.origin_seq <= self.clock.get(&ev.device_id).copied().unwrap_or(0)
     }
+
+    fn sealed_dependent_event_ids(
+        &self,
+        peer: &EventLogSnapshot,
+    ) -> Result<BTreeSet<String>, CoreError> {
+        if !self.sealed || peer.dependent_events.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut dropped = BTreeSet::new();
+        for comp in dependent_event_components(&peer.dependent_events) {
+            let covered = comp
+                .iter()
+                .filter(|id| self.sealed_dependent_event(&peer.dependent_events[*id]))
+                .count();
+            if covered == comp.len() {
+                dropped.extend(comp);
+                continue;
+            }
+            let drops_parent = comp
+                .iter()
+                .any(|id| match &peer.dependent_events[id].action {
+                    EventAction::TimerStart {
+                        after_timer_id: Some(parent_id),
+                        ..
+                    } => peer.sessions.get(parent_id).is_some_and(|p| {
+                        self.sealed_session(p, &peer.vector_clock).unwrap_or(false)
+                    }),
+                    _ => false,
+                });
+            if covered > 0 || drops_parent {
+                return Err(CoreError::InvalidInput(
+                    "cannot merge partially sealed dependent timer component".into(),
+                ));
+            }
+        }
+        Ok(dropped)
+    }
+}
+
+fn dependent_event_components(deps: &BTreeMap<String, Event>) -> Vec<Vec<String>> {
+    let mut by_timer: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (id, ev) in deps {
+        if let Some(tid) = dependent_timer(&ev.action) {
+            by_timer.entry(tid).or_default().push(id.as_str());
+            adj.entry(tid).or_default();
+        }
+        if let EventAction::TimerStart {
+            timer_id,
+            after_timer_id: Some(parent_id),
+            ..
+        } = &ev.action
+        {
+            adj.entry(timer_id.as_str())
+                .or_default()
+                .insert(parent_id.as_str());
+            adj.entry(parent_id.as_str())
+                .or_default()
+                .insert(timer_id.as_str());
+        }
+    }
+    let mut visited = BTreeSet::new();
+    let mut out = Vec::new();
+    for &start in adj.keys() {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut stack = vec![start];
+        let mut ids = Vec::new();
+        while let Some(tid) = stack.pop() {
+            if let Some(ev_ids) = by_timer.get(tid) {
+                ids.extend(ev_ids.iter().map(|s| (*s).to_owned()));
+            }
+            if let Some(neighbors) = adj.get(tid) {
+                for &next in neighbors {
+                    if visited.insert(next) {
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        if !ids.is_empty() {
+            out.push(ids);
+        }
+    }
+    out
 }
 
 fn origin_seen(
@@ -126,6 +219,8 @@ pub(crate) fn validate_sealed_merge(
     {
         left_idx.sealed_session(session, &right.vector_clock)?;
     }
+    right_idx.sealed_dependent_event_ids(left)?;
+    left_idx.sealed_dependent_event_ids(right)?;
     Ok(())
 }
 
@@ -133,6 +228,12 @@ pub(crate) fn validate_sealed_merge(
 pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -> EventLogSnapshot {
     let left_idx = SealedIndex::from_snapshot(&left);
     let right_idx = SealedIndex::from_snapshot(&right);
+    let dropped_left_deps = right_idx
+        .sealed_dependent_event_ids(&left)
+        .unwrap_or_default();
+    let dropped_right_deps = left_idx
+        .sealed_dependent_event_ids(&right)
+        .unwrap_or_default();
     let vector_clock = merge_clocks(&left.vector_clock, &right.vector_clock);
     let renames = merge_lww_map(left.renames, right.renames, |item| &item.version);
     let current_cleared_version = left
@@ -142,10 +243,10 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
     let mut dependent_events: BTreeMap<String, Event> = left
         .dependent_events
         .into_iter()
-        .filter(|(_, ev)| !right_idx.sealed_dependent_event(ev))
+        .filter(|(id, _)| !dropped_left_deps.contains(id))
         .collect();
     for (id, event) in right.dependent_events {
-        if left_idx.sealed_dependent_event(&event) {
+        if dropped_right_deps.contains(&id) {
             continue;
         }
         dependent_events
