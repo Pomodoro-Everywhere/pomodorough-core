@@ -48,7 +48,11 @@ Each ending records this elapsed time on the timer and its history row:
 | Finish while paused | completed | The elapsed time its Pause stored. |
 | Finish on a completed, cancelled, or superseded session | completed | The elapsed time that session already recorded. A cancelled or superseded row without `elapsedMs` therefore becomes completed with 0, and a completed row without it keeps the planned duration. |
 | Cancel | cancelled | The command's `observedElapsedMs`, clamped to zero through the planned duration. |
-| Superseded by another timer's command | superseded | The time measured to the superseding command, clamped. |
+| Superseded by another timer's Start, Pause, or Resume | superseded | The time measured to the superseding command, clamped. |
+
+A Finish or Cancel ends only its own session. When another timer is running or
+paused by then, that timer stays canonical and keeps running. The time after the
+takeover belongs to that timer, so a Finish does not count it twice.
 
 A Finish command's own `observedElapsedMs` is never used. Pause and Resume each
 store their command's `observedElapsedMs`, clamped to zero through the planned
