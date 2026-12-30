@@ -5,6 +5,7 @@ use super::model::{
     SnapshotSelectedTask, SnapshotSession, VectorClock, VersionKey,
 };
 use super::reducer::{effective_activation_version, effective_task_version, resolve_rename_target};
+use super::timeline::Replay;
 
 /// Commutative, associative, idempotent CRDT join of two compacted snapshots.
 pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -> EventLogSnapshot {
@@ -27,7 +28,7 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
     for sessions in [&mut a, &mut b] {
         recovered = merge_sessions(recovered, separate_children(sessions, &dependent_events));
     }
-    let mut merged = EventLogSnapshot {
+    let mut merged = Replay::new(EventLogSnapshot {
         version: SNAPSHOT_VERSION,
         compacted_up_to_seq: left.compacted_up_to_seq.max(right.compacted_up_to_seq),
         compacted_at_ms: left.compacted_at_ms.max(right.compacted_at_ms),
@@ -45,9 +46,9 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         sessions: merge_sessions(a, b),
         recovered_children: recovered,
         dependent_events,
-    };
-    super::reducer::reconcile_late_overlapping_sessions(&mut merged);
-    merged
+    });
+    merged.reconcile();
+    merged.into_log()
 }
 
 pub(super) fn separate_children(
@@ -586,25 +587,4 @@ fn session_rank(
         &session.last_activation_version,
         session.elapsed_at_anchor_ms,
     )
-}
-
-pub(crate) fn select_current_timer(
-    sessions: &BTreeMap<String, SnapshotSession>,
-    cleared_version: &VersionKey,
-) -> (Option<String>, VersionKey) {
-    // An earlier finish can demote the previous winner after a partition heals.
-    match sessions
-        .iter()
-        .filter(|(_, s)| s.status != "superseded" && s.last_version > *cleared_version)
-        .map(|(id, s)| (s.last_version.clone(), id.clone()))
-        .max()
-        .filter(|(ver, id)| {
-            sessions[id]
-                .cleared_at
-                .as_ref()
-                .is_none_or(|clear| ver > clear)
-        }) {
-        Some((ver, id)) => (Some(id), ver),
-        None => (None, VersionKey::default()),
-    }
 }

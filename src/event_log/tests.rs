@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use super::timeline::SESSIONS_RECONCILED;
 use crate::{dispatch_json, task};
 
 const BASE_MS: i64 = 1_766_728_800_000;
@@ -4771,4 +4772,51 @@ fn review_b2_and_b3_clear_does_not_block_early_cancel_and_resume_supersedes_late
         .expect("tm-b in history");
     assert_eq!(tm_b_hist["status"], "superseded");
     assert_eq!(tm_b_hist["elapsedMs"], 10_000);
+}
+
+#[test]
+fn replay_work_grows_with_events_not_with_history() {
+    let cycle_ms = 31 * 60_000;
+    let log = |cycles: i64| {
+        let mut events = Vec::new();
+        for i in 0..cycles {
+            let (focus, rest) = (format!("f{i}"), format!("b{i}"));
+            let at = BASE_MS + i * cycle_ms;
+            let done = at + 25 * 60_000;
+            for (at_ms, action) in [
+                (
+                    at,
+                    json!({"type":"timer.start","timerId":focus,"phase":"focus","plannedDurationMs":25 * 60_000}),
+                ),
+                (done, json!({"type":"timer.finish","timerId":focus})),
+                (
+                    done + 1,
+                    json!({"type":"timer.start","timerId":rest,"phase":"short_break","plannedDurationMs":5 * 60_000,"afterTimerId":focus}),
+                ),
+                (
+                    done + 5 * 60_000 + 1,
+                    json!({"type":"timer.finish","timerId":rest}),
+                ),
+            ] {
+                let seq = events.len() as i64 + 1;
+                events.push(ev(&format!("e{seq}"), "dev", seq, at_ms, action));
+            }
+        }
+        events
+    };
+    let work = |cycles: i64| {
+        let before = SESSIONS_RECONCILED.get();
+        let state = reduce(None, &log(cycles), BASE_MS + (cycles + 1) * cycle_ms);
+        assert_eq!(
+            state["history"].as_array().unwrap().len(),
+            2 * cycles as usize
+        );
+        SESSIONS_RECONCILED.get() - before
+    };
+    let (short, long) = (work(100), work(400));
+    assert!(short > 0);
+    assert!(
+        long <= 5 * short,
+        "{short} sessions for 100 cycles, {long} for 400"
+    );
 }
