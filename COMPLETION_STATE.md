@@ -4,7 +4,7 @@
 
 ## Input schema
 
-The operation accepts two tagged requests. The original request fields below are required except nullable `canonicalTimer`. The Android/PWA extension adds `sentContext`, whose profile-specific requirements appear below. Unknown fields in request-owned structures are rejected. Existing timer and history wire structures retain their existing extensibility.
+The operation accepts three tagged requests. The original request fields below are required except nullable `canonicalTimer`. The Android/PWA extension adds `sentContext`, whose profile-specific requirements appear below. Unknown fields in request-owned structures are rejected. Existing timer and history wire structures retain their existing extensibility.
 
 `kind: "install"` accepts:
 
@@ -21,13 +21,17 @@ The operation accepts two tagged requests. The original request fields below are
 
 `kind: "skip"` accepts `selection`, `sourcePhase`, `history`, `referenceTime`, and `calendarIntervals`. It computes an idle skip destination without adding a completion. Focus skips select long break after 3, 7, 11, and subsequent counts congruent to 3 modulo 4. Both break phases skip to focus. This differs from completion cadence, which selects long break after positive multiples of four.
 
+`skip` also accepts an optional `canonicalTimer`, the timer the client shows. When that timer is completed, cancelled, or superseded, the output names it in `clearTimerId`. The client then queues a `clear` command for that timer in the same commit as the new selection, so the skip reaches every other device. `workspace.intent.v1` uses the same terminal-status rule for its Apple profile. With no timer, a null timer, or an active timer the output has no `clearTimerId` and is byte-identical to the original skip output.
+
+`kind: "peerClear"` accepts `selection`, `beforeTimer`, `afterTimer`, and `history`. A client sends it after it installs a new projection of the same workspace. Both timers are required and nullable, so an omitted timer cannot read as a cleared one. If `beforeTimer` is a completed focus, `afterTimer` is null, and `history` still holds that session as completed, another device cleared the session. The selection then returns to focus without a generation change, unless `explicit` is true. The history check stops a room change or an undone finish from reading as a clear.
+
 ## Output and persistence
 
-Both requests return:
+All three requests return:
 
 - `selection`: the complete resulting selection state.
 - `source`: null or `{historyId, timerId, commandId, phase, occurredAt}`. The source retains raw identity and timestamp text. Absent command IDs remain null, not fabricated finish IDs.
-- `reason`: `noNewCompletion`, `activeTimer`, `pendingCommands`, `explicitSelection`, `provisionalAdvance`, `pendingOperations`, `outsideReferenceDay`, `selectionDiffersFromSource`, `completionSelected`, or `skipSelected`.
+- `reason`: `noNewCompletion`, `activeTimer`, `pendingCommands`, `explicitSelection`, `provisionalAdvance`, `pendingOperations`, `outsideReferenceDay`, `selectionDiffersFromSource`, `completionSelected`, or `skipSelected`. `peerClear` returns `completionCleared`, `explicitSelection`, or `noClearedCompletion`.
 - `advances`: unresolved durable advances in their original order.
 - `retiredAdvanceIds`: resolved advance IDs, in resolution order.
 - `rolledBackAdvanceIds`: the subset that actually restored selection.
