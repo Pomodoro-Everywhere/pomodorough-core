@@ -9,7 +9,7 @@ pub(super) fn commands(input: &Input, timer: &Value) -> Vec<K> {
     }
     let status = timer["status"].as_str().unwrap_or("idle");
     if matches!(input.intent, Intent::SelectPhase { .. } | Intent::Skip) {
-        return if matches!(status, "completed" | "cancelled" | "superseded")
+        return if crate::completion_plan::state::clear::phase_change_clears(status)
             && input.compatibility == C::AppleWorkspace
         {
             vec![K::Clear]

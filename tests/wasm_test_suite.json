@@ -15,6 +15,7 @@
     "tests/r55_c06_fixture_duplicate_ids.mjs",
     "tests/r55_c07_non_object_roots.mjs",
     "tests/r55_c08_nested_objects.mjs",
+    "tests/skip_clear_wasm.mjs",
     "tests/task_carry_history_wasm.mjs",
     "tests/task_list_order_wasm.mjs",
     "tests/today_wasm.mjs",

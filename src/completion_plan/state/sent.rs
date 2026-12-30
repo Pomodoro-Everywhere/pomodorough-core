@@ -157,13 +157,8 @@ pub(super) fn install(
 
 fn empty(input: &Install) -> Output {
     Output {
-        selection: input.selection.clone(),
-        source: None,
-        reason: "noAcknowledgedFinish",
-        advances: vec![],
-        retired_advance_ids: vec![],
-        rolled_back_advance_ids: vec![],
         lifecycle: input.lifecycle.clone(),
+        ..Output::selected(input.selection.clone(), "noAcknowledgedFinish")
     }
 }
 

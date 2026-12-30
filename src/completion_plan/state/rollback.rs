@@ -91,15 +91,7 @@ fn resolution(input: &Install, advance: &Advance) -> Option<bool> {
 }
 
 pub(super) fn resolve(input: &Install) -> Output {
-    let mut output = Output {
-        selection: input.selection.clone(),
-        source: None,
-        reason: "noNewCompletion",
-        advances: vec![],
-        retired_advance_ids: vec![],
-        rolled_back_advance_ids: vec![],
-        lifecycle: None,
-    };
+    let mut output = Output::selected(input.selection.clone(), "noNewCompletion");
     let invalid = input
         .advances
         .iter()

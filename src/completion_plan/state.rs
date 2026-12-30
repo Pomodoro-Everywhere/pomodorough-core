@@ -5,6 +5,7 @@ use super::{parse_bounds, phase_after, validate_optional_timer, validate_phase};
 use crate::CoreError;
 use crate::timer::{CanonicalTimer, HistoryItem, parse_time, validate_history};
 
+pub(crate) mod clear;
 mod pwa;
 mod rollback;
 mod sent;
@@ -31,7 +32,8 @@ struct Selection {
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 enum Input {
     Install(Box<Install>),
-    Skip(Skip),
+    Skip(Box<Skip>),
+    PeerClear(Box<clear::PeerClear>),
 }
 
 #[derive(Deserialize)]
@@ -77,6 +79,8 @@ struct Skip {
     history: Vec<HistoryItem>,
     reference_time: String,
     calendar_intervals: Vec<Interval>,
+    #[serde(default)]
+    canonical_timer: Option<CanonicalTimer>,
 }
 
 #[derive(Serialize)]
@@ -89,7 +93,24 @@ struct Output {
     retired_advance_ids: Vec<String>,
     rolled_back_advance_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    clear_timer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     lifecycle: Option<crate::workspace_intent::completion_mutation::CompletionLifecycle>,
+}
+
+impl Output {
+    fn selected(selection: Selection, reason: &'static str) -> Self {
+        Self {
+            selection,
+            source: None,
+            reason,
+            advances: vec![],
+            retired_advance_ids: vec![],
+            rolled_back_advance_ids: vec![],
+            clear_timer_id: None,
+            lifecycle: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -107,8 +128,15 @@ pub(crate) fn plan_json(input: &str) -> Result<String, CoreError> {
     // The extension must not change the shipped unknown-field error envelope.
     let mut value = crate::strict_json::parse(input)?;
     crate::strict_json::object(&value, "completion state")?;
-    if value["kind"] == "install" {
-        crate::strict_json::shape::validate(&value, &crate::completion_schema::INSTALL, "")?;
+    let shape = match value["kind"].as_str() {
+        Some("install") => Some(&crate::completion_schema::INSTALL),
+        // A skip without the timer key keeps its shipped admission and errors.
+        Some("skip") if value.get("canonicalTimer").is_some() => Some(&clear::SKIP_SHAPE),
+        Some("peerClear") => Some(&clear::PEER_SHAPE),
+        _ => None,
+    };
+    if let Some(shape) = shape {
+        crate::strict_json::shape::validate(&value, shape, "")?;
     }
     let lifecycle = if value["kind"] == "install" {
         value
@@ -131,7 +159,8 @@ pub(crate) fn plan_json(input: &str) -> Result<String, CoreError> {
             }
             install(*input)?
         }
-        Input::Skip(input) => skip(input)?,
+        Input::Skip(input) => skip(*input)?,
+        Input::PeerClear(input) => clear::peer(*input)?,
     };
     Ok(serde_json::to_string(&output)?)
 }
@@ -350,6 +379,7 @@ fn skip(input: Skip) -> Result<Output, CoreError> {
     validate_selection(&input.selection)?;
     validate_phase(&input.source_phase)?;
     validate_completion_history(&input.history)?;
+    validate_optional_timer(&input.canonical_timer)?;
     let day = day_at(
         &intervals(&input.calendar_intervals)?,
         parse_time(&input.reference_time)?,
@@ -363,15 +393,9 @@ fn skip(input: Skip) -> Result<Output, CoreError> {
         "short_break"
     }
     .into();
-    Ok(Output {
-        selection,
-        source: None,
-        reason: "skipSelected",
-        advances: vec![],
-        retired_advance_ids: vec![],
-        rolled_back_advance_ids: vec![],
-        lifecycle: None,
-    })
+    let mut output = Output::selected(selection, "skipSelected");
+    output.clear_timer_id = clear::target(input.canonical_timer);
+    Ok(output)
 }
 
 #[cfg(test)]

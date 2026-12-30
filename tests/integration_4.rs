@@ -7,6 +7,7 @@ mod binding_envelope;
 mod bootstrap_android_horizon;
 mod bootstrap_projection_profiles;
 mod c3_reconciliation_projection_roundtrip;
+mod completion_clear;
 mod completion_generated_break;
 mod completion_sent;
 mod completion_state;
