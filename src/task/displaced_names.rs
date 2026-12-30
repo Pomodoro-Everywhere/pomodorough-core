@@ -24,13 +24,19 @@ pub(crate) struct DisplacedName {
     pub(crate) task_id: String,
     pub(crate) to: String,
     pub(crate) rename_id: String,
-    /// `occurredAt` of the upsert that made `task_id` a task again.
+    /// `occurredAt` of the rename that gave the task this name. The title can
+    /// have older history from a task that is gone.
+    pub(crate) since: String,
+    /// `occurredAt` of the operation that made `task_id` a task again.
     pub(crate) recreated_at: Option<String>,
 }
 
 /// The title a task has now, for one of its earlier titles.
+#[derive(Clone)]
 struct Name<'a> {
     task_id: String,
+    /// `occurredAt` of the rename that gave this title.
+    since: &'a str,
     /// The devices whose renames led here.
     device_ids: Vec<&'a str>,
     /// Those renames added the title, and it holds no other task.
@@ -67,13 +73,7 @@ pub(crate) fn displaced_names(
 impl<'a> Names<'a> {
     fn upsert(&mut self, operation: &'a TaskOperation) {
         self.renamed.remove(&operation.task_id);
-        let recreated = self
-            .displaced
-            .iter_mut()
-            .rfind(|name| name.task_id == operation.task_id && name.recreated_at.is_none());
-        if let Some(name) = recreated {
-            name.recreated_at = Some(operation.clock.occurred_at.clone());
-        }
+        self.bring_back(&operation.task_id, operation);
         let already_live = self.live.contains_key(&operation.task_id);
         self.live.insert(
             operation.task_id.clone(),
@@ -82,6 +82,17 @@ impl<'a> Names<'a> {
         if already_live {
             self.keep_title(&operation.task_id);
         }
+    }
+
+    /// Ends the displacement of a title that `operation` uses for a task again.
+    fn bring_back(&mut self, task_id: &str, operation: &TaskOperation) -> bool {
+        let displaced = self
+            .displaced
+            .iter_mut()
+            .rfind(|name| name.task_id == task_id && name.recreated_at.is_none());
+        let Some(name) = displaced else { return false };
+        name.recreated_at = Some(operation.clock.occurred_at.clone());
+        true
     }
 
     /// The task is gone, so a new task with this title is a different one.
@@ -108,15 +119,20 @@ impl<'a> Names<'a> {
             .is_some_and(|upsert| same_plan(upsert, operation));
         if !added {
             self.keep_title(&to);
+            // A merge into a title that its device still saw as a task.
+            if self.bring_back(&to, operation) {
+                self.live.insert(to.clone(), None);
+            }
         }
         if self.live.remove(&operation.task_id).is_none()
             && let Some(earlier) = self.earlier_name(operation)
-            && earlier != to
+            && earlier.task_id != to
         {
-            self.live.remove(&earlier);
-            self.follow(&earlier, &to, operation, added);
+            self.live.remove(&earlier.task_id);
+            self.follow(&earlier.task_id, &to, operation, added);
             self.displaced.push(DisplacedName {
-                task_id: earlier,
+                since: earlier.since.to_owned(),
+                task_id: earlier.task_id,
                 to: to.clone(),
                 rename_id: operation.clock.id.clone(),
                 recreated_at: None,
@@ -131,6 +147,7 @@ impl<'a> Names<'a> {
         for earlier in self.renamed.values_mut() {
             if earlier.task_id == from {
                 to.clone_into(&mut earlier.task_id);
+                earlier.since = &operation.clock.occurred_at;
                 earlier.device_ids.push(&operation.clock.device_id);
                 earlier.added &= added;
             }
@@ -140,19 +157,19 @@ impl<'a> Names<'a> {
     }
 
     /// The live title that only other devices' renames gave this task.
-    fn earlier_name(&self, operation: &TaskOperation) -> Option<String> {
+    fn earlier_name(&self, operation: &TaskOperation) -> Option<Name<'a>> {
         let name = self.renamed.get(&operation.task_id)?;
         let concurrent = !name
             .device_ids
             .contains(&operation.clock.device_id.as_str());
-        (name.added && concurrent && self.live.contains_key(&name.task_id))
-            .then(|| name.task_id.clone())
+        (name.added && concurrent && self.live.contains_key(&name.task_id)).then(|| name.clone())
     }
 }
 
 fn name<'a>(to: &str, operation: &'a TaskOperation, added: bool) -> Name<'a> {
     Name {
         task_id: to.to_owned(),
+        since: &operation.clock.occurred_at,
         device_ids: vec![&operation.clock.device_id],
         added,
     }

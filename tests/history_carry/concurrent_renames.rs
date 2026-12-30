@@ -18,6 +18,13 @@ fn rename_plan(device: &str, from: &str, to: &str, minutes: i64) -> [Value; 2] {
     [added, renamed]
 }
 
+fn delete(op_id: &str, title: &str, minutes: i64) -> Value {
+    let mut deleted = upsert(op_id, title, minutes);
+    deleted["type"] = json!("delete");
+    deleted.as_object_mut().unwrap().remove("title");
+    deleted
+}
+
 fn log(parts: &[&[Value]]) -> Vec<Value> {
     parts.iter().flat_map(|part| part.iter().cloned()).collect()
 }
@@ -153,12 +160,10 @@ fn a_displaced_name_that_is_added_again_keeps_its_new_rows() {
 
 #[test]
 fn a_name_that_became_another_task_stays() {
-    let mut deleted = upsert("d-b", "B", 12);
-    deleted["kind"] = json!("delete");
     let recreated = log(&[
         &[upsert("u-a", "A", 0)],
         &rename_plan("device-a", "A", "B", 10),
-        &[deleted, upsert("u-b", "B", 15)],
+        &[delete("d-b", "B", 12), upsert("u-b", "B", 15)],
         &rename_plan("device-c", "A", "C", 20),
     ]);
     assert_eq!(titles(&recreated), ["B", "C"], "B was deleted and added");
@@ -196,4 +201,68 @@ fn a_rename_back_to_the_first_name_is_displaced_too() {
         &rename_plan("device-c", "Z", "C", 20),
     ]);
     assert_eq!(titles(&operations), ["C"]);
+}
+
+#[test]
+fn a_merge_into_a_displaced_name_brings_it_back() {
+    let mut operations = log(&[&[upsert("u-x", "X", 1)], &two_renames()]);
+    // Device-a has not seen C yet, so its merge plan adds no title.
+    operations.push(rename("r-x", "device-a", "X", "B", 25));
+    assert_eq!(titles(&operations), ["B", "C"]);
+    let mut commands = finished("on-x", "X", 2, 5).to_vec();
+    commands.extend(finished("on-b", "B", 16, 18));
+    commands.extend(finished("on-b-later", "B", 30, 35));
+    let carried = carry(&reduce(commands), operations).unwrap();
+    let tasks = tasks_by_timer(&carried["history"]);
+    assert_eq!(tasks["on-x"], id("B"));
+    assert_eq!(tasks["on-b"], id("C"));
+    assert_eq!(tasks["on-b-later"], id("B"));
+}
+
+#[test]
+fn history_of_a_deleted_task_does_not_follow_a_displaced_name() {
+    let operations = log(&[
+        &[upsert("u-a", "A", 0), upsert("u-b", "B", 1)],
+        &[delete("d-b", "B", 8)],
+        &rename_plan("device-a", "A", "B", 10),
+        &rename_plan("device-c", "A", "C", 20),
+    ]);
+    assert_eq!(titles(&operations), ["C"]);
+    let mut commands = finished("deleted-b", "B", 2, 5).to_vec();
+    commands.extend(finished("on-a", "A", 6, 7));
+    commands.extend(finished("on-b", "B", 16, 18));
+    let carried = carry(&reduce(commands), operations).unwrap();
+    let tasks = tasks_by_timer(&carried["history"]);
+    assert_eq!(tasks["deleted-b"], id("B"));
+    assert_eq!(tasks["on-a"], id("C"));
+    assert_eq!(tasks["on-b"], id("C"));
+}
+
+#[test]
+fn history_follows_a_name_that_is_displaced_twice() {
+    let mut operations = two_renames();
+    operations.extend(rename_plan("device-d", "A", "D", 25));
+    let mut commands = finished("on-a", "A", 2, 5).to_vec();
+    commands.extend(finished("on-b", "B", 16, 18));
+    commands.extend(finished("on-c", "C", 22, 24));
+    let carried = carry(&reduce(commands), operations).unwrap();
+    for (timer, task) in tasks_by_timer(&carried["history"]) {
+        assert_eq!(task, id("D"), "{timer}");
+    }
+}
+
+#[test]
+fn a_focus_that_ran_through_the_first_rename_follows_the_task() {
+    // The first rename's plan moved the running focus from A to B.
+    let mut commands = vec![
+        assigned(command("device-a", 1, "live", "start", 5), "A"),
+        assigned(command("device-a", 2, "live", "retarget", 10), "B"),
+    ];
+    commands[1]["id"] = json!("live-retarget");
+    let running = carry(&reduce(commands.clone()), two_renames()).unwrap();
+    assert_eq!(running["canonicalTimer"]["taskId"], id("C"));
+    commands.push(command("device-a", 3, "live", "finish", 15));
+    let ended = carry(&reduce(commands), two_renames()).unwrap();
+    assert_eq!(tasks_by_timer(&ended["history"])["live"], id("C"));
+    assert_eq!(ended["canonicalTimer"]["taskId"], id("C"));
 }

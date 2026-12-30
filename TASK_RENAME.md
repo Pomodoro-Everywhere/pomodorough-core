@@ -102,8 +102,9 @@ rename finds that A is not a task, and nothing added A again in between.
 The later rename in reducer order wins. The earlier name B leaves the task
 list, and an extra edge `B -> C` follows the later rename's own edge. When A
 was renamed more than once (`A -> B`, `B -> D`), the last name D is displaced.
-The extra edge has no time bound, because the other device can start a focus
-on B until it syncs. It also moves a running or paused timer, because the
+The extra edge has no upper time bound, because the other device can start a
+focus on B until it syncs. It leaves the rows that were on B before the task
+got that name: they belong to an older task with the same title. It also moves a running or paused timer, because the
 planner of the later rename never saw B and could not retarget it.
 
 A name is displaced only when it exists for its rename alone:
@@ -115,8 +116,9 @@ A name is displaced only when it exists for its rename alone:
   renames.
 
 Otherwise both tasks stay. A title that is added again after it was displaced
-is a new task: the edge then moves only rows that start at or before that
-upsert.
+is a new task. So is one that a later rename merges another task into, from a
+device that still saw it. The edge then moves only rows that start at or before
+that operation.
 
 Pending queues (`projection.apply.v2`, `workspace.*`, `reconcile.*`) do not
 hold the other device's operations. They show both names until the server
