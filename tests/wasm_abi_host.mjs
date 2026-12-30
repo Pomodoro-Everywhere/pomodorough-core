@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
+const manifest = await readFile(new URL("../Cargo.toml", import.meta.url), "utf8");
+const packageVersion = /^version = "([^"]+)"$/m.exec(manifest)[1];
 const wasm = await readFile(process.argv[2]);
 const { instance } = await WebAssembly.instantiate(wasm);
 const {
@@ -89,7 +91,7 @@ const operation = encoder.encode("core.version");
 const input = encoder.encode("{}");
 assert.deepEqual(invoke(operation, input), {
   ok: true,
-  value: { schemaVersion: 1, coreVersion: "0.66.1" },
+  value: { schemaVersion: 1, coreVersion: packageVersion },
 });
 assert.deepEqual(
   invoke(
