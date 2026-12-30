@@ -28,11 +28,12 @@ pub(crate) struct DisplacedName {
     pub(crate) recreated_at: Option<String>,
 }
 
-/// Where a rename moved a task.
+/// The title a task has now, for one of its earlier titles.
 struct Name<'a> {
     task_id: String,
-    device_id: &'a str,
-    /// The rename's own plan added this title, and nobody else did.
+    /// The devices whose renames led here.
+    device_ids: Vec<&'a str>,
+    /// Those renames added the title, and it holds no other task.
     added: bool,
 }
 
@@ -57,9 +58,7 @@ pub(crate) fn displaced_names(
         match operation.kind.as_str() {
             "upsert" => names.upsert(operation),
             "rename" => names.rename(operation)?,
-            _ => {
-                names.live.remove(&operation.task_id);
-            }
+            _ => names.delete(&operation.task_id),
         }
     }
     Ok(names.displaced)
@@ -81,12 +80,22 @@ impl<'a> Names<'a> {
             (!already_live).then_some(operation),
         );
         if already_live {
-            // Somebody wants this title for itself, so it is not only a name.
-            self.renamed
-                .values_mut()
-                .filter(|name| name.task_id == operation.task_id)
-                .for_each(|name| name.added = false);
+            self.keep_title(&operation.task_id);
         }
+    }
+
+    /// The task is gone, so a new task with this title is a different one.
+    fn delete(&mut self, task_id: &str) {
+        self.live.remove(task_id);
+        self.renamed.retain(|_, name| name.task_id != task_id);
+    }
+
+    /// The title holds something besides the renamed task, so it must stay.
+    fn keep_title(&mut self, task_id: &str) {
+        self.renamed
+            .values_mut()
+            .filter(|name| name.task_id == task_id)
+            .for_each(|name| name.added = false);
     }
 
     fn rename(&mut self, operation: &'a TaskOperation) -> Result<(), CoreError> {
@@ -97,13 +106,15 @@ impl<'a> Names<'a> {
             .copied()
             .flatten()
             .is_some_and(|upsert| same_plan(upsert, operation));
+        if !added {
+            self.keep_title(&to);
+        }
         if self.live.remove(&operation.task_id).is_none()
             && let Some(earlier) = self.earlier_name(operation)
             && earlier != to
         {
             self.live.remove(&earlier);
-            self.renamed
-                .insert(earlier.clone(), name(&to, operation, added));
+            self.follow(&earlier, &to, operation, added);
             self.displaced.push(DisplacedName {
                 task_id: earlier,
                 to: to.clone(),
@@ -111,33 +122,38 @@ impl<'a> Names<'a> {
                 recreated_at: None,
             });
         }
-        self.renamed
-            .insert(operation.task_id.clone(), name(&to, operation, added));
+        self.follow(&operation.task_id, &to, operation, added);
         Ok(())
     }
 
-    /// The live title that another device's renames gave this task.
-    fn earlier_name(&self, operation: &TaskOperation) -> Option<String> {
-        let mut task_id = operation.task_id.as_str();
-        // Each step uses one rename, so a loop of names ends too.
-        for _ in 0..self.renamed.len() {
-            let name = self.renamed.get(task_id)?;
-            if !name.added || name.device_id == operation.clock.device_id {
-                return None;
+    /// Earlier titles of the task `from` move with it to `to`.
+    fn follow(&mut self, from: &str, to: &str, operation: &'a TaskOperation, added: bool) {
+        for earlier in self.renamed.values_mut() {
+            if earlier.task_id == from {
+                to.clone_into(&mut earlier.task_id);
+                earlier.device_ids.push(&operation.clock.device_id);
+                earlier.added &= added;
             }
-            if self.live.contains_key(&name.task_id) {
-                return Some(name.task_id.clone());
-            }
-            task_id = &name.task_id;
         }
-        None
+        self.renamed
+            .insert(from.to_owned(), name(to, operation, added));
+    }
+
+    /// The live title that only other devices' renames gave this task.
+    fn earlier_name(&self, operation: &TaskOperation) -> Option<String> {
+        let name = self.renamed.get(&operation.task_id)?;
+        let concurrent = !name
+            .device_ids
+            .contains(&operation.clock.device_id.as_str());
+        (name.added && concurrent && self.live.contains_key(&name.task_id))
+            .then(|| name.task_id.clone())
     }
 }
 
 fn name<'a>(to: &str, operation: &'a TaskOperation, added: bool) -> Name<'a> {
     Name {
         task_id: to.to_owned(),
-        device_id: &operation.clock.device_id,
+        device_ids: vec![&operation.clock.device_id],
         added,
     }
 }

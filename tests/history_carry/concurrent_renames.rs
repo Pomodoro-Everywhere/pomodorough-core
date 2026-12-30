@@ -4,10 +4,16 @@ use super::*;
 
 /// The operations of one `renameTask` plan that adds the new title.
 fn rename_plan(device: &str, from: &str, to: &str, minutes: i64) -> [Value; 2] {
-    let mut added = upsert(&format!("u-{device}-{to}"), to, minutes);
+    let mut added = upsert(&format!("u-{device}-{from}-{to}"), to, minutes);
     added["deviceId"] = json!(device);
     added["hlcCounter"] = json!(0);
-    let mut renamed = rename(&format!("r-{device}-{to}"), device, from, to, minutes);
+    let mut renamed = rename(
+        &format!("r-{device}-{from}-{to}"),
+        device,
+        from,
+        to,
+        minutes,
+    );
     renamed["hlcCounter"] = json!(1);
     [added, renamed]
 }
@@ -143,4 +149,51 @@ fn a_displaced_name_that_is_added_again_keeps_its_new_rows() {
     let tasks = tasks_by_timer(&carried["history"]);
     assert_eq!(tasks["old"], id("C"));
     assert_eq!(tasks["new"], id("B"));
+}
+
+#[test]
+fn a_name_that_became_another_task_stays() {
+    let mut deleted = upsert("d-b", "B", 12);
+    deleted["kind"] = json!("delete");
+    let recreated = log(&[
+        &[upsert("u-a", "A", 0)],
+        &rename_plan("device-a", "A", "B", 10),
+        &[deleted, upsert("u-b", "B", 15)],
+        &rename_plan("device-c", "A", "C", 20),
+    ]);
+    assert_eq!(titles(&recreated), ["B", "C"], "B was deleted and added");
+    let reused = log(&[
+        &[upsert("u-a", "A", 0)],
+        &rename_plan("device-a", "A", "B", 10),
+        &rename_plan("device-a", "B", "D", 12),
+        &[upsert("u-b", "B", 15)],
+        &rename_plan("device-c", "A", "C", 20),
+    ]);
+    assert_eq!(titles(&reused), ["B", "C"], "the task had moved on to D");
+}
+
+#[test]
+fn a_name_that_took_in_another_task_stays() {
+    let operations = log(&[
+        &[upsert("u-a", "A", 0), upsert("u-x", "X", 1)],
+        &rename_plan("device-a", "A", "B", 10),
+        &[rename("r-x", "device-a", "X", "B", 15)],
+        &rename_plan("device-c", "A", "C", 20),
+    ]);
+    assert_eq!(titles(&operations), ["B", "C"]);
+    let reduced = reduce(finished("on-x", "X", 2, 5).to_vec());
+    let carried = carry(&reduced, operations).unwrap();
+    assert_eq!(tasks_by_timer(&carried["history"])["on-x"], id("B"));
+}
+
+#[test]
+fn a_rename_back_to_the_first_name_is_displaced_too() {
+    let operations = log(&[
+        &[upsert("u-z", "Z", 0)],
+        &rename_plan("device-a", "Z", "A", 5),
+        &rename_plan("device-a", "A", "B", 10),
+        &rename_plan("device-a", "B", "A", 15),
+        &rename_plan("device-c", "Z", "C", 20),
+    ]);
+    assert_eq!(titles(&operations), ["C"]);
 }
