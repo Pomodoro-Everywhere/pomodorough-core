@@ -157,10 +157,23 @@ pub(crate) fn reduce_tasks_v1_json(input: &str) -> Result<String, CoreError> {
     let value = strict_operations_input(input, false)?;
     let input: OperationsInput<TaskOperation> = serde_json::from_value(value)?;
     validate_standalone_timestamps(input.operations.iter().map(|operation| &operation.clock))?;
-    Ok(serde_json::to_string(&replay_tasks(
-        Vec::new(),
-        input.operations,
-    )?)?)
+    Ok(serde_json::to_string(&reduce_task_log(input.operations)?)?)
+}
+
+/// Replays a complete task log. Unlike a pending queue it holds the renames of
+/// every device, so a name that a later rename replaced leaves the list.
+pub(crate) fn reduce_task_log(
+    operations: Vec<TaskOperation>,
+) -> Result<TaskReductionOutput, CoreError> {
+    validate_task_log(&operations)?;
+    let displaced = crate::task::displaced_names::displaced_names(&operations)?;
+    let mut output = replay_tasks(Vec::new(), operations)?;
+    output.tasks.retain(|task| {
+        !displaced
+            .iter()
+            .any(|name| name.task_id == task.id && name.recreated_at.is_none())
+    });
+    Ok(output)
 }
 
 /// Every operation in a task log has a valid clock and fields, and no two

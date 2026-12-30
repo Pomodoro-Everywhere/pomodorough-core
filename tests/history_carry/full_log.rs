@@ -143,15 +143,11 @@ fn chains_cycles_and_recreated_titles_follow_reducer_order() {
     assert_eq!(tasks["old-x"], id("Y"));
 }
 
-/// Two devices rename A without seeing each other: one to B at minute 10, one
-/// to C at minute 20. The task reducer keeps the later rename as the winner
-/// for A. Each planner upserts its own title, so B and C both exist. History
-/// follows reducer order instead: the first rename moves every row of A that
-/// started at or before it, so those rows land on B. Only rows that started
-/// between the two renames move to C. Core cannot tell this case from a
-/// sequential rename, so the carry never looks at the reducer winner.
+/// A was renamed to B at minute 10 and to C at minute 20, but B and C were
+/// tasks of their own. Both stay, so the time of each rename splits the rows
+/// of A. `concurrent_renames.rs` covers titles that only the renames added.
 #[test]
-fn concurrent_renames_of_one_task_carry_to_the_first_rename_in_reducer_order() {
+fn two_renames_of_one_task_onto_other_tasks_split_its_rows_by_time() {
     let mut commands = finished("before-both", "A", 0, 5).to_vec();
     commands.extend(finished("between", "A", 12, 15));
     commands.extend(finished("after-both", "A", 30, 35));

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 #[path = "history_carry/boundary.rs"]
 mod boundary;
+#[path = "history_carry/concurrent_renames.rs"]
+mod concurrent_renames;
 #[path = "history_carry/full_log.rs"]
 mod full_log;
 #[path = "history_carry/projection.rs"]

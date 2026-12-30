@@ -24,6 +24,7 @@ use crate::sync_projection::{
     TaskOperation, operation_clock_key, renamed_task_id, validate_standalone_timestamps,
     validate_task_log,
 };
+use crate::task::displaced_names::displaced_names;
 use crate::timer::{CanonicalTimer, HistoryItem, WireSession, parse_time};
 
 /// One rename: rows of `from` that started at or before `at` move to `to`.
@@ -31,7 +32,40 @@ use crate::timer::{CanonicalTimer, HistoryItem, WireSession, parse_time};
 pub(crate) struct RenameEdge {
     from: String,
     to: String,
+    /// The last delete of each name before this rename. 0 when there is none.
+    from_generation: usize,
+    to_generation: usize,
     at: DateTime<Utc>,
+    /// Set when `from` is a name that this rename replaced. These bounds then
+    /// apply and not `at`. The edge also moves a live timer, because the
+    /// planner cannot retarget one from a name it never saw.
+    displaced: Option<DisplacedBounds>,
+}
+
+#[derive(Debug)]
+struct DisplacedBounds {
+    /// The task got the name `from`. What was there before is not its history.
+    since: DateTime<Utc>,
+    /// `from` became a task again. A focus that still ran then stays, because
+    /// a merge may have retargeted it to `from` from another task. `None` when
+    /// `from` is no task any more.
+    until: Option<DateTime<Utc>>,
+}
+
+/// When a row or timer was with its current task.
+#[derive(Clone, Copy)]
+struct Stay {
+    start: DateTime<Utc>,
+    /// A focus that ran through a rename was retargeted, so only its end tells
+    /// whether a displaced name collected it.
+    end: DateTime<Utc>,
+    /// The rename that moved it to its current name, if any.
+    joined: Option<DateTime<Utc>>,
+    /// The last delete of that name before it moved there.
+    generation: usize,
+    /// It came from a displaced name. A device that knew only that name can use
+    /// it after the task's later renames, so their time bounds do not apply.
+    from_displaced: bool,
 }
 
 /// Start time of each reducer session, keyed by timer ID.
@@ -66,7 +100,7 @@ pub(crate) fn carry_history_json(input: &str) -> Result<String, CoreError> {
         &input.history,
         &input.sessions,
     )?;
-    let edges = rename_edges(&input.task_operations)?;
+    let edges = full_log_edges(&input.task_operations)?;
     let starts = session_starts(&input.sessions)?;
     let mut output = CarryHistoryOutput {
         canonical_timer: input.canonical_timer,
@@ -137,8 +171,44 @@ fn require_uncarried(
     Ok(())
 }
 
-/// The rename edges of a validated task log, in reducer order.
-pub(crate) fn rename_edges(operations: &[TaskOperation]) -> Result<Vec<RenameEdge>, CoreError> {
+/// The rename edges of a complete log. A rename that replaced another device's
+/// name for the task also moves what that name collected.
+fn full_log_edges(operations: &[TaskOperation]) -> Result<Vec<RenameEdge>, CoreError> {
+    let mut displaced = displaced_names(operations)?.into_iter().peekable();
+    let mut edges = Vec::new();
+    let mut generations = BTreeMap::new();
+    let mut ordered = operations.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|op| operation_clock_key(&op.clock));
+    for (index, rename) in ordered.into_iter().enumerate() {
+        if rename.kind == "delete" {
+            generations.insert(&rename.task_id, index + 1);
+        }
+        if rename.kind != "rename" {
+            continue;
+        }
+        let mut edge = rename_edge(rename)?;
+        edge.from_generation = *generations.get(&edge.from).unwrap_or(&0);
+        edge.to_generation = *generations.get(&edge.to).unwrap_or(&0);
+        let to_generation = edge.to_generation;
+        edges.push(edge);
+        if let Some(name) = displaced.next_if(|name| name.rename_id == rename.clock.id) {
+            edges.push(RenameEdge {
+                from_generation: *generations.get(&name.task_id).unwrap_or(&0),
+                to_generation,
+                from: name.task_id,
+                to: name.to,
+                at: parse_time(&rename.clock.occurred_at)?,
+                displaced: Some(DisplacedBounds {
+                    since: parse_time(&name.since)?,
+                    until: name.recreated_at.as_deref().map(parse_time).transpose()?,
+                }),
+            });
+        }
+    }
+    Ok(edges)
+}
+
+fn ordered_renames(operations: &[TaskOperation]) -> Vec<&TaskOperation> {
     let mut renames = operations
         .iter()
         .filter(|operation| operation.kind == "rename")
@@ -147,15 +217,25 @@ pub(crate) fn rename_edges(operations: &[TaskOperation]) -> Result<Vec<RenameEdg
         operation_clock_key(&left.clock).cmp(&operation_clock_key(&right.clock))
     });
     renames
+}
+
+/// The rename edges of a validated task log, in reducer order.
+pub(crate) fn rename_edges(operations: &[TaskOperation]) -> Result<Vec<RenameEdge>, CoreError> {
+    ordered_renames(operations)
         .into_iter()
-        .map(|operation| {
-            Ok(RenameEdge {
-                from: operation.task_id.clone(),
-                to: renamed_task_id(operation)?,
-                at: parse_time(&operation.clock.occurred_at)?,
-            })
-        })
+        .map(rename_edge)
         .collect()
+}
+
+fn rename_edge(operation: &TaskOperation) -> Result<RenameEdge, CoreError> {
+    Ok(RenameEdge {
+        from: operation.task_id.clone(),
+        to: renamed_task_id(operation)?,
+        from_generation: 0,
+        to_generation: 0,
+        at: parse_time(&operation.clock.occurred_at)?,
+        displaced: None,
+    })
 }
 
 /// Start time of each session. A timer ID may appear only once.
@@ -181,67 +261,120 @@ pub(crate) fn carry(
     if edges.is_empty() {
         return Ok(());
     }
-    let row_starts = history
+    let mut row_stays = history
         .iter()
-        .map(|row| row_start(row, starts))
+        .map(|row| row_stay(row, starts))
         .collect::<Result<Vec<_>, _>>()?;
-    let timer_start = match &canonical_timer {
-        Some(timer) => terminal_timer_start(timer, history, &row_starts, starts)?,
+    let mut timer_stay = match &canonical_timer {
+        Some(timer) => Some(timer_stay(timer, history, &row_stays, starts)?),
         None => None,
     };
+    let timer_ended = canonical_timer.as_deref().is_some_and(has_ended);
     let mut timer_task = canonical_timer;
     for edge in edges {
-        for (row, start) in history.iter_mut().zip(&row_starts) {
-            move_along(&mut row.task_id, *start, edge);
+        for (row, stay) in history.iter_mut().zip(&mut row_stays) {
+            move_along(&mut row.task_id, stay, edge);
         }
-        if let (Some(timer), Some(start)) = (timer_task.as_deref_mut(), timer_start) {
-            move_along(&mut timer.task_id, start, edge);
+        if let (Some(timer), Some(stay)) = (timer_task.as_deref_mut(), &mut timer_stay) {
+            if timer_ended || edge.displaced.is_some() || edge.lifts_time_bound(*stay) {
+                move_along(&mut timer.task_id, stay, edge);
+            }
         }
     }
     Ok(())
 }
 
-fn move_along(task_id: &mut Option<String>, start: DateTime<Utc>, edge: &RenameEdge) {
-    if task_id.as_deref() == Some(edge.from.as_str()) && start <= edge.at {
+fn move_along(task_id: &mut Option<String>, stay: &mut Stay, edge: &RenameEdge) {
+    if task_id.as_deref() == Some(edge.from.as_str()) && edge.covers(*stay) {
         *task_id = Some(edge.to.clone());
+        stay.from_displaced = edge.displaced.is_some() || edge.lifts_time_bound(*stay);
+        stay.joined = Some(edge.at);
+        stay.generation = edge.to_generation;
     }
 }
 
-fn row_start(row: &HistoryItem, starts: &SessionStarts) -> Result<DateTime<Utc>, CoreError> {
-    if let Some(start) = starts.get(&row.timer_id) {
-        return Ok(*start);
+impl RenameEdge {
+    fn covers(&self, stay: Stay) -> bool {
+        match &self.displaced {
+            None => stay.start <= self.at || self.lifts_time_bound(stay),
+            Some(bounds) => {
+                let moved_here = stay.joined.is_some();
+                (!moved_here || self.same_task(stay)) && bounds.cover(stay)
+            }
+        }
     }
+
+    /// Late rows of a displaced name follow every later rename of their task.
+    fn lifts_time_bound(&self, stay: Stay) -> bool {
+        stay.from_displaced && self.same_task(stay)
+    }
+
+    /// `from` was not deleted since the row moved to it. After a delete, the
+    /// title can name another task.
+    fn same_task(&self, stay: Stay) -> bool {
+        stay.generation == self.from_generation
+    }
+}
+
+impl DisplacedBounds {
+    /// What a rename brought to the name belongs to the task, however late it
+    /// ended. Only what was recorded on the name can belong to a later task.
+    fn cover(&self, stay: Stay) -> bool {
+        stay.joined.is_some_and(|joined| joined >= self.since)
+            || stay.end >= self.since && self.until.is_none_or(|until| stay.end < until)
+    }
+}
+
+fn row_stay(row: &HistoryItem, starts: &SessionStarts) -> Result<Stay, CoreError> {
     let end = if row.status == "completed" {
         row.completed_at.as_deref()
     } else {
         row.ended_at.as_deref()
     };
-    let end = end.ok_or_else(|| CoreError::InvalidInput("history row has no end time".into()))?;
-    parse_time(end)
+    let end = end.map(parse_time).transpose()?;
+    let start = starts.get(&row.timer_id).copied().or(end);
+    let start =
+        start.ok_or_else(|| CoreError::InvalidInput("history row has no end time".into()))?;
+    Ok(Stay {
+        start,
+        end: end.unwrap_or(start),
+        joined: None,
+        generation: 0,
+        from_displaced: false,
+    })
 }
 
-/// Start of a terminal canonical timer. It equals the start of its own
-/// history row when one exists, so the timer and its row always move
-/// together. A live timer never moves: its task follows the planner retarget.
-fn terminal_timer_start(
-    timer: &CanonicalTimer,
-    history: &[HistoryItem],
-    row_starts: &[DateTime<Utc>],
-    starts: &SessionStarts,
-) -> Result<Option<DateTime<Utc>>, CoreError> {
-    if !matches!(
+/// A live timer follows the planner's retarget command instead of an edge.
+fn has_ended(timer: &CanonicalTimer) -> bool {
+    matches!(
         timer.status.as_str(),
         "completed" | "cancelled" | "superseded"
-    ) {
-        return Ok(None);
-    }
+    )
+}
+
+/// The canonical timer equals its own history row when one exists, so the timer
+/// and its row always move together.
+fn timer_stay(
+    timer: &CanonicalTimer,
+    history: &[HistoryItem],
+    row_stays: &[Stay],
+    starts: &SessionStarts,
+) -> Result<Stay, CoreError> {
     if let Some(index) = history.iter().position(|row| row.timer_id == timer.id) {
-        return Ok(Some(row_starts[index]));
+        return Ok(row_stays[index]);
     }
-    match starts.get(&timer.id) {
-        Some(start) => Ok(Some(*start)),
-        None => parse_time(&timer.anchor_at).map(Some),
-    }
+    let anchor = parse_time(&timer.anchor_at)?;
+    Ok(Stay {
+        start: starts.get(&timer.id).copied().unwrap_or(anchor),
+        end: if has_ended(timer) {
+            anchor
+        } else {
+            DateTime::<Utc>::MAX_UTC
+        },
+        joined: None,
+        generation: 0,
+        from_displaced: false,
+    })
 }
 
 #[cfg(test)]
@@ -253,7 +386,10 @@ mod tests {
         RenameEdge {
             from: from.into(),
             to: to.into(),
+            from_generation: 0,
+            to_generation: 0,
             at: parse_time(at).unwrap(),
+            displaced: None,
         }
     }
 
@@ -261,7 +397,15 @@ mod tests {
     fn edge_bound_is_inclusive_and_formats_round_trip() {
         let at = "2026-11-12T10:00:00Z";
         let mut task = Some("a".to_owned());
-        move_along(&mut task, parse_time(at).unwrap(), &edge("a", "b", at));
+        let start = parse_time(at).unwrap();
+        let mut stay = Stay {
+            start,
+            end: start,
+            joined: None,
+            generation: 0,
+            from_displaced: false,
+        };
+        move_along(&mut task, &mut stay, &edge("a", "b", at));
         assert_eq!(task.as_deref(), Some("b"));
         assert_eq!(format_time(&parse_time(at).unwrap()), at);
     }
