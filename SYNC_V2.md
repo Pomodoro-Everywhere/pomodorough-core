@@ -100,6 +100,7 @@ Response:
   "reset": false,
   "headSeq": 45,
   "baseSeq": 0,
+  "compactedSeq": 0,
   "hasMore": false,
   "snapshot": null,
   "acks": [ { "id": "...", "status": "accepted", "seq": 43 } ],
@@ -109,6 +110,7 @@ Response:
 
 - Normal delta sync returns only `events` with `seq > afterSeq` (`snapshot: null`).
 - If `afterSeq < compactedSeq`, the server returns the snapshot, `baseSeq = compactedSeq` and tail events. A mismatched positive `expectedLogEpoch` rejects the push and returns replacement state. Keep rejected edits available for recovery.
+- `compactedSeq` is the server's compaction cut. When a client has received every event up to it, `eventLog.engine.applySyncResponse.v1` folds the same prefix into the local snapshot. Pass the field through to Core unchanged. Without it, the client keeps its full log. Pending, rejected and unconfirmed events are never folded.
 - Bootstrap `replace_remote` uses `POST /api/v2/sync/reset`, which increments `logEpoch`, clears `sync_events` and `log_compaction`, and inserts the replacement events atomically.
 
 ## 4. Log Shrinkage (Compaction) & Long-Offline Safety

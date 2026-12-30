@@ -111,6 +111,9 @@ pub(crate) struct SyncResponse {
     pub(crate) head_seq: i64,
     #[serde(default)]
     pub(crate) base_seq: i64,
+    // Servers before this field omit it, and the client then keeps its full log.
+    #[serde(default)]
+    pub(crate) compacted_seq: Option<i64>,
     #[serde(default)]
     pub(crate) has_more: bool,
     #[serde(default)]

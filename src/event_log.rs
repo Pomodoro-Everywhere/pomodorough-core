@@ -129,11 +129,7 @@ pub(crate) fn compact_prefix_checked(
     raw_events: Vec<Event>,
     compacted_up_to_seq: i64,
 ) -> Result<CompactOutput, CoreError> {
-    let mut events = validate::validate_and_dedup_events(raw_events)?;
-    events.retain(|ev| ev.origin_seq > base.vector_clock.get(&ev.device_id).copied().unwrap_or(0));
-    events.sort_by_key(|ev| {
-        ev.origin_seq - base.vector_clock.get(&ev.device_id).copied().unwrap_or(0)
-    });
+    let events = compaction_candidates(base, raw_events)?;
     let budget = checkpoint_budget(base)?;
     let mut limit = events.len();
     loop {
@@ -151,6 +147,33 @@ pub(crate) fn compact_prefix_checked(
         // A shorter prefix may reopen a sequence gap or lose a dependency.
         limit /= 2;
     }
+}
+
+/// Compacts every candidate or fails. Unlike `compact_prefix_checked`, it never retries a shorter
+/// prefix, so a caller near the size budget pays for one attempt only.
+pub(crate) fn compact_whole_prefix(
+    base: &EventLogSnapshot,
+    raw_events: Vec<Event>,
+    compacted_up_to_seq: i64,
+) -> Result<CompactOutput, CoreError> {
+    let events = compaction_candidates(base, raw_events)?;
+    let output = compact_prefix(base, events, compacted_up_to_seq);
+    if serde_json::to_vec(&output)?.len() > checkpoint_budget(base)? {
+        return Err(snapshot_size_error());
+    }
+    Ok(output)
+}
+
+fn compaction_candidates(
+    base: &EventLogSnapshot,
+    raw_events: Vec<Event>,
+) -> Result<Vec<Event>, CoreError> {
+    let mut events = validate::validate_and_dedup_events(raw_events)?;
+    events.retain(|ev| ev.origin_seq > base.vector_clock.get(&ev.device_id).copied().unwrap_or(0));
+    events.sort_by_key(|ev| {
+        ev.origin_seq - base.vector_clock.get(&ev.device_id).copied().unwrap_or(0)
+    });
+    Ok(events)
 }
 
 fn checkpoint_budget(base: &EventLogSnapshot) -> Result<usize, CoreError> {
