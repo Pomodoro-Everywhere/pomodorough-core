@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{
-    Bound::{Excluded, Included, Unbounded},
+    Bound::{Excluded, Unbounded},
     Deref,
 };
 
@@ -133,12 +133,6 @@ impl Outline {
 #[derive(Default)]
 struct Timeline {
     boundaries: Boundaries,
-    /// Task edit versions. `add_task_edits` updates these one by one, because
-    /// one session can hold thousands.
-    edits: Boundaries,
-    edits_by_session: BTreeMap<String, BTreeSet<VersionKey>>,
-    /// Sessions that were replaced as a whole, so any edit may have changed.
-    edits_dirty: BTreeSet<String>,
     ranks: BTreeSet<(VersionKey, String)>,
     wide: BTreeSet<String>,
     facts: BTreeMap<String, SessionFacts>,
@@ -158,34 +152,22 @@ impl Timeline {
         self.dirty.insert(id.to_owned());
     }
 
-    fn record_edits(&mut self, id: String, session: Option<&SnapshotSession>) {
-        for key in self.edits_by_session.remove(&id).unwrap_or_default() {
-            self.edits.remove(&key, &id);
-        }
-        let edits = session.map(|session| &session.task_edits);
-        for (key, _) in edits.into_iter().flatten() {
-            self.add_edit(&id, key.clone());
-        }
-    }
-
-    fn add_edit(&mut self, id: &str, key: VersionKey) {
-        #[cfg(test)]
-        REPLAY_STEPS.set(REPLAY_STEPS.get() + 1);
-        self.edits.insert(key.clone(), id);
-        let edits = self.edits_by_session.entry(id.to_owned()).or_default();
-        edits.insert(key);
-    }
-
-    fn record(&mut self, id: String, session: Option<&SnapshotSession>) {
+    /// Reads one session again and adds the boundaries that came or went to `moved`.
+    fn record(
+        &mut self,
+        id: String,
+        session: Option<&SnapshotSession>,
+        moved: &mut BTreeSet<VersionKey>,
+    ) {
         let old = self.facts.remove(&id).unwrap_or_default();
         let new = session.map(SessionFacts::of).unwrap_or_default();
         for key in old.boundaries.difference(&new.boundaries) {
             self.boundaries.remove(key, &id);
-            self.mark_neighbours(key);
+            moved.insert(key.clone());
         }
         for key in new.boundaries.difference(&old.boundaries) {
             self.boundaries.insert(key.clone(), &id);
-            self.mark_neighbours(key);
+            moved.insert(key.clone());
         }
         if old.rank != new.rank {
             if let Some(rank) = old.rank {
@@ -204,18 +186,19 @@ impl Timeline {
 
     /// A session's activation is one of its own boundaries. So a boundary can be
     /// the first interruption only for owners of the boundary right before it.
-    /// It can decide only the task edits made before the next boundary.
-    fn mark_neighbours(&mut self, key: &VersionKey) {
-        if let Some((_, owners)) = self.boundaries.0.range(..key).next_back() {
-            self.stale.extend(owners.iter().cloned());
-        }
-        let next = self
-            .boundaries
-            .after(key)
-            .next()
-            .map(|(version, _)| version);
-        let until = next.map_or(Unbounded, Included);
-        for (_, owners) in self.edits.0.range::<VersionKey, _>((Excluded(key), until)) {
+    /// A task edit counts only for the last owner of the boundary right before
+    /// it. So a moved boundary can decide edits only for its own owners and for
+    /// owners of the boundary right before it.
+    fn mark_neighbours(&mut self, moved: &BTreeSet<VersionKey>) {
+        let boundaries = &self.boundaries.0;
+        let before = moved.iter().filter_map(|key| {
+            let (version, _) = boundaries.range(..key).next_back()?;
+            Some(version)
+        });
+        let affected: BTreeSet<_> = moved.iter().chain(before).collect();
+        for owners in affected.into_iter().filter_map(|key| boundaries.get(key)) {
+            #[cfg(test)]
+            REPLAY_STEPS.set(REPLAY_STEPS.get() + owners.len());
             self.stale.extend(owners.iter().cloned());
         }
     }
@@ -251,8 +234,8 @@ pub(super) struct Replay {
 
 #[cfg(test)]
 thread_local! {
-    /// Sessions reconciled and task edits indexed on this thread, so tests can
-    /// bound replay work.
+    /// Sessions marked stale or reconciled on this thread, so tests can bound
+    /// replay work.
     pub(super) static REPLAY_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -269,7 +252,6 @@ impl Replay {
         let ids: BTreeSet<_> = log.sessions.keys().cloned().collect();
         let timeline = Timeline {
             touched: ids.clone(),
-            edits_dirty: ids.clone(),
             dirty: ids,
             ..Timeline::default()
         };
@@ -290,7 +272,6 @@ impl Replay {
         &mut self.log
     }
 
-    /// Every write except to `task_edits`, which needs `add_task_edits`.
     pub(super) fn session_mut(&mut self, id: &str) -> Option<&mut SnapshotSession> {
         let session = self.log.sessions.get_mut(id)?;
         self.timeline.mark(id);
@@ -299,30 +280,13 @@ impl Replay {
 
     pub(super) fn insert_session(&mut self, session: SnapshotSession) {
         self.timeline.mark(&session.timer_id);
-        self.timeline.edits_dirty.insert(session.timer_id.clone());
         self.log.sessions.insert(session.timer_id.clone(), session);
     }
 
     pub(super) fn remove_session(&mut self, id: &str) -> Option<SnapshotSession> {
         let session = self.log.sessions.remove(id)?;
         self.timeline.mark(id);
-        self.timeline.edits_dirty.insert(id.to_owned());
         Some(session)
-    }
-
-    pub(super) fn add_task_edits(
-        &mut self,
-        id: &str,
-        edits: impl IntoIterator<Item = (VersionKey, Option<String>)>,
-    ) {
-        let Some(session) = self.log.sessions.get_mut(id) else {
-            return;
-        };
-        self.timeline.mark(id);
-        for (key, task_id) in edits {
-            self.timeline.add_edit(id, key.clone());
-            session.task_edits.insert((key, task_id));
-        }
     }
 
     /// A session with the boundaries of every session as they are now.
@@ -337,14 +301,12 @@ impl Replay {
     }
 
     fn sync(&mut self) {
-        for id in std::mem::take(&mut self.timeline.edits_dirty) {
-            let session = self.log.sessions.get(&id);
-            self.timeline.record_edits(id, session);
-        }
+        let mut moved = BTreeSet::new();
         for id in std::mem::take(&mut self.timeline.dirty) {
             let session = self.log.sessions.get(&id);
-            self.timeline.record(id, session);
+            self.timeline.record(id, session, &mut moved);
         }
+        self.timeline.mark_neighbours(&moved);
     }
 
     pub(super) fn auto_complete(&mut self, at_ms: i64) {

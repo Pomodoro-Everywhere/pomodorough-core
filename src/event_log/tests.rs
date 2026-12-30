@@ -4808,6 +4808,74 @@ fn replay_work_for_a_retarget_does_not_grow_with_earlier_retargets() {
 }
 
 #[test]
+fn late_controls_do_not_revisit_the_retargets_after_them() {
+    let start =
+        json!({"type":"timer.start","timerId":"f","phase":"focus","plannedDurationMs":25 * 60_000});
+    let work = |count: i64| {
+        let mut retargets = vec![ev("e1", "dev", 1, BASE_MS, start.clone())];
+        for i in 0..count {
+            let action =
+                json!({"type":"timer.retarget","timerId":"f","taskId":format!("t{}", i % 2)});
+            let at = BASE_MS + 100_000 + i;
+            retargets.push(ev(&format!("r{i}"), "dev", i + 2, at, action));
+        }
+        let snapshot = compact(None, &retargets, count + 1, BASE_MS + 200_000);
+        let late: Vec<_> = (0..count)
+            .map(|i| {
+                let kind = ["timer.pause", "timer.resume"][i as usize % 2];
+                let action = json!({"type":kind,"timerId":"f","observedElapsedMs":i});
+                ev(&format!("c{i}"), "late", i + 1, BASE_MS + 1 + i, action)
+            })
+            .collect();
+        let before = REPLAY_STEPS.get();
+        let state = reduce(Some(&snapshot), &late, BASE_MS + 200_000);
+        assert_eq!(state["outcomes"]["c0"]["status"], "applied");
+        REPLAY_STEPS.get() - before
+    };
+    let (short, long) = (work(100), work(400));
+    assert!(short >= 100);
+    assert!(
+        long <= 5 * short,
+        "{short} steps for 100 late controls, {long} for 400"
+    );
+}
+
+#[test]
+fn loading_a_snapshot_reads_each_retargeted_session_a_fixed_number_of_times() {
+    let work = |count: i64| {
+        let mut events = Vec::new();
+        for i in 0..count {
+            let (timer, at) = (format!("f{i:04}"), BASE_MS + i * 31 * 60_000);
+            for (offset, action) in [
+                (
+                    0,
+                    json!({"type":"timer.start","timerId":timer,"phase":"focus","plannedDurationMs":25 * 60_000}),
+                ),
+                (
+                    1,
+                    json!({"type":"timer.retarget","timerId":timer,"taskId":"t"}),
+                ),
+                (2, json!({"type":"timer.finish","timerId":timer})),
+            ] {
+                let seq = events.len() as i64 + 1;
+                events.push(ev(&format!("e{seq}"), "dev", seq, at + offset, action));
+            }
+        }
+        let now = BASE_MS + count * 31 * 60_000;
+        let snapshot = compact(None, &events, 3 * count, now);
+        let before = REPLAY_STEPS.get();
+        reduce(Some(&snapshot), &[], now);
+        REPLAY_STEPS.get() - before
+    };
+    let (short, long) = (work(100), work(400));
+    assert!(short >= 100);
+    assert!(
+        long <= 5 * short,
+        "{short} steps for 100 sessions, {long} for 400"
+    );
+}
+
+#[test]
 fn replay_work_grows_with_events_not_with_history() {
     let cycle_ms = 31 * 60_000;
     let log = |cycles: i64| {

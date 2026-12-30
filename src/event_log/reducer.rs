@@ -952,9 +952,10 @@ fn apply_timer_retarget(
         return EventOutcome::ignored("timer is not the active focus timer");
     };
     let baseline = (effective_task_version(target), target.task_id.clone());
-    state.add_task_edits(&timer_id, [baseline, (version.clone(), task_id.clone())]);
     let (target, boundaries) = state.session_and_boundaries(&timer_id).expect("checked");
     target.retain_legacy_anchor();
+    let edit = (version.clone(), task_id.clone());
+    target.task_edits.extend([baseline, edit]);
     if !active_at_edit(target, &version, boundaries) {
         return EventOutcome::ignored("timer is not the active focus timer");
     }
