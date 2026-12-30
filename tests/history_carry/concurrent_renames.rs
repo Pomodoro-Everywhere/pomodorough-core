@@ -266,3 +266,20 @@ fn a_focus_that_ran_through_the_first_rename_follows_the_task() {
     assert_eq!(tasks_by_timer(&ended["history"])["live"], id("C"));
     assert_eq!(ended["canonicalTimer"]["taskId"], id("C"));
 }
+
+#[test]
+fn a_focus_that_a_merge_brought_to_the_displaced_name_stays_there() {
+    let mut operations = log(&[&[upsert("u-x", "X", 1)], &two_renames()]);
+    operations.push(rename("r-x", "device-a", "X", "B", 105));
+    let mut commands = vec![
+        assigned(command("device-a", 1, "live", "start", 100), "X"),
+        assigned(command("device-a", 2, "live", "retarget", 105), "B"),
+    ];
+    let running = carry(&reduce(commands.clone()), operations.clone()).unwrap();
+    assert_eq!(running["canonicalTimer"]["status"], "running");
+    assert_eq!(running["canonicalTimer"]["taskId"], id("B"));
+    commands.push(command("device-a", 3, "live", "finish", 110));
+    let ended = carry(&reduce(commands), operations).unwrap();
+    assert_eq!(ended["canonicalTimer"]["taskId"], id("B"));
+    assert_eq!(tasks_by_timer(&ended["history"])["live"], id("B"));
+}

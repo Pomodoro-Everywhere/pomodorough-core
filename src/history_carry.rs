@@ -43,7 +43,9 @@ pub(crate) struct RenameEdge {
 struct DisplacedBounds {
     /// The task got the name `from`. What was there before is not its history.
     since: DateTime<Utc>,
-    /// `from` became a task again. `None` when it is no task any more.
+    /// `from` became a task again. A focus that still ran then stays, because
+    /// a merge may have retargeted it to `from` from another task. `None` when
+    /// `from` is no task any more.
     until: Option<DateTime<Utc>>,
 }
 
@@ -268,7 +270,7 @@ impl RenameEdge {
         match &self.displaced {
             None => stay.start <= self.at,
             Some(bounds) => {
-                stay.last >= bounds.since && bounds.until.is_none_or(|until| stay.start <= until)
+                stay.last >= bounds.since && bounds.until.is_none_or(|until| stay.last < until)
             }
         }
     }
