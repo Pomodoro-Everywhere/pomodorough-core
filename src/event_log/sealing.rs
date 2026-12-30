@@ -235,6 +235,7 @@ fn segment_ref(record: &EmittedHistorySegment) -> HistorySegmentRef {
         segment_id: record.segment_id.clone(),
         month: record.month.clone(),
         sha256: record.sha256.clone(),
+        timer_keys_sha256: record.timer_keys_sha256.clone(),
         session_count: record.session_count,
         min_ended_at_ms: record.min_ended_at_ms,
         max_ended_at_ms: record.max_ended_at_ms,
@@ -323,10 +324,12 @@ fn component_bounds(
 
 fn dependent_start_min_by_timer(snapshot: &EventLogSnapshot) -> BTreeMap<&str, i64> {
     let mut mins: BTreeMap<&str, i64> = BTreeMap::new();
-    for ev in snapshot.dependent_events.values() {
-        if is_start(&ev.action)
-            && let Some(tid) = dependent_timer(&ev.action)
-        {
+    let starts = snapshot
+        .dependent_events
+        .values()
+        .filter(|event| is_start(&event.action));
+    for ev in starts {
+        if let Some(tid) = dependent_timer(&ev.action) {
             mins.entry(tid)
                 .and_modify(|m| *m = (*m).min(ev.at_ms))
                 .or_insert(ev.at_ms);

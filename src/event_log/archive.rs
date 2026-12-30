@@ -179,15 +179,27 @@ pub(super) fn validate_timer_keys(snapshot: &EventLogSnapshot) -> Result<(), Cor
     {
         return Err(invalid("archivedTimerKeys must match historySegments"));
     }
-    for keys in snapshot.archived_timer_keys.values() {
+    for (keys, seg_ref) in snapshot
+        .archived_timer_keys
+        .values()
+        .zip(snapshot.history_segments.values())
+    {
         let chunks: Vec<&[u8]> = keys.as_bytes().chunks(TIMER_KEY_LEN).collect();
         let hex = keys.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let sorted = chunks.windows(2).all(|pair| pair[0] < pair[1]);
         if keys.is_empty() || keys.len() % TIMER_KEY_LEN != 0 || !hex || !sorted {
             return Err(invalid("invalid archivedTimerKeys"));
         }
+        // A wrong index would let an event compact that needs the segment, which cannot be undone.
+        if timer_keys_sha256(keys) != seg_ref.timer_keys_sha256 {
+            return Err(invalid("archivedTimerKeys do not match their reference"));
+        }
     }
     Ok(())
+}
+
+pub(super) fn timer_keys_sha256(keys: &str) -> String {
+    format!("{:x}", Sha256::digest(keys.as_bytes()))
 }
 
 fn timer_key(timer_id: &str) -> String {

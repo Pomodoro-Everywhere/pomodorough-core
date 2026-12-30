@@ -168,12 +168,26 @@ fn assert_concurrent_merge_refused(left: &Value, right: &Value) {
     }
 }
 
+fn timestamp_ms(value: &Value) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap())
+        .unwrap()
+        .timestamp_millis()
+}
+
+fn session_facts(row: &Value) -> Value {
+    json!({
+        "timerId": row["timerId"], "phase": row["phase"], "status": row["status"],
+        "endedAtMs": timestamp_ms(&row["completedAt"]), "elapsedMs": row["elapsedMs"]
+    })
+}
+
 #[test]
 fn sealing_breaks_snapshot_ceiling_and_preserves_exact_history() {
     let mut snapshot = Value::Null;
     let mut all_segments = Vec::new();
     let mut seq = 1i64;
     let mut base_ms = JAN_2025_MS;
+    let mut expected = Vec::with_capacity(10_000);
     // 10,000 sessions across 20 months (~500/month) exceeds the 8 MiB unsegmented limit.
     for month in 0..20 {
         let mut batch = Vec::with_capacity(1000);
@@ -195,6 +209,10 @@ fn sealing_breaks_snapshot_ceiling_and_preserves_exact_history() {
                 &tid,
             ));
             seq += 1;
+            expected.push(json!({
+                "timerId": tid, "phase": "focus", "status": "completed",
+                "endedAtMs": start_ms + 1_500_000, "elapsedMs": 1_500_000
+            }));
         }
         let cutoff = base_ms.saturating_sub(30 * DAY_MS).max(1);
         let out = call(
@@ -237,9 +255,14 @@ fn sealing_breaks_snapshot_ceiling_and_preserves_exact_history() {
             "snapshot": snapshot
         }),
     );
-    let total = projected["history"].as_array().unwrap().len()
-        + reduced["history"].as_array().unwrap().len();
-    assert_eq!(total, 10_000);
+    let rows: Vec<&Value> = [&projected, &reduced]
+        .iter()
+        .flat_map(|output| output["history"].as_array().unwrap())
+        .collect();
+    assert_eq!(rows.len(), 10_000);
+    let mut actual: Vec<Value> = rows.into_iter().map(session_facts).collect();
+    actual.sort_by_key(|facts| facts["endedAtMs"].as_i64());
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -905,7 +928,11 @@ fn sealed_fingerprint_uses_cutoff_prefix_and_avoids_false_mismatch() {
         .unwrap()
         .to_owned();
     assert_eq!(client_fp, server_fp);
-    assert_ne!(client_fp, sealed_fp);
+    // The late session added a segment, so the layout part of the prefix changes with it.
+    assert_ne!(
+        client_fp.split_once(':').unwrap().0,
+        sealed_fp.split_once(':').unwrap().0
+    );
 }
 
 fn with_live(mut events: Vec<Value>, cutoff: i64) -> Vec<Value> {

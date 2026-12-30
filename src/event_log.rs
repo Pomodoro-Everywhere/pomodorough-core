@@ -73,7 +73,10 @@ pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
     Ok(serde_json::to_string(&output)?)
 }
 
-pub(crate) fn contiguous_clock(base: &VectorClock, events: &[Event]) -> (VectorClock, bool) {
+pub(crate) fn contiguous_clock<'a>(
+    base: &VectorClock,
+    events: impl IntoIterator<Item = &'a Event>,
+) -> (VectorClock, bool) {
     let mut by_device: BTreeMap<&str, Vec<i64>> = BTreeMap::new();
     for event in events {
         by_device
@@ -347,11 +350,23 @@ fn compact_prefix(
         None => Vec::new(),
     };
     reduced.state.version = model::snapshot_version_for(&reduced.state);
+    if merge::is_sealed(&reduced.state) {
+        reduced.state.compacted_up_to_seq = covered_up_to_seq(base, up_to, &held);
+    }
     Ok(CompactOutput {
         snapshot: reduced.state,
         uncompacted_event_ids: held.into_iter().map(|ev| ev.id).collect(),
         emitted_segments,
     })
+}
+
+/// The highest requested server `seq` below every event the checkpoint does not include.
+fn covered_up_to_seq(base: &EventLogSnapshot, up_to: i64, held: &[Event]) -> i64 {
+    held.iter()
+        .filter_map(|event| event.seq)
+        .map(|seq| seq - 1)
+        .fold(up_to, i64::min)
+        .max(base.compacted_up_to_seq)
 }
 
 fn split_dependent_events(

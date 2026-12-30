@@ -32,6 +32,14 @@ fn skipped_outcome(state: &EventLogSnapshot, event: &Event) -> Option<EventOutco
         .then(|| EventOutcome::ignored(REQUIRES_ARCHIVED_HISTORY))
 }
 
+/// An event that waits for sealed history has no effect yet, so the clock must not cover it.
+fn applied_clock(state: &EventLogSnapshot, events: &[Event]) -> VectorClock {
+    let applicable = events
+        .iter()
+        .filter(|event| !requires_archived_history(state, event));
+    super::contiguous_clock(&state.vector_clock, applicable).0
+}
+
 pub(super) fn apply_with_dependencies(
     mut state: EventLogSnapshot,
     events: Vec<Event>,
@@ -41,7 +49,7 @@ pub(super) fn apply_with_dependencies(
     let mut paused = BTreeMap::new();
     let mut materialized = take_legacy_children(&mut state, &pending, &mut paused);
     let mut controls = recovered_controls(&materialized, &pending);
-    let (vector_clock, _) = super::contiguous_clock(&state.vector_clock, &events);
+    let vector_clock = applied_clock(&state, &events);
     let events = ordered_events(events, pending);
     let mut max_at_ms = state.compacted_at_ms;
     let mut state = Replay::new(state);

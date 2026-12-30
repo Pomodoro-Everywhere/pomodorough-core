@@ -681,6 +681,8 @@ pub(crate) struct HistorySegmentRef {
     pub(crate) segment_id: String,
     pub(crate) month: String,
     pub(crate) sha256: String,
+    /// Binds `archivedTimerKeys`, which decides what may compact without the segment.
+    pub(crate) timer_keys_sha256: String,
     pub(crate) session_count: u32,
     pub(crate) min_ended_at_ms: i64,
     pub(crate) max_ended_at_ms: i64,
@@ -739,6 +741,8 @@ pub(crate) struct EmittedHistorySegment {
     pub(crate) segment_id: String,
     pub(crate) month: String,
     pub(crate) sha256: String,
+    /// Binds `archivedTimerKeys`, which decides what may compact without the segment.
+    pub(crate) timer_keys_sha256: String,
     pub(crate) session_count: u32,
     pub(crate) min_ended_at_ms: i64,
     pub(crate) max_ended_at_ms: i64,

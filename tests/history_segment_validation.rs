@@ -143,12 +143,44 @@ fn a_changed_reference_is_refused() {
     );
 
     let mut wrong_keys = snapshot.clone();
-    wrong_keys["archivedTimerKeys"][&id] = json!("00000000");
+    wrong_keys["historySegments"][&id]["timerKeysSha256"] = json!("0".repeat(64));
     assert_refused(
         &wrong_keys,
         &json!([segment]),
-        "history segment does not match its reference",
+        "archivedTimerKeys do not match their reference",
     );
+}
+
+/// Without its real key, a pause of the sealed timer would compact and lose the pause for good.
+#[test]
+fn a_changed_timer_index_is_refused_without_segments() {
+    let (mut snapshot, _) = sealed("timer-old");
+    let id = only_segment_id(&snapshot);
+    snapshot["archivedTimerKeys"][&id] = json!("00000000");
+    assert_refused(
+        &snapshot,
+        &Value::Null,
+        "archivedTimerKeys do not match their reference",
+    );
+}
+
+/// A lower cutoff would accept a start that a sealed session interrupts.
+#[test]
+fn a_cutoff_that_does_not_cover_its_segments_is_refused() {
+    let (snapshot, segment) = sealed("timer-old");
+    let id = only_segment_id(&snapshot);
+    let last_end = snapshot["historySegments"][&id]["maxEndedAtMs"].clone();
+    for cutoff in [json!(1_000), last_end] {
+        let mut changed = snapshot.clone();
+        changed["historySealedBeforeMs"] = cutoff;
+        for segments in [Value::Null, json!([segment])] {
+            assert_refused(
+                &changed,
+                &segments,
+                "history segment ends after historySealedBeforeMs",
+            );
+        }
+    }
 }
 
 #[test]

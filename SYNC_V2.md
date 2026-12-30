@@ -142,7 +142,7 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
   version 2, protecting elapsed-time observations from being silently discarded.
 - `eventLog.mergeSnapshots.v1`: `{ left, right, segments? } -> { snapshot, emittedSegments? }`
 - `eventLog.planPeerDelta.v1`: `{ localClock, localCompactedClock, remoteClock, remoteCompactedClock } -> { sendSnapshot, sendAfter, requestSnapshot }`
-- `eventLog.projectSegments.v1`: `{ segments, expectedRefs?, snapshot? } -> { history, verifiedRefs }` verifies each immutable history segment against its SHA-256 reference and projects archived sessions into `HistoryItem` rows with current task renames resolved.
+- `eventLog.projectSegments.v1`: `{ segments, expectedRefs?, snapshot?, events? } -> { history, verifiedRefs }` checks each history segment against `expectedRefs` and the snapshot's references when they are given, and projects archived sessions into `HistoryItem` rows with current task renames resolved.
 
 ## 7. Bounded Snapshots & Immutable History Segments
 
@@ -150,13 +150,13 @@ Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed sessions tha
 
 **What a snapshot keeps**
 
-- `historySegments` holds one small reference per segment. `archivedTimerKeys` holds sorted 8-digit hashes of the timers in each segment. `historySealedBeforeMs` holds the cutoff, which never moves backwards. A sealed snapshot has `version: 3`. Other snapshots keep `version: 2` and their exact bytes.
+- `historySegments` holds one small reference per segment. `archivedTimerKeys` holds sorted 8-digit hashes of the timers in each segment, and `timerKeysSha256` in the reference binds that list. `historySealedBeforeMs` holds the cutoff, which never moves backwards and must be later than every sealed session's end. Core refuses a snapshot that breaks either rule, with or without `segments`. A sealed snapshot has `version: 3`. Other snapshots keep `version: 2` and their exact bytes.
 - A segment holds its history rows and the evidence needed to restore every sealed session: the session states, dependent events and recovered children.
 - A session stays in the snapshot while it is current, while a held event names it, or while it overlaps a session that stays. A parent and its dependent breaks are sealed together. A held start also lowers the cutoff to its own time.
 
 **Late events**
 
-- An event can reach sealed history when it starts a timer before the cutoff, or when it names a sealed timer. Without `segments`, `eventLog.reduce.v1` reports it with the reason `requires archived history`, lists it in `historyRequiredEventIds` and omits the fingerprint. `eventLog.compact.v1` leaves it uncompacted and does not advance its device clock.
+- An event can reach sealed history when it starts a timer before the cutoff, or when it names a sealed timer. Without `segments`, `eventLog.reduce.v1` reports it with the reason `requires archived history`, lists it in `historyRequiredEventIds` and omits the fingerprint. `eventLog.compact.v1` leaves it uncompacted. Neither operation advances its device clock. A sealed checkpoint also keeps `compactedUpToSeq` below the `seq` of every event that it leaves uncompacted.
 - To resolve it, call again with `segments` set to exactly the segments that `historySegments` references. Core restores the sealed sessions, applies the event as in an unsealed log and seals the result again. Unchanged segments keep their IDs. Only new segments are in `emittedSegments`. After a successful write, segments that the new snapshot does not reference can be deleted.
 - A missing, extra, duplicate or changed segment is an error, as is a timer that is both sealed and retained.
 - A timer hash can match an unrelated timer. The event then waits for segments that it did not need. The result is still correct.
@@ -169,7 +169,7 @@ Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed sessions tha
 
 **Reading history**
 
-- `eventLog.projectSegments.v1` applies current task renames to sealed rows. It rejects segments that archive one timer twice, because two rows would need a guess between them.
+- `eventLog.projectSegments.v1` applies current task renames to sealed rows. Pass the same `snapshot` and `events` as to `eventLog.reduce.v1`; without `events`, a rename that is not compacted yet changes only the recent rows. It reports only the segments that it receives, so pass every referenced segment or `expectedRefs` to get the full history. It rejects segments that archive one timer twice, because two rows would need a guess between them.
 - The fingerprint of a sealed snapshot has the prefix `<coreVersion>-sealed-<historySealedBeforeMs>-<layout16>:`, where `<layout16>` hashes the sorted `(segmentId, sha256)` entries. Compare digests only when the complete prefix matches.
 
 **Limits**

@@ -143,7 +143,10 @@ impl Peer {
     }
 
     fn archived_rows(&self) -> Vec<Value> {
-        let input = json!({ "segments": self.referenced_segments(), "snapshot": self.snapshot });
+        let input = json!({
+            "segments": self.referenced_segments(), "snapshot": self.snapshot,
+            "events": self.pending
+        });
         let projected = call("eventLog.projectSegments.v1", &input).expect("project");
         projected["history"].as_array().unwrap().clone()
     }
@@ -383,6 +386,64 @@ fn merging_with_segments_keeps_the_later_cutoff() {
         let merged = merge(left, right, true).expect("segments supplied");
         assert_eq!(merged.snapshot["historySealedBeforeMs"], CUTOFF_MS);
     }
+}
+
+/// Callers acknowledge by clock and server `seq`, so neither may pass an event still waiting.
+#[test]
+fn a_waiting_event_is_not_reported_as_applied() {
+    let mut peer = Peer::sealed(sealed_parent_events());
+    let mut pause = event('b', 1, 401_000, observed("pause", "timer-p", 300_000));
+    pause["seq"] = json!(4);
+    let mut start = event('c', 1, NOW_MS - 1_000, start("timer-c"));
+    start["seq"] = json!(5);
+    peer.receive(vec![pause, start]);
+
+    let reduced = call("eventLog.reduce.v1", &peer.reduce_input(NOW_MS)).unwrap();
+    assert_eq!(reduced["vectorClock"]["device-b"], Value::Null);
+    assert_eq!(reduced["vectorClock"]["device-c"], 1);
+
+    let mut input = peer.compact_input(NOW_MS, None);
+    input["compactedUpToSeq"] = json!(5);
+    let waiting = call("eventLog.compact.v1", &input).unwrap();
+    assert_eq!(waiting["uncompactedEventIds"], json!(["event-b-001"]));
+    assert_eq!(waiting["snapshot"]["compactedUpToSeq"], 3);
+
+    input["segments"] = json!(peer.referenced_segments());
+    let resolved = call("eventLog.compact.v1", &input).unwrap();
+    assert_eq!(resolved["snapshot"]["vectorClock"]["device-b"], 1);
+    assert_eq!(resolved["snapshot"]["compactedUpToSeq"], 5);
+}
+
+#[test]
+fn a_rename_that_waits_for_a_gap_also_renames_sealed_rows() {
+    let identity =
+        |title: &str| call("task.identity.v1", &json!({ "title": title })).unwrap()["id"].clone();
+    let (alpha, beta) = (identity("Alpha"), identity("Beta"));
+    let upsert = |seq: i64, task: &Value, title: &str| {
+        let action = json!({ "type": "task.upsert", "taskId": task, "title": title });
+        event('a', seq, 500 + seq, action)
+    };
+    let mut focus = start("timer-p");
+    focus["taskId"] = alpha.clone();
+    let mut events = vec![
+        upsert(1, &alpha, "Alpha"),
+        event('a', 2, 1_000, focus),
+        event('a', 3, 601_000, control("finish", "timer-p")),
+        event('a', 4, CUTOFF_MS + 1_000, start("timer-new")),
+    ];
+    let mut peer = Peer::sealed(events.clone());
+    assert_eq!(peer.segments.len(), 1);
+
+    // device-b's first event is missing, so the checkpoint cannot take the rename yet.
+    let rename = json!({
+        "type": "task.rename", "taskId": alpha, "newTaskId": beta, "title": "Beta"
+    });
+    events.push(event('b', 2, NOW_MS - 1_000, rename));
+    peer.receive(vec![events.last().unwrap().clone()]);
+    peer.compact(NOW_MS, None);
+    assert_eq!(peer.pending.len(), 1);
+    assert_eq!(peer.archived_rows()[0]["taskId"], beta);
+    assert_eq!(peer.view(NOW_MS), raw_view(&events, NOW_MS));
 }
 
 /// A pause and resume in the same instant leave the row alone, but later events still see them.

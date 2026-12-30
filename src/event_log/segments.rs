@@ -9,13 +9,13 @@ use crate::timer::HistoryItem;
 use crate::{CoreError, check_input_len};
 
 use super::model::{
-    ArchivedSession, EmittedHistorySegment, EventAction, EventLogSnapshot, HistorySegment,
+    ArchivedSession, EmittedHistorySegment, Event, EventAction, EventLogSnapshot, HistorySegment,
     HistorySegmentRef, MAX_OPEN_ENDED_MS, MAX_PLAN_MS, MAX_SAFE_INTEGER, MAX_SEGMENT_SESSIONS,
-    MIN_PLAN_MS, SNAPSHOT_VERSION_SEGMENTS, SegmentEvidence, VectorClock,
+    MIN_PLAN_MS, SNAPSHOT_VERSION_SEGMENTS, SegmentEvidence, SnapshotRename, VectorClock,
 };
 use super::project::format_ms;
 use super::reducer::resolve_rename_target;
-use super::{archive, validate};
+use super::{archive, replay, validate};
 
 pub(crate) const HISTORY_SEGMENT_VERSION: u32 = 1;
 
@@ -28,6 +28,9 @@ struct ProjectSegmentsInput {
     expected_refs: Option<Vec<HistorySegmentRef>>,
     #[serde(default)]
     snapshot: Option<EventLogSnapshot>,
+    /// Events the snapshot does not cover yet. A pending rename also renames sealed rows.
+    #[serde(default)]
+    events: Vec<Event>,
 }
 
 #[derive(Serialize)]
@@ -62,11 +65,13 @@ pub(super) fn build_segment_record(
     };
     let digest = Sha256::digest(serde_json::to_vec(&segment)?);
     let sha256 = format!("{digest:x}");
+    let timer_keys_sha256 = archive::timer_keys_sha256(&archive::timer_keys(&segment.evidence));
     let segment_id = format!("{month}:{}", &sha256[..16]);
     Ok(EmittedHistorySegment {
         segment_id,
         month: month.to_owned(),
         sha256,
+        timer_keys_sha256,
         session_count,
         min_ended_at_ms,
         max_ended_at_ms,
@@ -96,6 +101,12 @@ pub(crate) fn validate_history_segments(snapshot: &EventLogSnapshot) -> Result<(
                 "mismatched history segment key".into(),
             ));
         }
+        // The cutoff decides which starts can reach sealed history, so it must cover every row.
+        if seg_ref.max_ended_at_ms >= snapshot.history_sealed_before_ms {
+            return Err(CoreError::InvalidInput(
+                "history segment ends after historySealedBeforeMs".into(),
+            ));
+        }
     }
     archive::validate_timer_keys(snapshot)
 }
@@ -106,7 +117,7 @@ pub(crate) fn validate_segment_ref(seg_ref: &HistorySegmentRef) -> Result<(), Co
             "invalid history segment month".into(),
         ));
     }
-    if !is_valid_sha256_hex(&seg_ref.sha256) {
+    if !is_valid_sha256_hex(&seg_ref.sha256) || !is_valid_sha256_hex(&seg_ref.timer_keys_sha256) {
         return Err(CoreError::InvalidInput(
             "invalid history segment sha256".into(),
         ));
@@ -154,11 +165,31 @@ pub(crate) fn project_segments_v1_json(raw: &str) -> Result<String, CoreError> {
         validate::validate_snapshot(snapshot)?;
     }
     let verified = verify_segments(&input.segments, input.expected_refs.as_deref())?;
-    let history = project_archived_history(&input.segments, &verified, input.snapshot.as_ref())?;
+    let events = validate::validate_and_dedup_events(input.events)?;
+    let renames = current_renames(input.snapshot.as_ref(), events);
+    let history = project_archived_history(
+        &input.segments,
+        &verified,
+        input.snapshot.as_ref(),
+        &renames,
+    )?;
     Ok(serde_json::to_string(&ProjectSegmentsOutput {
         history,
         verified_refs: verified,
     })?)
+}
+
+/// The same renames that a reduction of this snapshot and these events applies to recent rows.
+fn current_renames(
+    snapshot: Option<&EventLogSnapshot>,
+    events: Vec<Event>,
+) -> BTreeMap<String, SnapshotRename> {
+    let base = snapshot.cloned().unwrap_or_default();
+    if events.is_empty() {
+        return base.renames;
+    }
+    let now_ms = base.compacted_at_ms;
+    replay(base, events, now_ms).state.renames
 }
 
 fn verify_segments(
@@ -222,6 +253,7 @@ pub(super) fn verify_single_segment(
         segment_id: record.segment_id,
         month: record.month,
         sha256: record.sha256,
+        timer_keys_sha256: record.timer_keys_sha256,
         session_count: record.session_count,
         min_ended_at_ms: record.min_ended_at_ms,
         max_ended_at_ms: record.max_ended_at_ms,
@@ -320,6 +352,7 @@ fn project_archived_history(
     segments: &[HistorySegment],
     refs: &[HistorySegmentRef],
     snapshot: Option<&EventLogSnapshot>,
+    renames: &BTreeMap<String, SnapshotRename>,
 ) -> Result<Vec<HistoryItem>, CoreError> {
     let mut seen = BTreeSet::new();
     let mut ordered = Vec::new();
@@ -349,20 +382,20 @@ fn project_archived_history(
     });
     ordered
         .into_iter()
-        .map(|session| history_item_from_archived(session, snapshot))
+        .map(|session| history_item_from_archived(session, renames))
         .collect()
 }
 
 fn history_item_from_archived(
     session: &ArchivedSession,
-    snapshot: Option<&EventLogSnapshot>,
+    renames: &BTreeMap<String, SnapshotRename>,
 ) -> Result<HistoryItem, CoreError> {
     let ended_at = format_ms(session.ended_at_ms)?;
     let completed_at = (session.status == "completed").then(|| ended_at.clone());
-    let task_id = session.task_id.as_deref().map(|id| match snapshot {
-        Some(snap) => resolve_rename_target(&snap.renames, id).to_owned(),
-        None => id.to_owned(),
-    });
+    let task_id = session
+        .task_id
+        .as_deref()
+        .map(|id| resolve_rename_target(renames, id).to_owned());
     Ok(HistoryItem {
         id: session.timer_id.clone(),
         timer_id: session.timer_id.clone(),
