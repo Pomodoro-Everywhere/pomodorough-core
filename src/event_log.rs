@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{CoreError, check_input_len};
 
@@ -313,12 +313,12 @@ fn compact_prefix(
 fn split_dependent_events(
     base: &EventLogSnapshot,
     compactable: Vec<Event>,
-    unresolved_ids: &std::collections::BTreeSet<String>,
+    unresolved_ids: &BTreeSet<String>,
 ) -> (EventLogSnapshot, Vec<Event>) {
     // A late parent pause can invalidate the child. Keep only its own timeline replayable.
     // Unresolved controls dated before history sealing are also kept so a late start still replays them.
     let mut state = base.clone();
-    let children: std::collections::BTreeSet<_> = state
+    let children: BTreeSet<_> = state
         .dependent_events
         .values()
         .chain(&compactable)
@@ -413,12 +413,7 @@ fn snapshot_size_error() -> CoreError {
 fn partition_safe_compaction_prefix(
     base: &EventLogSnapshot,
     events: Vec<Event>,
-) -> (
-    VectorClock,
-    Vec<Event>,
-    Vec<String>,
-    std::collections::BTreeSet<String>,
-) {
+) -> (VectorClock, Vec<Event>, Vec<String>, BTreeSet<String>) {
     let empty_outcomes = BTreeMap::new();
     let mut safe_clock = compute_contiguous_safe_clock(
         &base.vector_clock,
