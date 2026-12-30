@@ -1,4 +1,4 @@
-use pomodorough_core::reduce_projection_fixture_case_json;
+use pomodorough_core::{dispatch_json, reduce_projection_fixture_case_json};
 use serde_json::Value;
 
 const FIXTURE: &[u8] = include_bytes!("../fixtures/convergence-v1.json");
@@ -28,6 +28,63 @@ fn operation_projection_matches_fixture_for_every_arrival_order() {
             }
         }
     }
+}
+
+/// Another device added B long before the rename into it, so B is not a name
+/// that only the rename made, and the later rename keeps it.
+#[test]
+fn a_rename_into_an_older_task_keeps_that_task_after_a_concurrent_rename() {
+    let input = serde_json::json!({
+        "taskOperations": [
+            operation("add-a", "device-a", 0, 0, "upsert", "Alpha", "Alpha"),
+            operation("add-b", "device-a", 1, 0, "upsert", "Beta", "Beta"),
+            operation("a-to-b", "device-a", 10, 0, "rename", "Alpha", "Beta"),
+            operation("add-c", "device-c", 20, 0, "upsert", "Gamma", "Gamma"),
+            operation("a-to-c", "device-c", 20, 1, "rename", "Alpha", "Gamma"),
+        ],
+        "durationOperations": [],
+        "autoStartOperations": [
+            {"id": "auto", "deviceId": "device-a", "wallMs": 0, "counter": 1, "enabled": true},
+        ],
+    });
+    let actual: Value =
+        serde_json::from_str(&reduce_projection_fixture_case_json(&input.to_string()).unwrap())
+            .unwrap();
+    let mut titles = actual["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["title"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    titles.sort_unstable();
+    assert_eq!(titles, ["Beta", "Gamma"]);
+}
+
+fn operation(
+    id: &str,
+    device_id: &str,
+    wall_ms: i64,
+    counter: i64,
+    kind: &str,
+    task: &str,
+    title: &str,
+) -> Value {
+    serde_json::json!({
+        "id": id,
+        "deviceId": device_id,
+        "wallMs": wall_ms,
+        "counter": counter,
+        "taskId": task_id(task),
+        "type": kind,
+        "title": title,
+    })
+}
+
+fn task_id(title: &str) -> String {
+    let input = serde_json::json!({ "title": title }).to_string();
+    let output = dispatch_json("task.identity.v1", &input).unwrap();
+    let identity: Value = serde_json::from_str(&output).unwrap();
+    identity["id"].as_str().unwrap().to_owned()
 }
 
 fn permutations(values: &[Value]) -> Vec<Vec<Value>> {

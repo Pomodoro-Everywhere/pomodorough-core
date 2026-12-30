@@ -124,10 +124,11 @@ impl<'a> Names<'a> {
                 self.live.insert(to.clone(), None);
             }
         }
-        if self.live.remove(&operation.task_id).is_none()
-            && let Some(earlier) = self.earlier_name(operation)
-            && earlier.task_id != to
-        {
+        let already_renamed = self.live.remove(&operation.task_id).is_none();
+        let earlier = self
+            .earlier_name(operation)
+            .filter(|earlier| already_renamed && earlier.task_id != to);
+        if let Some(earlier) = earlier {
             self.live.remove(&earlier.task_id);
             self.follow(&earlier.task_id, &to, operation, added);
             self.displaced.push(DisplacedName {
