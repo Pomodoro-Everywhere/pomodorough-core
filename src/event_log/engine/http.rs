@@ -4,8 +4,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{CoreError, check_input_len};
 
-use super::super::model::{Event, EventLogSnapshot};
+use super::super::model::{Event, EventLogSnapshot, MAX_SAFE_INTEGER};
 use super::super::{merge_snapshots_checked, projection_fingerprint, validate};
+use super::confirmed_compaction::compact_confirmed_prefix;
 use super::model::{
     ApplySyncOutcome, ApplySyncResponseInput, ApplySyncResponseOutput, BuildSyncRequestInput,
     BuildSyncRequestOutput, DEFAULT_PULL_LIMIT, DismissRejectedInput, DismissRejectedOutput,
@@ -72,6 +73,12 @@ pub(crate) fn apply_sync_response_v1_json(raw: &str) -> Result<String, CoreError
 
 fn validate_response_inputs(state: &EngineState, response: &SyncResponse) -> Result<(), CoreError> {
     validate::validate_timestamp_ms(response.server_time_ms, "serverTimeMs")?;
+    if response
+        .compacted_seq
+        .is_some_and(|cut| !(0..=MAX_SAFE_INTEGER).contains(&cut))
+    {
+        return Err(CoreError::InvalidInput("invalid compactedSeq".into()));
+    }
     if let Some(snap) = &state.snapshot {
         validate::validate_snapshot(snap)?;
     }
@@ -116,6 +123,7 @@ fn apply_sync_response(
     }
     advance_origin_seq(&mut state, response.origin_head);
     append_rejected_archive(&mut state, &rejected);
+    compact_confirmed_prefix(&mut state, &response);
     let fingerprint_mismatch = check_fingerprint(&state, &response)?;
     let outcome = ApplySyncOutcome {
         rejected,

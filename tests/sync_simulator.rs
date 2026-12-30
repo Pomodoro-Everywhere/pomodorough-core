@@ -166,6 +166,7 @@ impl MockServer {
             "headSeq": head_seq,
             "originHead": self.origin_head(device_id),
             "baseSeq": base_seq,
+            "compactedSeq": self.compacted_seq,
             "hasMore": has_more,
             "snapshot": if needs_snap { self.snapshot.clone() } else { None },
             "acks": acks,
@@ -539,7 +540,8 @@ fn restore_backup_and_unverified_compacted_never_lose_edits() {
 
 #[test]
 fn deterministic_multi_device_sync_simulator_converges_across_seeds() {
-    for seed in 1..=35_u64 {
+    // 178 and 1032 make a control sort before its timer start across a server compaction.
+    for seed in (1..=35_u64).chain([178, 1032]) {
         let mut rng = Rng(seed.wrapping_mul(0x517c_c1b7_2722_0a95));
         let mut server = MockServer::new();
         let mut devices = vec![
@@ -672,6 +674,28 @@ fn deterministic_multi_device_sync_simulator_converges_across_seeds() {
                 accepted_by_id.get(eid.as_str()).copied(),
                 Some(expected_action),
                 "seed {seed}: recorded edit {eid} missing or altered in server.all_accepted"
+            );
+        }
+
+        // Once caught up, no device may keep rows that the server has compacted away.
+        // A device may keep fewer rows: a control the server retained because it sorts before its
+        // timer start becomes foldable once that start is part of the snapshot.
+        let server_rows: BTreeSet<&str> = server
+            .events
+            .iter()
+            .map(|ev| ev["id"].as_str().unwrap())
+            .collect();
+        for (idx, dev) in devices.iter().enumerate() {
+            let device_rows: BTreeSet<&str> = dev["syncedEvents"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert!(
+                device_rows.is_subset(&server_rows),
+                "seed {seed}: device {idx} keeps rows the server compacted: {:?}",
+                device_rows.difference(&server_rows)
             );
         }
 

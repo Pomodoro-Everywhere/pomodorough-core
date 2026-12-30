@@ -10,6 +10,7 @@ mod c3_reconciliation_projection_roundtrip;
 mod completion_generated_break;
 mod completion_sent;
 mod completion_state;
+mod confirmed_compaction;
 mod durable_intent_admission;
 mod history_carry;
 mod legacy_dependency_checker;
