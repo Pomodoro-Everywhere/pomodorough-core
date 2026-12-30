@@ -8,6 +8,8 @@ const MEMORY_GROWTH_SLACK = 2 * 1024 * 1024;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
+const manifest = await readFile(new URL("../Cargo.toml", import.meta.url), "utf8");
+const packageVersion = /^version = "([^"]+)"$/m.exec(manifest)[1];
 const wasm = await readFile(process.argv[2]);
 const { instance } = await WebAssembly.instantiate(wasm);
 const {
@@ -168,7 +170,7 @@ assert.deepEqual(unpack(dispatch(
   capOperation.length,
   capInput.pointer,
   capInput.length,
-)), { ok: true, value: { schemaVersion: 1, coreVersion: "0.66.1" } });
+)), { ok: true, value: { schemaVersion: 1, coreVersion: packageVersion } });
 releaseBuffer(capInput);
 releaseBuffer(capOperation);
 
