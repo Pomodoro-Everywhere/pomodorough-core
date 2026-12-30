@@ -344,27 +344,72 @@ fn a_name_in_between_that_is_added_again_takes_nothing_from_the_task() {
     assert_eq!(carried["canonicalTimer"]["taskId"], id("D"));
 }
 
+/// `C` is deleted at 30, `X -> C` at 40, then `source -> D` at 45.
+fn reused_after_delete(source: &str) -> Vec<Value> {
+    log(&[
+        &two_renames(),
+        &[upsert("u-x", "X", 1), delete("delete-c", "C", 30)],
+        &rename_plan("device-c", "X", "C", 40),
+        &rename_plan("device-d", source, "D", 45),
+    ])
+}
+
 #[test]
-fn a_reused_title_cannot_take_displaced_history_across_a_delete() {
-    let mut commands = finished("early", "B", 22, 23).to_vec();
-    commands.extend(finished("late", "B", 50, 51));
+fn late_displaced_history_stops_at_a_delete() {
+    let mut commands = finished("late", "B", 50, 51).to_vec();
     commands.push(assigned(command("device-a", 9, "live", "start", 100), "B"));
     let reduced = reduce(commands);
     for source in ["X", "C"] {
-        let mut operations = log(&[
-            &two_renames(),
-            &[upsert("u-x", "X", 1), delete("delete-c", "C", 30)],
-            &rename_plan("device-c", "X", "C", 40),
-            &rename_plan("device-d", source, "D", 45),
-        ]);
+        let mut operations = reused_after_delete(source);
         for _ in 0..2 {
             assert_eq!(titles(&operations), ["D"]);
             let carried = carry(&reduced, operations.clone()).unwrap();
-            let tasks = tasks_by_timer(&carried["history"]);
-            assert_eq!(tasks["early"], id("C"));
-            assert_eq!(tasks["late"], id("C"));
+            assert_eq!(tasks_by_timer(&carried["history"])["late"], id("C"));
             assert_eq!(carried["canonicalTimer"]["taskId"], id("C"));
             operations.reverse();
         }
     }
+}
+
+#[test]
+fn a_delete_does_not_split_the_history_of_a_displaced_task() {
+    let mut commands = finished("on-a", "A", 2, 5).to_vec();
+    commands.extend(finished("on-b", "B", 16, 18));
+    commands.extend(finished("on-c", "C", 22, 24));
+    let reduced = reduce(commands);
+    // A reused title keeps its earlier rows, so they all follow its rename.
+    for (source, expected) in [("C", "D"), ("X", "C")] {
+        let carried = carry(&reduced, reused_after_delete(source)).unwrap();
+        for (timer, task) in tasks_by_timer(&carried["history"]) {
+            assert_eq!(task, id(expected), "{timer} after {source} -> D");
+        }
+    }
+}
+
+#[test]
+fn a_delete_does_not_split_history_without_displaced_names() {
+    let operations = log(&[
+        &[upsert("u-a", "A", 0), upsert("u-x", "X", 1)],
+        &rename_plan("device-a", "A", "C", 10),
+        &[delete("delete-c", "C", 30)],
+        &rename_plan("device-a", "X", "C", 40),
+        &rename_plan("device-a", "C", "D", 45),
+    ]);
+    let mut commands = finished("on-a", "A", 2, 5).to_vec();
+    commands.extend(finished("on-c", "C", 15, 18));
+    let carried = carry(&reduce(commands), operations).unwrap();
+    for (timer, task) in tasks_by_timer(&carried["history"]) {
+        assert_eq!(task, id("D"), "{timer}");
+    }
+}
+
+#[test]
+fn a_paused_focus_does_not_follow_a_reused_title() {
+    let commands = vec![
+        assigned(command("device-a", 1, "live", "start", 35), "B"),
+        command("device-a", 2, "live", "pause", 36),
+    ];
+    let carried = carry(&reduce(commands), reused_after_delete("C")).unwrap();
+    assert_eq!(carried["canonicalTimer"]["status"], "paused");
+    assert_eq!(carried["canonicalTimer"]["taskId"], id("C"));
 }

@@ -32,6 +32,7 @@ use crate::timer::{CanonicalTimer, HistoryItem, WireSession, parse_time};
 pub(crate) struct RenameEdge {
     from: String,
     to: String,
+    /// The last delete of each name before this rename. 0 when there is none.
     from_generation: usize,
     to_generation: usize,
     at: DateTime<Utc>,
@@ -60,6 +61,7 @@ struct Stay {
     end: DateTime<Utc>,
     /// The rename that moved it to its current name, if any.
     joined: Option<DateTime<Utc>>,
+    /// The last delete of that name before it moved there.
     generation: usize,
     /// It came from a displaced name. A device that knew only that name can use
     /// it after the task's later renames, so their time bounds do not apply.
@@ -274,7 +276,7 @@ pub(crate) fn carry(
             move_along(&mut row.task_id, stay, edge);
         }
         if let (Some(timer), Some(stay)) = (timer_task.as_deref_mut(), &mut timer_stay) {
-            if timer_ended || edge.displaced.is_some() || stay.from_displaced {
+            if timer_ended || edge.displaced.is_some() || edge.lifts_time_bound(*stay) {
                 move_along(&mut timer.task_id, stay, edge);
             }
         }
@@ -293,14 +295,24 @@ fn move_along(task_id: &mut Option<String>, stay: &mut Stay, edge: &RenameEdge) 
 
 impl RenameEdge {
     fn covers(&self, stay: Stay) -> bool {
-        // A deleted title may now name another task, even for late offline rows.
-        if stay.joined.is_some() && stay.generation != self.from_generation {
-            return false;
-        }
         match &self.displaced {
-            None => stay.from_displaced || stay.start <= self.at,
-            Some(bounds) => bounds.cover(stay),
+            None => stay.start <= self.at || self.lifts_time_bound(stay),
+            Some(bounds) => {
+                let moved_here = stay.joined.is_some();
+                (!moved_here || self.same_task(stay)) && bounds.cover(stay)
+            }
         }
+    }
+
+    /// Late rows of a displaced name follow every later rename of their task.
+    fn lifts_time_bound(&self, stay: Stay) -> bool {
+        stay.from_displaced && self.same_task(stay)
+    }
+
+    /// `from` was not deleted since the row moved to it. After a delete, the
+    /// title can name another task.
+    fn same_task(&self, stay: Stay) -> bool {
+        stay.generation == self.from_generation
     }
 }
 

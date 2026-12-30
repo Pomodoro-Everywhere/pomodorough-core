@@ -108,7 +108,9 @@ got that name: they belong to an older task with the same title. It also moves
 a running or paused timer, because the planner of the later rename never saw B
 and could not retarget it. What this edge moved then follows every later rename
 of the task, without a time bound and also while the timer runs: the device that
-used B did not know those renames either.
+used B did not know those renames either. This stops when C is deleted. A later
+task with the title C is a different one, so its renames move these rows only
+within the usual time bound, together with all other rows on C.
 
 A name is displaced only when it exists for its rename alone:
 
@@ -122,8 +124,9 @@ Otherwise both tasks stay. A title that is added again after it was displaced
 is a new task. So is one that a later rename merges another task into, from a
 device that still saw it. Of the rows recorded on that title, the edge then
 moves only those that ended before that operation. Rows that an earlier edge
-brought there belong to the renamed task and always move. A focus that was still in progress stays on B: the merge may have
-retargeted it there from the other task, and the log cannot tell.
+brought there belong to the renamed task and always move. A focus that was still
+in progress stays on B: the merge may have retargeted it there from the other
+task, and the log cannot tell.
 
 Pending queues (`projection.apply.v2`, `workspace.*`, `reconcile.*`) do not
 hold the other device's operations. They show both names until the server
