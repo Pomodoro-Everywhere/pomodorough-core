@@ -5,15 +5,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::sync_projection::{
     AutoStartOperation, DurationOperation, OperationClock, SelectedTaskOperation, Task,
-    TaskOperation, reduce_task_log, replay_auto_start, replay_durations, replay_selected_task,
+    TaskOperation, replay_auto_start, replay_durations, replay_selected_task, replay_tasks,
 };
-use crate::timer::{format_time, is_rfc3339_representable};
 use crate::{CoreError, SelectedTaskField};
+
+const FIXTURE_OCCURRED_AT: &str = "1970-01-01T00:00:00Z";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,15 +34,10 @@ struct FixtureOperationClock {
 
 impl From<FixtureOperationClock> for OperationClock {
     fn from(clock: FixtureOperationClock) -> Self {
-        // Fixtures have no `occurredAt`. Task reduction compares it to find the
-        // operations of one rename, so it must differ when the clocks differ.
-        let occurred_at = DateTime::<Utc>::from_timestamp_millis(clock.wall_ms)
-            .filter(is_rfc3339_representable)
-            .unwrap_or_default();
         Self {
             id: clock.id,
             device_id: clock.device_id,
-            occurred_at: format_time(&occurred_at),
+            occurred_at: FIXTURE_OCCURRED_AT.to_owned(),
             hlc_wall_ms: clock.wall_ms,
             hlc_counter: clock.counter,
         }
@@ -129,7 +124,7 @@ pub fn reduce_projection_fixture_case_json(input: &str) -> Result<String, CoreEr
 
 fn project_tasks(operations: Vec<FixtureTaskOperation>) -> Result<Vec<Task>, CoreError> {
     let operations = operations.into_iter().map(TaskOperation::from).collect();
-    let mut tasks = reduce_task_log(operations)?.tasks;
+    let mut tasks = replay_tasks(Vec::new(), operations)?.tasks;
 
     // Legacy fixture output is ordered by task ID; production output uses the task list order.
     tasks.sort_by(|left, right| left.id.cmp(&right.id));

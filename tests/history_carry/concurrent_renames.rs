@@ -1,6 +1,7 @@
 //! Two devices rename one task before they see each other. The task keeps the
 //! later name only, and its whole history follows.
 use super::*;
+use std::collections::BTreeMap;
 
 /// The operations of one `renameTask` plan that adds the new title.
 fn rename_plan(device: &str, from: &str, to: &str, minutes: i64) -> [Value; 2] {
@@ -58,6 +59,14 @@ fn the_later_of_two_concurrent_renames_names_the_task() {
     assert_eq!(titles(&operations), ["C"], "arrival order does not matter");
 }
 
+/// Every one of these timers, and no other, on the task `title`.
+fn all_on(timers: &[&str], title: &str) -> BTreeMap<String, String> {
+    timers
+        .iter()
+        .map(|timer| ((*timer).to_owned(), id(title)))
+        .collect()
+}
+
 #[test]
 fn all_history_follows_the_later_concurrent_rename() {
     let mut commands = finished("before-both", "A", 0, 5).to_vec();
@@ -65,9 +74,10 @@ fn all_history_follows_the_later_concurrent_rename() {
     commands.extend(finished("on-b", "B", 16, 18));
     commands.extend(finished("on-b-later", "B", 30, 35));
     let carried = carry(&reduce(commands), two_renames()).unwrap();
-    for (timer, task) in tasks_by_timer(&carried["history"]) {
-        assert_eq!(task, id("C"), "{timer}");
-    }
+    assert_eq!(
+        tasks_by_timer(&carried["history"]),
+        all_on(&["before-both", "between", "on-b", "on-b-later"], "C")
+    );
     assert_eq!(carried["canonicalTimer"]["taskId"], id("C"));
 }
 
@@ -246,9 +256,10 @@ fn history_follows_a_name_that_is_displaced_twice() {
     commands.extend(finished("on-b", "B", 16, 18));
     commands.extend(finished("on-c", "C", 22, 24));
     let carried = carry(&reduce(commands), operations).unwrap();
-    for (timer, task) in tasks_by_timer(&carried["history"]) {
-        assert_eq!(task, id("D"), "{timer}");
-    }
+    assert_eq!(
+        tasks_by_timer(&carried["history"]),
+        all_on(&["on-a", "on-b", "on-c"], "D")
+    );
 }
 
 #[test]
@@ -383,9 +394,10 @@ fn displaced_history_that_crossed_a_delete_keeps_the_usual_time_bound() {
     let mut commands = finished("on-b", "B", 35, 36).to_vec();
     commands.extend(finished("on-c", "C", 37, 38));
     let carried = carry(&reduce(commands), operations).unwrap();
-    for (timer, task) in tasks_by_timer(&carried["history"]) {
-        assert_eq!(task, id("D"), "{timer}");
-    }
+    assert_eq!(
+        tasks_by_timer(&carried["history"]),
+        all_on(&["on-b", "on-c"], "D")
+    );
 }
 
 #[test]
@@ -397,9 +409,8 @@ fn a_delete_does_not_split_the_history_of_a_displaced_task() {
     // A reused title keeps its earlier rows, so they all follow its rename.
     for (source, expected) in [("C", "D"), ("X", "C")] {
         let carried = carry(&reduced, reused_after_delete(source)).unwrap();
-        for (timer, task) in tasks_by_timer(&carried["history"]) {
-            assert_eq!(task, id(expected), "{timer} after {source} -> D");
-        }
+        let rows = all_on(&["on-a", "on-b", "on-c"], expected);
+        assert_eq!(tasks_by_timer(&carried["history"]), rows, "{source} -> D");
     }
 }
 
@@ -415,9 +426,10 @@ fn a_delete_does_not_split_history_without_displaced_names() {
     let mut commands = finished("on-a", "A", 2, 5).to_vec();
     commands.extend(finished("on-c", "C", 15, 18));
     let carried = carry(&reduce(commands), operations).unwrap();
-    for (timer, task) in tasks_by_timer(&carried["history"]) {
-        assert_eq!(task, id("D"), "{timer}");
-    }
+    assert_eq!(
+        tasks_by_timer(&carried["history"]),
+        all_on(&["on-a", "on-c"], "D")
+    );
 }
 
 #[test]
