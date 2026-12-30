@@ -11,7 +11,7 @@ use super::model::{
     EventLogSnapshot, ProjectedTaskCompletion, ProjectedTaskPlan, ReduceOutput, SnapshotSession,
     VersionKey,
 };
-use super::reducer::{ReducedLog, resolve_rename_target};
+use super::reducer::{REQUIRES_ARCHIVED_HISTORY, ReducedLog, resolve_rename_target};
 
 pub(crate) fn project_reduced(reduced: ReducedLog) -> Result<ReduceOutput, CoreError> {
     let state = &reduced.state;
@@ -34,12 +34,14 @@ pub(crate) fn project_reduced(reduced: ReducedLog) -> Result<ReduceOutput, CoreE
         .filter(|id| active_task_ids.contains(id))
         .map(str::to_owned);
 
-    let mut history_segments: Vec<_> = state.history_segments.values().cloned().collect();
-    history_segments.sort_by(|left, right| {
-        left.month
-            .cmp(&right.month)
-            .then_with(|| left.segment_id.cmp(&right.segment_id))
-    });
+    // Segment IDs start with their month, so the map already lists them in time order.
+    let history_segments = state.history_segments.values().cloned().collect();
+    let history_required_event_ids = reduced
+        .outcomes
+        .iter()
+        .filter(|(_, outcome)| outcome.reason == Some(REQUIRES_ARCHIVED_HISTORY))
+        .map(|(id, _)| id.clone())
+        .collect();
 
     Ok(ReduceOutput {
         fingerprint: None,
@@ -55,6 +57,7 @@ pub(crate) fn project_reduced(reduced: ReducedLog) -> Result<ReduceOutput, CoreE
         vector_clock: reduced.vector_clock,
         max_at_ms: reduced.max_at_ms,
         outcomes: reduced.outcomes,
+        history_required_event_ids,
     })
 }
 

@@ -152,6 +152,9 @@ pub(crate) struct EventLogSnapshot {
     pub(crate) history_sealed_before_ms: i64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) history_segments: BTreeMap<String, HistorySegmentRef>,
+    /// Shortened hashes of the timers in each segment. They tell which late events need it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) archived_timer_keys: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) tasks: BTreeMap<String, SnapshotTask>,
     #[serde(default)]
@@ -183,6 +186,7 @@ impl Default for EventLogSnapshot {
             recovered_children: BTreeMap::new(),
             history_sealed_before_ms: 0,
             history_segments: BTreeMap::new(),
+            archived_timer_keys: BTreeMap::new(),
             tasks: BTreeMap::new(),
             renames: BTreeMap::new(),
             completions: BTreeMap::new(),
@@ -625,6 +629,9 @@ pub(crate) struct ReduceOutput {
     pub(crate) vector_clock: VectorClock,
     pub(crate) max_at_ms: i64,
     pub(crate) outcomes: BTreeMap<String, EventOutcome>,
+    /// Events held back until the caller reduces again with the sealed segments.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) history_required_event_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -637,6 +644,9 @@ pub(crate) struct ReduceInput {
     #[serde(default)]
     pub(crate) events: Vec<Event>,
     pub(crate) now_ms: i64,
+    /// Every segment the snapshot references. Needed only when a late event reaches sealed history.
+    #[serde(default)]
+    pub(crate) segments: Option<Vec<HistorySegment>>,
 }
 
 #[derive(Deserialize)]
@@ -650,6 +660,9 @@ pub(crate) struct CompactInput {
     pub(crate) now_ms: i64,
     #[serde(default)]
     pub(crate) seal_history_before_ms: Option<i64>,
+    /// Every segment the snapshot references. Needed only when a late event reaches sealed history.
+    #[serde(default)]
+    pub(crate) segments: Option<Vec<HistorySegment>>,
 }
 
 #[derive(Serialize)]
@@ -689,14 +702,6 @@ pub(crate) struct ArchivedSession {
     pub(crate) elapsed_ms: i64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) open_ended: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub(crate) explicit_finish: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) started_version: Option<VersionKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) finish_version: Option<VersionKey>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) last_activation_version: Option<VersionKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -705,6 +710,27 @@ pub(crate) struct HistorySegment {
     pub(crate) version: u32,
     pub(crate) month: String,
     pub(crate) sessions: Vec<ArchivedSession>,
+    pub(crate) evidence: SegmentEvidence,
+}
+
+/// The snapshot entries that sealing moved into a segment, unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SegmentEvidence {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) sessions: BTreeMap<String, SnapshotSession>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) dependent_events: BTreeMap<String, Event>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) recovered_children: BTreeMap<String, SnapshotSession>,
+}
+
+impl SegmentEvidence {
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.sessions.extend(other.sessions);
+        self.dependent_events.extend(other.dependent_events);
+        self.recovered_children.extend(other.recovered_children);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -736,6 +762,9 @@ pub(crate) fn is_zero_i64(value: &i64) -> bool {
 pub(crate) struct MergeSnapshotsInput {
     pub(crate) left: EventLogSnapshot,
     pub(crate) right: EventLogSnapshot,
+    /// Every segment either side references. Needed to join concurrent sealed snapshots.
+    #[serde(default)]
+    pub(crate) segments: Option<Vec<HistorySegment>>,
 }
 
 #[derive(Deserialize)]

@@ -129,28 +129,51 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
 
 - Peers exchange `{ deviceId, vectorClock, compactedClock }`.
 - Core's `eventLog.planPeerDelta.v1` decides whether the remote peer needs the local compacted snapshot and computes the exact `(deviceId, afterOriginSeq)` delta ranges to send.
-- When both peers have independently compacted, Core's `eventLog.mergeSnapshots.v1` performs a commutative, associative, idempotent CRDT join of their snapshots before applying the delta events. This applies while neither snapshot has sealed history. Section 7 describes the stricter rule for sealed snapshots.
+- When both peers have independently compacted, Core's `eventLog.mergeSnapshots.v1` performs a commutative, associative, idempotent CRDT join of their snapshots before applying the delta events. The full join needs every session, so a caller supplies `segments` when either snapshot has sealed history. Section 7 describes the stricter rule that applies without them.
 
 ## 6. Core Dispatch Operations
 
-- `eventLog.reduce.v1`: `{ snapshot?, events, nowMs } -> ReducedState`
-- `eventLog.compact.v1`: `{ snapshot?, events, compactedUpToSeq, nowMs } -> { snapshot, uncompactedEventIds }` advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events. Keep every returned uncompacted event. Accepted dependent starts and their controls stay in `dependentEvents` inside the checkpoint. Reduction replays them against the parent so a late pause can invalidate an automatic break.
+- `eventLog.reduce.v1`: `{ snapshot?, segments?, events, nowMs } -> ReducedState`
+- `eventLog.compact.v1`: `{ snapshot?, segments?, events, compactedUpToSeq, nowMs, sealHistoryBeforeMs? } -> { snapshot, uncompactedEventIds?, emittedSegments? }` advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events. Keep every returned uncompacted event. Accepted dependent starts and their controls stay in `dependentEvents` inside the checkpoint. Reduction replays them against the parent so a late pause can invalidate an automatic break.
 - New checkpoints use an 8 MiB minus 1 KiB output budget so two fit one 16 MiB peer merge request. Upgrade larger version-1 checkpoints by compacting with an empty event array first. Inputs already above the new budget keep the 12 MiB output allowance. If the pair exceeds the 16 MiB request limit or the join exceeds its output budget, keep both inputs and recover from the authoritative log before discarding either.
 - Allocate a fresh `timerId` for every start. Controls address that ID alone. For imported histories that reused an ID, event order assigns each control to the preceding start. An offline finish cannot identify an older start across ID reuse.
   Compaction and merge read checkpoint versions 1 and 2 and write version 2.
   Upgrade all readers before publishing a new checkpoint. Older writers reject
   version 2, protecting elapsed-time observations from being silently discarded.
-- `eventLog.mergeSnapshots.v1`: `{ left, right } -> { snapshot }`
+- `eventLog.mergeSnapshots.v1`: `{ left, right, segments? } -> { snapshot, emittedSegments? }`
 - `eventLog.planPeerDelta.v1`: `{ localClock, localCompactedClock, remoteClock, remoteCompactedClock } -> { sendSnapshot, sendAfter, requestSnapshot }`
 - `eventLog.projectSegments.v1`: `{ segments, expectedRefs?, snapshot? } -> { history, verifiedRefs }` verifies each immutable history segment against its SHA-256 reference and projects archived sessions into `HistoryItem` rows with current task renames resolved.
 
 ## 7. Bounded Snapshots & Immutable History Segments
 
-Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed terminal sessions (and closed parent/child dependent-break components) ending strictly before that cutoff out of `snapshot.sessions` and `snapshot.dependentEvents` into content-addressed UTC-month `emittedSegments` (chunked at 2,000 sessions per segment, `segmentId = "{YYYY-MM}:{sha256[..16]}"`).
+Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed sessions that ended before that cutoff out of the snapshot. They go to content-addressed UTC-month `emittedSegments`, with at most 2,000 sessions per segment and `segmentId = "{YYYY-MM}:{sha256[..16]}"`. Sealing is invisible: a sealed log gives the same history and timer as an unsealed one.
 
-- `snapshot.historySegments` stores only the small manifest references (`version: 3` when sealing is used; `version: 2` unchanged otherwise). `eventLog.reduce.v1` emits `historySegments` alongside recent `history` and uses a layout-scoped fingerprint prefix (`<coreVersion>-sealed-<historySealedBeforeMs>-<layout16>:<sha256>`, where `<layout16>` hashes the sorted `(segmentId, sha256)` manifest entries); callers must require the complete prefix (core version, cutoff, and layout) to match before comparing digests so incompatible archive layouts do not trigger false divergence checks while matching layouts verify strictly.
-- When either input has sealed history, `eventLog.mergeSnapshots.v1` does not join session by session. A sealed session no longer carries the evidence that such a join needs. The snapshot whose `vectorClock` covers the other's clock wins whole. For equal clocks, the higher `historySealedBeforeMs` wins, then the greater segment IDs, then the greater serialized bytes. If neither clock covers the other, the call fails with `cannot merge sealed history with concurrent events`. The peers must exchange events, or reconcile from the authoritative log, before they merge again.
-- When competing sealed rows describe one timer, `eventLog.projectSegments.v1` keeps the winning row with its own elapsed time. It does not combine observations from different rows.
-- Late offline control events targeting an already-sealed timer are ignored with the reducer's standard reasons (`timer does not exist` for pause/resume, `timer is not active` for finish/cancel, `timer cannot be cleared` for clear, and `timer is not the active focus timer` for retarget).
-- Late offline new sessions (`timer.start`) dated in an already-sealed month still apply into `snapshot.sessions` and seal into a new immutable addendum segment on the next compaction.
-- Task renames continue to apply dynamically when projecting archived segments via `eventLog.projectSegments.v1`.
+**What a snapshot keeps**
+
+- `historySegments` holds one small reference per segment. `archivedTimerKeys` holds sorted 8-digit hashes of the timers in each segment. `historySealedBeforeMs` holds the cutoff, which never moves backwards. A sealed snapshot has `version: 3`. Other snapshots keep `version: 2` and their exact bytes.
+- A segment holds its history rows and the evidence needed to restore every sealed session: the session states, dependent events and recovered children.
+- A session stays in the snapshot while it is current, while a held event names it, or while it overlaps a session that stays. A parent and its dependent breaks are sealed together. A held start also lowers the cutoff to its own time.
+
+**Late events**
+
+- An event can reach sealed history when it starts a timer before the cutoff, or when it names a sealed timer. Without `segments`, `eventLog.reduce.v1` reports it with the reason `requires archived history`, lists it in `historyRequiredEventIds` and omits the fingerprint. `eventLog.compact.v1` leaves it uncompacted and does not advance its device clock.
+- To resolve it, call again with `segments` set to exactly the segments that `historySegments` references. Core restores the sealed sessions, applies the event as in an unsealed log and seals the result again. Unchanged segments keep their IDs. Only new segments are in `emittedSegments`. After a successful write, segments that the new snapshot does not reference can be deleted.
+- A missing, extra, duplicate or changed segment is an error, as is a timer that is both sealed and retained.
+- A timer hash can match an unrelated timer. The event then waits for segments that it did not need. The result is still correct.
+- An event that an unsealed log cannot compact, such as a retarget of a finished timer, stays uncompacted here too. The timer it names returns to the snapshot.
+
+**Merging**
+
+- With `segments`, `eventLog.mergeSnapshots.v1` restores both sides, performs the normal join and seals the result at the later cutoff. Supply every segment that either side references.
+- Without `segments`, it cannot join sealed sessions. The snapshot whose `vectorClock` covers the other's clock wins whole. Only the greater `compactedUpToSeq`, `compactedAtMs`, and `seq` of shared dependent events carry over from the other side. For equal clocks, the higher `historySealedBeforeMs` wins, then the greater segment IDs, then the greater serialized bytes. If neither clock covers the other, the call fails with `cannot merge sealed history with concurrent events`.
+
+**Reading history**
+
+- `eventLog.projectSegments.v1` applies current task renames to sealed rows. It rejects segments that archive one timer twice, because two rows would need a guess between them.
+- The fingerprint of a sealed snapshot has the prefix `<coreVersion>-sealed-<historySealedBeforeMs>-<layout16>:`, where `<layout16>` hashes the sorted `(segmentId, sha256)` entries. Compare digests only when the complete prefix matches.
+
+**Limits**
+
+- All referenced segments must fit in one 16 MiB request. Restoring only the months that an event needs is not supported yet.
+- `eventLog.engine.*` operations do not accept `segments`. A caller must store segments and handle `historyRequiredEventIds` before it enables sealing. No caller passes `sealHistoryBeforeMs` yet.
+- Each compaction that seals new sessions adds a segment. Small segments of one month are not combined.

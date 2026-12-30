@@ -112,6 +112,7 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         dependent_events,
         history_sealed_before_ms: 0,
         history_segments: BTreeMap::new(),
+        archived_timer_keys: BTreeMap::new(),
     });
     merged.reconcile();
     merged.into_log()

@@ -2,12 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{CoreError, check_input_len};
 
+mod archive;
 mod batch_validate;
 mod engine;
 mod merge;
 pub(crate) mod model;
 mod project;
 mod reducer;
+mod sealing;
 mod segments;
 mod timeline;
 mod validate;
@@ -30,11 +32,13 @@ pub(crate) fn dispatch_event_log_operation(
 #[cfg(test)]
 mod tests;
 
+use archive::SegmentPool;
 use model::{
     CompactInput, CompactOutput, Event, EventAction, EventLogSnapshot, EventOutcome,
     MAX_SAFE_INTEGER, MAX_SNAPSHOT_BYTES, MergeSnapshotsInput, PlanPeerDeltaInput, ReduceInput,
     VectorClock,
 };
+use sealing::SealRequest;
 
 pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
     check_input_len(raw)?;
@@ -47,6 +51,14 @@ pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
         }
         None => EventLogSnapshot::default(),
     };
+    let base = match input.segments {
+        Some(segments) => {
+            let pool = SegmentPool::verified(segments)?;
+            pool.require_all_used(&[&base])?;
+            archive::hydrate(base, &pool)?
+        }
+        None => base,
+    };
     let events = validate::validate_and_dedup_events(input.events)?;
     let (_, complete) = contiguous_clock(&base.vector_clock, &events);
     let fingerprint = if input.include_fingerprint && complete {
@@ -56,7 +68,8 @@ pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
     };
     let reduced = replay(base, events, input.now_ms);
     let mut output = project::project_reduced(reduced)?;
-    output.fingerprint = fingerprint;
+    // A held event is missing from the projection, so peers could not compare it.
+    output.fingerprint = fingerprint.filter(|_| output.history_required_event_ids.is_empty());
     Ok(serde_json::to_string(&output)?)
 }
 
@@ -142,12 +155,25 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
         }
         None => EventLogSnapshot::default(),
     };
-    let output = compact_prefix_checked_with_seal(
-        &base,
-        input.events,
-        input.compacted_up_to_seq,
-        input.seal_history_before_ms,
-    )?;
+    let up_to = input.compacted_up_to_seq;
+    let output = match input.segments {
+        Some(segments) => compact_with_segments(
+            base,
+            input.events,
+            up_to,
+            input.seal_history_before_ms,
+            &SegmentPool::verified(segments)?,
+        )?,
+        None => {
+            let request = input.seal_history_before_ms.map(|before_ms| SealRequest {
+                requested_before_ms: before_ms,
+                floor_ms: base.history_sealed_before_ms,
+                restored: None,
+            });
+            let budget = checkpoint_budget(&base)?;
+            compact_within_budget(&base, input.events, up_to, request.as_ref(), budget)?
+        }
+    };
     Ok(serde_json::to_string(&output)?)
 }
 
@@ -156,28 +182,42 @@ pub(crate) fn compact_prefix_checked(
     raw_events: Vec<Event>,
     compacted_up_to_seq: i64,
 ) -> Result<CompactOutput, CoreError> {
-    compact_prefix_checked_with_seal(base, raw_events, compacted_up_to_seq, None)
+    let budget = checkpoint_budget(base)?;
+    compact_within_budget(base, raw_events, compacted_up_to_seq, None, budget)
 }
 
-fn compact_prefix_checked_with_seal(
-    base: &EventLogSnapshot,
+/// Compacts a snapshot whose sealed sessions were restored from `pool`, then seals them again.
+fn compact_with_segments(
+    stored: EventLogSnapshot,
     raw_events: Vec<Event>,
     compacted_up_to_seq: i64,
     seal_history_before_ms: Option<i64>,
+    pool: &SegmentPool,
+) -> Result<CompactOutput, CoreError> {
+    let budget = checkpoint_budget(&stored)?;
+    let floor_ms = stored.history_sealed_before_ms;
+    pool.require_all_used(&[&stored])?;
+    let base = archive::hydrate(stored, pool)?;
+    let request = SealRequest {
+        requested_before_ms: seal_history_before_ms.unwrap_or(floor_ms),
+        floor_ms,
+        restored: Some(pool),
+    };
+    let seal = Some(&request);
+    compact_within_budget(&base, raw_events, compacted_up_to_seq, seal, budget)
+}
+
+fn compact_within_budget(
+    base: &EventLogSnapshot,
+    raw_events: Vec<Event>,
+    compacted_up_to_seq: i64,
+    seal: Option<&SealRequest>,
+    budget: usize,
 ) -> Result<CompactOutput, CoreError> {
     let events = compaction_candidates(base, raw_events)?;
-    let budget = checkpoint_budget(base)?;
     let mut limit = events.len();
     loop {
-        let mut output = compact_prefix(
-            base,
-            events[..limit].to_vec(),
-            compacted_up_to_seq,
-            seal_history_before_ms,
-        )?;
-        output
-            .uncompacted_event_ids
-            .extend(events[limit..].iter().map(|ev| ev.id.clone()));
+        let mut output = compact_prefix(base, events.clone(), limit, compacted_up_to_seq, seal)?;
         output.uncompacted_event_ids.sort();
         if compact_output_fits(&output, budget)? {
             return Ok(output);
@@ -198,7 +238,8 @@ pub(crate) fn compact_whole_prefix(
     compacted_up_to_seq: i64,
 ) -> Result<CompactOutput, CoreError> {
     let events = compaction_candidates(base, raw_events)?;
-    let output = compact_prefix(base, events, compacted_up_to_seq, None)?;
+    let limit = events.len();
+    let output = compact_prefix(base, events, limit, compacted_up_to_seq, None)?;
     if serde_json::to_vec(&output)?.len() > checkpoint_budget(base)? {
         return Err(snapshot_size_error());
     }
@@ -240,6 +281,7 @@ fn checkpoint_budget(base: &EventLogSnapshot) -> Result<usize, CoreError> {
         && serde_json::to_vec(&compact_prefix(
             base,
             Vec::new(),
+            0,
             base.compacted_up_to_seq,
             None,
         )?)?
@@ -281,31 +323,33 @@ fn dependent_timer(action: &EventAction) -> Option<&str> {
 
 fn compact_prefix(
     base: &EventLogSnapshot,
-    events: Vec<Event>,
+    mut candidates: Vec<Event>,
+    limit: usize,
     up_to: i64,
-    seal_history_before_ms: Option<i64>,
+    seal: Option<&SealRequest>,
 ) -> Result<CompactOutput, CoreError> {
-    let (safe_clock, compactable, uncompacted_event_ids, unresolved_ids) =
-        partition_safe_compaction_prefix(base, events);
+    let beyond_limit = candidates.split_off(limit);
+    let (safe_clock, compactable, mut held) = partition_safe_compaction_prefix(base, candidates);
+    held.extend(beyond_limit);
     let compaction_horizon = compactable
         .iter()
         .map(|ev| ev.at_ms)
         .max()
         .unwrap_or(base.compacted_at_ms)
         .max(base.compacted_at_ms);
-    let (state, independent) = split_dependent_events(base, compactable, &unresolved_ids);
+    let (state, independent) = split_dependent_events(base, compactable);
     let mut reduced = reducer::apply_events(state, independent, compaction_horizon);
     reduced.state.vector_clock = safe_clock;
     reduced.state.compacted_up_to_seq = reduced.state.compacted_up_to_seq.max(up_to);
     reduced.state.compacted_at_ms = reduced.state.compacted_at_ms.max(compaction_horizon);
-    let emitted_segments = match seal_history_before_ms {
-        Some(cutoff) => segments::seal_closed_sessions(&mut reduced.state, cutoff)?,
+    let emitted_segments = match seal {
+        Some(request) => sealing::seal_closed_sessions(&mut reduced.state, request, &held)?,
         None => Vec::new(),
     };
     reduced.state.version = model::snapshot_version_for(&reduced.state);
     Ok(CompactOutput {
         snapshot: reduced.state,
-        uncompacted_event_ids,
+        uncompacted_event_ids: held.into_iter().map(|ev| ev.id).collect(),
         emitted_segments,
     })
 }
@@ -313,10 +357,8 @@ fn compact_prefix(
 fn split_dependent_events(
     base: &EventLogSnapshot,
     compactable: Vec<Event>,
-    unresolved_ids: &BTreeSet<String>,
 ) -> (EventLogSnapshot, Vec<Event>) {
     // A late parent pause can invalidate the child. Keep only its own timeline replayable.
-    // Unresolved controls dated before history sealing are also kept so a late start still replays them.
     let mut state = base.clone();
     let children: BTreeSet<_> = state
         .dependent_events
@@ -333,9 +375,7 @@ fn split_dependent_events(
         .collect();
     let mut independent = Vec::new();
     for event in compactable {
-        let keep_dependent = dependent_timer(&event.action)
-            .is_some_and(|id| children.contains(id) || unresolved_ids.contains(&event.id));
-        if keep_dependent {
+        if dependent_timer(&event.action).is_some_and(|id| children.contains(id)) {
             state.dependent_events.insert(event.id.clone(), event);
         } else {
             independent.push(event);
@@ -351,48 +391,98 @@ fn split_dependent_events(
 pub(crate) fn merge_snapshots_v1_json(raw: &str) -> Result<String, CoreError> {
     check_input_len(raw)?;
     let input: MergeSnapshotsInput = serde_json::from_str(raw)?;
-    let snapshot = merge_snapshots_checked(input.left, input.right)?;
-    Ok(serde_json::to_string(&CompactOutput {
-        snapshot,
-        uncompacted_event_ids: Vec::new(),
-        emitted_segments: Vec::new(),
-    })?)
+    let output = match input.segments {
+        Some(segments) => {
+            let pool = SegmentPool::verified(segments)?;
+            merge_with_segments(input.left, input.right, &pool)?
+        }
+        None => CompactOutput {
+            snapshot: merge_snapshots_checked(input.left, input.right)?,
+            uncompacted_event_ids: Vec::new(),
+            emitted_segments: Vec::new(),
+        },
+    };
+    Ok(serde_json::to_string(&output)?)
 }
 
 pub(crate) fn merge_snapshots_checked(
     left: EventLogSnapshot,
     right: EventLogSnapshot,
 ) -> Result<EventLogSnapshot, CoreError> {
-    validate::validate_snapshot(&left)?;
-    validate::validate_snapshot(&right)?;
-    segments::validate_segment_merge(&left, &right)?;
-    for (id, event) in &left.dependent_events {
-        if right
-            .dependent_events
-            .get(id)
-            .is_some_and(|other| !validate::same_canonical_event(event, other))
-        {
-            return Err(CoreError::InvalidInput(
-                "conflicting dependent event".into(),
-            ));
-        }
-    }
-    let budget = checkpoint_budget(&left)?.max(checkpoint_budget(&right)?);
+    let budget = validate_merge(&left, &right)?;
     let snapshot = if merge::is_sealed(&left) || merge::is_sealed(&right) {
         merge::merge_sealed_snapshots(left, right)?
     } else {
         merge::merge_snapshots(left, right)
     };
-    let encoded_len = serde_json::to_vec(&CompactOutput {
-        snapshot: snapshot.clone(),
+    let output = CompactOutput {
+        snapshot,
         uncompacted_event_ids: Vec::new(),
         emitted_segments: Vec::new(),
-    })?
-    .len();
-    if encoded_len > budget {
+    };
+    if serde_json::to_vec(&output)?.len() > budget {
         return Err(snapshot_size_error());
     }
-    Ok(snapshot)
+    Ok(output.snapshot)
+}
+
+/// Joins sealed snapshots like unsealed ones, then seals the result at the later cutoff.
+fn merge_with_segments(
+    left: EventLogSnapshot,
+    right: EventLogSnapshot,
+    pool: &SegmentPool,
+) -> Result<CompactOutput, CoreError> {
+    let budget = validate_merge(&left, &right)?;
+    pool.require_all_used(&[&left, &right])?;
+    let floor_ms = left
+        .history_sealed_before_ms
+        .max(right.history_sealed_before_ms);
+    let left = archive::hydrate(left, pool)?;
+    let right = archive::hydrate(right, pool)?;
+    validate_dependent_events(&left, &right)?;
+    let mut snapshot = merge::merge_snapshots(left, right);
+    let request = SealRequest {
+        requested_before_ms: floor_ms,
+        floor_ms,
+        restored: Some(pool),
+    };
+    let emitted_segments = sealing::seal_closed_sessions(&mut snapshot, &request, &[])?;
+    let output = CompactOutput {
+        snapshot,
+        uncompacted_event_ids: Vec::new(),
+        emitted_segments,
+    };
+    if !compact_output_fits(&output, budget)? {
+        return Err(snapshot_size_error());
+    }
+    Ok(output)
+}
+
+/// Checks both sides and returns the size budget for the joined snapshot.
+fn validate_merge(left: &EventLogSnapshot, right: &EventLogSnapshot) -> Result<usize, CoreError> {
+    validate::validate_snapshot(left)?;
+    validate::validate_snapshot(right)?;
+    segments::validate_segment_merge(left, right)?;
+    validate_dependent_events(left, right)?;
+    Ok(checkpoint_budget(left)?.max(checkpoint_budget(right)?))
+}
+
+fn validate_dependent_events(
+    left: &EventLogSnapshot,
+    right: &EventLogSnapshot,
+) -> Result<(), CoreError> {
+    let conflicting = left.dependent_events.iter().any(|(id, event)| {
+        right
+            .dependent_events
+            .get(id)
+            .is_some_and(|other| !validate::same_canonical_event(event, other))
+    });
+    if conflicting {
+        return Err(CoreError::InvalidInput(
+            "conflicting dependent event".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn plan_peer_delta_v1_json(raw: &str) -> Result<String, CoreError> {
@@ -413,15 +503,11 @@ fn snapshot_size_error() -> CoreError {
 fn partition_safe_compaction_prefix(
     base: &EventLogSnapshot,
     events: Vec<Event>,
-) -> (VectorClock, Vec<Event>, Vec<String>, BTreeSet<String>) {
+) -> (VectorClock, Vec<Event>, Vec<Event>) {
     let empty_outcomes = BTreeMap::new();
-    let mut safe_clock = compute_contiguous_safe_clock(
-        &base.vector_clock,
-        base.history_sealed_before_ms,
-        &events,
-        &empty_outcomes,
-    );
-    let last_outcomes = loop {
+    let mut safe_clock =
+        compute_contiguous_safe_clock(&base.vector_clock, &events, &empty_outcomes);
+    loop {
         let candidate: Vec<Event> = events
             .iter()
             .filter(|ev| is_in_clock_prefix(&base.vector_clock, &safe_clock, ev))
@@ -434,27 +520,17 @@ fn partition_safe_compaction_prefix(
             .unwrap_or(base.compacted_at_ms)
             .max(base.compacted_at_ms);
         let probe = replay(base.clone(), candidate.clone(), probe_horizon);
-        let next_clock = compute_contiguous_safe_clock(
-            &base.vector_clock,
-            base.history_sealed_before_ms,
-            &candidate,
-            &probe.outcomes,
-        );
+        let next_clock =
+            compute_contiguous_safe_clock(&base.vector_clock, &candidate, &probe.outcomes);
         if next_clock == safe_clock {
-            break probe.outcomes;
+            break;
         }
         safe_clock = next_clock;
-    };
-    let unresolved_ids = last_outcomes
-        .into_iter()
-        .filter(|(_, outcome)| reducer::is_unresolved_dependency(Some(outcome)))
-        .map(|(id, _)| id)
-        .collect();
-    let (compactable, uncompacted): (Vec<Event>, Vec<Event>) = events
+    }
+    let (compactable, held) = events
         .into_iter()
         .partition(|ev| is_in_clock_prefix(&base.vector_clock, &safe_clock, ev));
-    let uncompacted_ids = uncompacted.into_iter().map(|ev| ev.id).collect();
-    (safe_clock, compactable, uncompacted_ids, unresolved_ids)
+    (safe_clock, compactable, held)
 }
 
 fn is_in_clock_prefix(base: &VectorClock, safe: &VectorClock, ev: &Event) -> bool {
@@ -465,7 +541,6 @@ fn is_in_clock_prefix(base: &VectorClock, safe: &VectorClock, ev: &Event) -> boo
 
 fn compute_contiguous_safe_clock(
     base_clock: &VectorClock,
-    sealed_before_ms: i64,
     events: &[Event],
     outcomes: &BTreeMap<String, EventOutcome>,
 ) -> VectorClock {
@@ -481,9 +556,9 @@ fn compute_contiguous_safe_clock(
             if ev.origin_seq <= head {
                 continue;
             }
-            let unresolved =
-                sealed_before_ms == 0 && reducer::is_unresolved_dependency(outcomes.get(&ev.id));
-            if ev.origin_seq != head + 1 || matches!(ev.action, EventAction::Unknown) || unresolved
+            if ev.origin_seq != head + 1
+                || matches!(ev.action, EventAction::Unknown)
+                || reducer::is_unresolved_dependency(outcomes.get(&ev.id))
             {
                 break;
             }
