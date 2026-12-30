@@ -106,7 +106,9 @@ The extra edge has no upper time bound, because the other device can start a
 focus on B until it syncs. It leaves the rows that were on B before the task
 got that name: they belong to an older task with the same title. It also moves
 a running or paused timer, because the planner of the later rename never saw B
-and could not retarget it.
+and could not retarget it. What this edge moved then follows every later rename
+of the task, without a time bound and also while the timer runs: the device that
+used B did not know those renames either.
 
 A name is displaced only when it exists for its rename alone:
 

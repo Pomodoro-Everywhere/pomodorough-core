@@ -56,6 +56,9 @@ struct Stay {
     /// The end, or the last rename that moved it when that is later. A focus
     /// that ran through a rename was retargeted, so its start is too early.
     last: DateTime<Utc>,
+    /// It came from a displaced name. A device that knew only that name can use
+    /// it after the task's later renames, so their time bounds do not apply.
+    from_displaced: bool,
 }
 
 /// Start time of each reducer session, keyed by timer ID.
@@ -250,7 +253,7 @@ pub(crate) fn carry(
             move_along(&mut row.task_id, stay, edge);
         }
         if let (Some(timer), Some(stay)) = (timer_task.as_deref_mut(), &mut timer_stay) {
-            if timer_ended || edge.displaced.is_some() {
+            if timer_ended || edge.displaced.is_some() || stay.from_displaced {
                 move_along(&mut timer.task_id, stay, edge);
             }
         }
@@ -262,13 +265,14 @@ fn move_along(task_id: &mut Option<String>, stay: &mut Stay, edge: &RenameEdge) 
     if task_id.as_deref() == Some(edge.from.as_str()) && edge.covers(*stay) {
         *task_id = Some(edge.to.clone());
         stay.last = stay.last.max(edge.at);
+        stay.from_displaced |= edge.displaced.is_some();
     }
 }
 
 impl RenameEdge {
     fn covers(&self, stay: Stay) -> bool {
         match &self.displaced {
-            None => stay.start <= self.at,
+            None => stay.from_displaced || stay.start <= self.at,
             Some(bounds) => {
                 stay.last >= bounds.since && bounds.until.is_none_or(|until| stay.last < until)
             }
@@ -289,6 +293,7 @@ fn row_stay(row: &HistoryItem, starts: &SessionStarts) -> Result<Stay, CoreError
     Ok(Stay {
         start,
         last: end.unwrap_or(start),
+        from_displaced: false,
     })
 }
 
@@ -319,6 +324,7 @@ fn timer_stay(
         } else {
             DateTime::<Utc>::MAX_UTC
         },
+        from_displaced: false,
     })
 }
 
@@ -341,7 +347,11 @@ mod tests {
         let at = "2026-11-12T10:00:00Z";
         let mut task = Some("a".to_owned());
         let start = parse_time(at).unwrap();
-        let mut stay = Stay { start, last: start };
+        let mut stay = Stay {
+            start,
+            last: start,
+            from_displaced: false,
+        };
         move_along(&mut task, &mut stay, &edge("a", "b", at));
         assert_eq!(task.as_deref(), Some("b"));
         assert_eq!(format_time(&parse_time(at).unwrap()), at);

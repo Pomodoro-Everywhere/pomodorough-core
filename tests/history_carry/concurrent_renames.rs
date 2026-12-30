@@ -283,3 +283,44 @@ fn a_focus_that_a_merge_brought_to_the_displaced_name_stays_there() {
     assert_eq!(ended["canonicalTimer"]["taskId"], id("B"));
     assert_eq!(tasks_by_timer(&ended["history"])["live"], id("B"));
 }
+
+#[test]
+fn late_history_of_a_displaced_name_follows_later_renames() {
+    let mut operations = two_renames();
+    operations.extend(rename_plan("device-c", "C", "D", 25));
+    operations.extend(rename_plan("device-c", "D", "E", 27));
+    assert_eq!(titles(&operations), ["E"]);
+    let mut commands = finished("on-b", "B", 16, 18).to_vec();
+    commands.extend(finished("on-b-late", "B", 30, 35));
+    commands.extend(finished("on-c-late", "C", 40, 45));
+    let carried = carry(&reduce(commands), operations).unwrap();
+    let tasks = tasks_by_timer(&carried["history"]);
+    assert_eq!(tasks["on-b"], id("E"));
+    assert_eq!(tasks["on-b-late"], id("E"));
+    // Not from a displaced name, so the time bound of its rename applies.
+    assert_eq!(tasks["on-c-late"], id("C"));
+}
+
+#[test]
+fn a_running_focus_on_a_displaced_name_follows_later_renames() {
+    let mut operations = two_renames();
+    operations.extend(rename_plan("device-c", "C", "D", 25));
+    let start = |task| vec![assigned(command("device-a", 1, "live", "start", 100), task)];
+    let running = carry(&reduce(start("B")), operations.clone()).unwrap();
+    assert_eq!(running["canonicalTimer"]["status"], "running");
+    assert_eq!(running["canonicalTimer"]["taskId"], id("D"));
+    let on_c = carry(&reduce(start("C")), operations).unwrap();
+    assert_eq!(on_c["canonicalTimer"]["taskId"], id("C"));
+}
+
+#[test]
+fn a_displaced_name_that_the_task_gets_back_keeps_its_late_history() {
+    let mut operations = two_renames();
+    operations.extend(rename_plan("device-c", "C", "B", 25));
+    assert_eq!(titles(&operations), ["B"]);
+    let mut commands = finished("on-b-late", "B", 30, 35).to_vec();
+    commands.push(assigned(command("device-a", 9, "live", "start", 100), "B"));
+    let carried = carry(&reduce(commands), operations).unwrap();
+    assert_eq!(tasks_by_timer(&carried["history"])["on-b-late"], id("B"));
+    assert_eq!(carried["canonicalTimer"]["taskId"], id("B"));
+}
