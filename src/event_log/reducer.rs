@@ -5,6 +5,7 @@ use super::model::{
     SnapshotDuration, SnapshotPlan, SnapshotRename, SnapshotSelectedTask, SnapshotSession,
     SnapshotTask, VectorClock, VersionKey,
 };
+use super::timeline::{Boundaries, Replay};
 
 pub(crate) struct ReducedLog {
     pub(crate) state: EventLogSnapshot,
@@ -29,6 +30,7 @@ pub(super) fn apply_with_dependencies(
     let (vector_clock, _) = super::contiguous_clock(&state.vector_clock, &events);
     let events = ordered_events(events, pending);
     let mut max_at_ms = state.compacted_at_ms;
+    let mut state = Replay::new(state);
     let mut outcomes = BTreeMap::new();
 
     for (event, internal) in events {
@@ -53,9 +55,9 @@ pub(super) fn apply_with_dependencies(
     for (key, control) in controls {
         control.apply(&mut state, key);
     }
-    reconcile_late_overlapping_sessions(&mut state);
-    auto_complete_all(&mut state, now_ms);
-    resolve_all_task_edits(&mut state);
+    state.reconcile();
+    state.auto_complete(now_ms);
+    let mut state = resolve_all_task_edits(state);
     state.vector_clock = vector_clock.clone();
     ReducedLog {
         state,
@@ -66,7 +68,7 @@ pub(super) fn apply_with_dependencies(
 }
 
 fn restore_child_evidence(
-    state: &mut EventLogSnapshot,
+    state: &mut Replay,
     child: Option<SnapshotSession>,
     paused: Option<String>,
     version: VersionKey,
@@ -75,7 +77,7 @@ fn restore_child_evidence(
         restore_accepted_child(state, child);
     }
     if let Some(s) = paused
-        .and_then(|id| state.sessions.get_mut(&id))
+        .and_then(|id| state.session_mut(&id))
         .filter(|s| s.prior_starts.contains(&version))
     {
         s.prior_paused_starts.insert(version);
@@ -169,7 +171,7 @@ struct ChildInterval {
 }
 
 impl ChildInterval {
-    fn restore_if_accepted(self, state: &mut EventLogSnapshot) {
+    fn restore_if_accepted(self, state: &mut Replay) {
         if state
             .sessions
             .get(&self.timer_id)
@@ -200,8 +202,7 @@ impl ChildInterval {
         }
         // A valid historical start is recorded even when a newer start owns the timer.
         if let Some(session) = state
-            .sessions
-            .get_mut(&self.timer_id)
+            .session_mut(&self.timer_id)
             .filter(|s| s.prior_starts.contains(&self.start))
         {
             session.prior_controls.extend(self.controls);
@@ -221,7 +222,7 @@ enum RecoveredControl {
 }
 
 impl RecoveredControl {
-    fn apply(self, state: &mut EventLogSnapshot, key: VersionKey) {
+    fn apply(self, state: &mut Replay, key: VersionKey) {
         match self {
             Self::Retarget(id, task) => apply_timer_retarget(state, key, id, task),
             Self::Finish(id) => apply_timer_finish(state, key, id),
@@ -329,12 +330,11 @@ pub(super) fn recover_previous(
     child.prior_limits.retain(|(v, _)| v > key);
     child.prior_resumes.retain(|(v, _)| v > key);
     child.prior_stops.retain(|(v, _, _)| v > key);
-    let mut state = EventLogSnapshot::default();
-    state.sessions.insert(previous.timer_id.clone(), previous);
+    let mut state = Replay::new(EventLogSnapshot::default());
+    state.insert_session(previous);
     interval.restore_if_accepted(&mut state);
     state
-        .sessions
-        .remove(&child.timer_id)
+        .remove_session(&child.timer_id)
         .expect("restored session")
 }
 
@@ -373,26 +373,31 @@ fn remove_child_interval(session: &mut SnapshotSession, key: &VersionKey) -> Chi
     interval
 }
 
-fn restore_accepted_child(state: &mut EventLogSnapshot, child: SnapshotSession) {
+fn restore_accepted_child(state: &mut Replay, child: SnapshotSession) {
     if !state.sessions.get(&child.timer_id).is_some_and(|s| {
         s.started_version == child.started_version
             || s.prior_starts.contains(&child.started_version)
     }) {
         return;
     }
-    if let Some(started) = state.sessions.remove(&child.timer_id) {
-        let session = super::merge::join_session_pair(started, child);
-        state.sessions.insert(session.timer_id.clone(), session);
+    if let Some(started) = state.remove_session(&child.timer_id) {
+        state.insert_session(super::merge::join_session_pair(started, child));
     }
 }
 
-fn resolve_all_task_edits(state: &mut EventLogSnapshot) {
-    if state.sessions.values().any(|s| !s.task_edits.is_empty()) {
-        let boundaries = interruption_boundaries(state);
-        for session in state.sessions.values_mut() {
-            resolve_task_edits(session, &boundaries);
+fn resolve_all_task_edits(mut state: Replay) -> EventLogSnapshot {
+    let edited: Vec<String> = state
+        .sessions
+        .values()
+        .filter(|session| !session.task_edits.is_empty())
+        .map(|session| session.timer_id.clone())
+        .collect();
+    for id in edited {
+        if let Some((session, boundaries)) = state.session_and_boundaries(&id) {
+            resolve_task_edits(session, boundaries);
         }
     }
+    state.into_log()
 }
 
 pub(crate) fn is_unresolved_dependency(outcome: Option<&EventOutcome>) -> bool {
@@ -414,7 +419,7 @@ pub(crate) fn is_unresolved_dependency(outcome: Option<&EventOutcome>) -> bool {
     )
 }
 
-fn apply_single(state: &mut EventLogSnapshot, event: Event) -> (String, EventOutcome) {
+fn apply_single(state: &mut Replay, event: Event) -> (String, EventOutcome) {
     let event_id = event.id.clone();
     let version = VersionKey::from_event(&event);
     let outcome = match event.action {
@@ -459,19 +464,16 @@ fn apply_single(state: &mut EventLogSnapshot, event: Event) -> (String, EventOut
     (event_id, outcome)
 }
 
-fn apply_non_timer(
-    state: &mut EventLogSnapshot,
-    version: VersionKey,
-    action: EventAction,
-) -> EventOutcome {
-    match action {
-        EventAction::TaskStartFocus {
-            timer_id,
-            task_id,
-            title,
-            planned_duration_ms,
-            open_ended,
-        } => start_task_focus(
+fn apply_non_timer(state: &mut Replay, version: VersionKey, action: EventAction) -> EventOutcome {
+    if let EventAction::TaskStartFocus {
+        timer_id,
+        task_id,
+        title,
+        planned_duration_ms,
+        open_ended,
+    } = action
+    {
+        return start_task_focus(
             state,
             version,
             timer_id,
@@ -479,7 +481,10 @@ fn apply_non_timer(
             title,
             planned_duration_ms,
             open_ended,
-        ),
+        );
+    }
+    let state = state.log_mut();
+    match action {
         EventAction::TaskUpsert { task_id, title } => {
             apply_task_upsert(state, version, task_id, title)
         }
@@ -511,7 +516,7 @@ fn apply_non_timer(
 }
 
 fn start_task_focus(
-    state: &mut EventLogSnapshot,
+    state: &mut Replay,
     version: VersionKey,
     timer_id: String,
     task_id: String,
@@ -531,8 +536,8 @@ fn start_task_focus(
             after_timer_id: None,
         },
     );
-    let task = apply_task_upsert(state, version.clone(), task_id.clone(), title);
-    let selection = apply_pref_selected_task(state, version, Some(task_id));
+    let task = apply_task_upsert(state.log_mut(), version.clone(), task_id.clone(), title);
+    let selection = apply_pref_selected_task(state.log_mut(), version, Some(task_id));
     let applied = [&outcome, &task, &selection].map(|part| part.status == "applied");
     if applied.contains(&true) && applied.contains(&false) {
         return EventOutcome {
@@ -554,7 +559,7 @@ struct StartArgs {
 }
 
 fn completed_before_late_control(
-    state: &EventLogSnapshot,
+    boundaries: &Boundaries,
     session: &SnapshotSession,
     child: &VersionKey,
 ) -> bool {
@@ -580,12 +585,10 @@ fn completed_before_late_control(
     if parent.cancellations.contains(activation) {
         return false;
     }
-    let until = interruption_boundaries(state)
-        .into_iter()
-        .filter(|(v, id)| id != &parent.timer_id && v > activation && v < child)
-        .map(|(v, _)| v.at_ms)
-        .min()
-        .unwrap_or(child.at_ms);
+    let until = boundaries
+        .next_from_other(activation, &parent.timer_id)
+        .filter(|(v, _)| *v < child)
+        .map_or(child.at_ms, |(v, _)| v.at_ms);
     parent.last_activation_version = activation.clone();
     parent.last_version = activation.clone();
     parent.last_intent_type = None;
@@ -595,7 +598,7 @@ fn completed_before_late_control(
 }
 
 fn prior_parent_completed(
-    state: &EventLogSnapshot,
+    boundaries: &Boundaries,
     session: &SnapshotSession,
     child: &VersionKey,
 ) -> bool {
@@ -629,9 +632,24 @@ fn prior_parent_completed(
     };
     let end = activation.at_ms.saturating_add((limit - elapsed).max(0));
     end <= child.at_ms
-        && !interruption_boundaries(state)
-            .iter()
-            .any(|(key, id)| id != &session.timer_id && key > activation && key.at_ms < end)
+        && !boundaries
+            .next_from_other(activation, &session.timer_id)
+            .is_some_and(|(key, _)| key.at_ms < end)
+}
+
+fn parent_completed(state: &mut Replay, parent_id: &str, child: &VersionKey) -> bool {
+    let Some((session, boundaries)) = state.session_and_boundaries(parent_id) else {
+        return false;
+    };
+    if child < &session.started_version {
+        return prior_parent_completed(boundaries, session, child);
+    }
+    if &session.last_version > child {
+        return completed_before_late_control(boundaries, session, child);
+    }
+    session.status == "completed"
+        && session.ended_at_ms.is_some_and(|end| end <= child.at_ms)
+        && (!session.explicitly_finished() || &session.last_version < child)
 }
 
 fn remember_earlier_start(existing: &mut SnapshotSession, args: StartArgs) {
@@ -646,30 +664,17 @@ fn remember_earlier_start(existing: &mut SnapshotSession, args: StartArgs) {
     }
 }
 
-fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutcome {
+fn apply_timer_start(state: &mut Replay, args: StartArgs) -> EventOutcome {
     if args.after_timer_id.is_some() {
-        reconcile_late_overlapping_sessions(state);
+        state.reconcile();
     }
-    auto_complete_all(state, args.version.at_ms);
+    state.auto_complete(args.version.at_ms);
     if let Some(parent_id) = &args.after_timer_id {
-        let parent_done = state.sessions.get(parent_id).is_some_and(|session| {
-            if args.version < session.started_version {
-                return prior_parent_completed(state, session, &args.version);
-            }
-            if session.last_version > args.version {
-                return completed_before_late_control(state, session, &args.version);
-            }
-            session.status == "completed"
-                && session
-                    .ended_at_ms
-                    .is_some_and(|end| end <= args.version.at_ms)
-                && (!session.explicitly_finished() || session.last_version < args.version)
-        });
-        if !parent_done {
+        if !parent_completed(state, parent_id, &args.version) {
             return EventOutcome::ignored("source timer did not complete");
         }
     }
-    if let Some(existing) = state.sessions.get_mut(&args.timer_id) {
+    if let Some(existing) = state.session_mut(&args.timer_id) {
         if existing.started_version > args.version {
             remember_earlier_start(existing, args);
             return EventOutcome::ignored("stale timer start");
@@ -680,10 +685,10 @@ fn apply_timer_start(state: &mut EventLogSnapshot, args: StartArgs) -> EventOutc
     }
     supersede_active_before(state, &args.timer_id, &args.version);
     let mut session = new_started_session(&args);
-    if let Some(prior) = state.sessions.remove(&args.timer_id) {
+    if let Some(prior) = state.remove_session(&args.timer_id) {
         session = super::merge::join_session_pair(session, prior);
     }
-    state.sessions.insert(args.timer_id.clone(), session);
+    state.insert_session(session);
     maybe_promote_current(state, &args.timer_id, &args.version);
     EventOutcome::applied()
 }
@@ -765,14 +770,14 @@ fn later_control_outcome(
 }
 
 fn apply_timer_activation(
-    state: &mut EventLogSnapshot,
+    state: &mut Replay,
     version: VersionKey,
     timer_id: String,
     observed_elapsed_ms: i64,
     status: &str,
 ) -> EventOutcome {
-    auto_complete_all(state, version.at_ms);
-    let Some(existing) = state.sessions.get_mut(&timer_id) else {
+    state.auto_complete(version.at_ms);
+    let Some(existing) = state.session_mut(&timer_id) else {
         return EventOutcome::ignored("timer does not exist");
     };
     if version <= existing.started_version {
@@ -789,7 +794,7 @@ fn apply_timer_activation(
             return EventOutcome::ignored("timer already finished");
         }
         existing.resolve_finish();
-        reconcile_late_overlapping_sessions(state);
+        state.reconcile();
         return EventOutcome::applied();
     }
     if let Some(outcome) = later_control_outcome(existing, &version, "stale timer transition") {
@@ -797,7 +802,7 @@ fn apply_timer_activation(
     }
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
-    let target = state.sessions.get_mut(&timer_id).expect("checked");
+    let target = state.session_mut(&timer_id).expect("checked");
     target.status = status.to_owned();
     target.elapsed_at_anchor_ms = observed_elapsed_ms.clamp(0, target.elapsed_limit_ms());
     target.anchor_at_ms = version.at_ms;
@@ -821,13 +826,9 @@ fn activation_intent(status: &str) -> &'static str {
     }
 }
 
-fn apply_timer_finish(
-    state: &mut EventLogSnapshot,
-    version: VersionKey,
-    timer_id: String,
-) -> EventOutcome {
-    auto_complete_all(state, version.at_ms);
-    let Some(existing) = state.sessions.get_mut(&timer_id) else {
+fn apply_timer_finish(state: &mut Replay, version: VersionKey, timer_id: String) -> EventOutcome {
+    state.auto_complete(version.at_ms);
+    let Some(existing) = state.session_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
     };
     if version <= existing.started_version || version == existing.last_version {
@@ -852,16 +853,13 @@ fn apply_timer_finish(
         version < existing.last_version || version < effective_activation_version(existing);
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
-    finish_session(
-        state.sessions.get_mut(&timer_id).expect("checked"),
-        &version,
-    );
+    finish_session(state.session_mut(&timer_id).expect("checked"), &version);
     if state.current_timer_id.as_deref() == Some(&timer_id) {
-        state.current_timer_version = version.clone();
+        state.log_mut().current_timer_version = version.clone();
     }
     maybe_promote_current(state, &timer_id, &version);
     if invalidates_activation {
-        reconcile_late_overlapping_sessions(state);
+        state.reconcile();
     }
     EventOutcome::applied()
 }
@@ -880,13 +878,13 @@ fn finish_session(target: &mut SnapshotSession, version: &VersionKey) {
 }
 
 fn apply_timer_cancel(
-    state: &mut EventLogSnapshot,
+    state: &mut Replay,
     version: VersionKey,
     timer_id: String,
     observed_elapsed_ms: i64,
 ) -> EventOutcome {
-    auto_complete_all(state, version.at_ms);
-    let Some(existing) = state.sessions.get_mut(&timer_id) else {
+    state.auto_complete(version.at_ms);
+    let Some(existing) = state.session_mut(&timer_id) else {
         return EventOutcome::ignored("timer is not active");
     };
     if version <= existing.started_version {
@@ -902,7 +900,7 @@ fn apply_timer_cancel(
     if existing.explicitly_finished() {
         if version < existing.last_version {
             existing.resolve_finish();
-            reconcile_late_overlapping_sessions(state);
+            state.reconcile();
             return EventOutcome::applied();
         }
         return EventOutcome::ignored("timer already finished");
@@ -912,7 +910,7 @@ fn apply_timer_cancel(
     }
     restore_natural_completion_if_earlier(existing, version.at_ms);
     supersede_active_before(state, &timer_id, &version);
-    let target = state.sessions.get_mut(&timer_id).expect("checked");
+    let target = state.session_mut(&timer_id).expect("checked");
     let limit = target.elapsed_limit_ms();
     target.status = "cancelled".to_owned();
     target.superseded_by_timer_id = None;
@@ -928,43 +926,37 @@ fn apply_timer_cancel(
     EventOutcome::applied()
 }
 
-fn apply_timer_clear(
-    state: &mut EventLogSnapshot,
-    version: VersionKey,
-    timer_id: String,
-) -> EventOutcome {
-    auto_complete_all(state, version.at_ms);
-    let Some(target) = state.sessions.get_mut(&timer_id) else {
+fn apply_timer_clear(state: &mut Replay, version: VersionKey, timer_id: String) -> EventOutcome {
+    state.auto_complete(version.at_ms);
+    let Some(target) = state.session_mut(&timer_id) else {
         return EventOutcome::ignored("timer cannot be cleared");
     };
-    if state.current_timer_id.as_ref() == Some(&timer_id) && target.last_version < version {
-        state.current_timer_id = None;
-    }
+    let clears_current = target.last_version < version;
     target.cleared_at = target.cleared_at.take().max(Some(version));
+    if clears_current && state.current_timer_id.as_ref() == Some(&timer_id) {
+        state.log_mut().current_timer_id = None;
+    }
     EventOutcome::applied()
 }
 
 fn apply_timer_retarget(
-    state: &mut EventLogSnapshot,
+    state: &mut Replay,
     version: VersionKey,
     timer_id: String,
     task_id: Option<String>,
 ) -> EventOutcome {
-    reconcile_late_overlapping_sessions(state);
-    auto_complete_all(state, version.at_ms);
-    let boundaries = interruption_boundaries(state);
-    let Some(target) = state.sessions.get_mut(&timer_id) else {
+    state.reconcile();
+    state.auto_complete(version.at_ms);
+    let target = state.sessions.get(&timer_id);
+    let Some(target) = target.filter(|t| t.phase == "focus" && version >= t.started_version) else {
         return EventOutcome::ignored("timer is not the active focus timer");
     };
-    if target.phase != "focus" || version < target.started_version {
-        return EventOutcome::ignored("timer is not the active focus timer");
-    }
+    let baseline = (effective_task_version(target), target.task_id.clone());
+    let (target, boundaries) = state.session_and_boundaries(&timer_id).expect("checked");
     target.retain_legacy_anchor();
-    target
-        .task_edits
-        .insert((effective_task_version(target), target.task_id.clone()));
-    target.task_edits.insert((version.clone(), task_id.clone()));
-    if !active_at_edit(target, &version, &boundaries) {
+    let edit = (version.clone(), task_id.clone());
+    target.task_edits.extend([baseline, edit]);
+    if !active_at_edit(target, &version, boundaries) {
         return EventOutcome::ignored("timer is not the active focus timer");
     }
     let current_attr_ver = effective_task_version(target);
@@ -1205,14 +1197,14 @@ fn apply_pref_selected_task(
     EventOutcome::applied()
 }
 
-fn supersede_active_before(state: &mut EventLogSnapshot, incoming_id: &str, version: &VersionKey) {
+fn supersede_active_before(state: &mut Replay, incoming_id: &str, version: &VersionKey) {
     let Some(current_id) = state.current_timer_id.clone() else {
         return;
     };
     if current_id == incoming_id {
         return;
     }
-    let Some(current) = state.sessions.get_mut(&current_id) else {
+    let Some(current) = state.session_mut(&current_id) else {
         return;
     };
     restore_natural_completion_if_earlier(current, version.at_ms);
@@ -1241,13 +1233,14 @@ fn mark_superseded(session: &mut SnapshotSession, version: &VersionKey, replacem
     session.last_version = version.clone();
 }
 
-fn maybe_promote_current(state: &mut EventLogSnapshot, timer_id: &str, version: &VersionKey) {
+fn maybe_promote_current(state: &mut Replay, timer_id: &str, version: &VersionKey) {
     if *version <= state.current_cleared_version {
         return;
     }
     if *version >= state.current_timer_version {
-        state.current_timer_id = Some(timer_id.to_owned());
-        state.current_timer_version = version.clone();
+        let log = state.log_mut();
+        log.current_timer_id = Some(timer_id.to_owned());
+        log.current_timer_version = version.clone();
     }
 }
 
@@ -1304,32 +1297,29 @@ fn remember_prior_control(session: &mut SnapshotSession, key: VersionKey, finish
     }
 }
 
-fn interruption_boundaries(state: &EventLogSnapshot) -> Vec<(VersionKey, String)> {
-    let mut boundaries: Vec<(VersionKey, String)> = Vec::new();
-    for session in state.sessions.values() {
-        for start in session.prior_starts.union(&session.prior_controls) {
-            if !session.prior_starts.contains(start) {
-                let parent = session.prior_starts.range(..start).next_back();
-                if parent.is_none() || session.prior_finishes.range(..start).next_back() > parent {
-                    continue;
-                }
+pub(super) fn session_boundaries(session: &SnapshotSession) -> BTreeSet<VersionKey> {
+    let mut boundaries = BTreeSet::from([session.started_version.clone()]);
+    for start in session.prior_starts.union(&session.prior_controls) {
+        if !session.prior_starts.contains(start) {
+            let parent = session.prior_starts.range(..start).next_back();
+            if parent.is_none() || session.prior_finishes.range(..start).next_back() > parent {
+                continue;
             }
-            boundaries.push((start.clone(), session.timer_id.clone()));
         }
-        boundaries.push((session.started_version.clone(), session.timer_id.clone()));
-        for (version, _, _) in &session.observations {
-            if session.explicitly_finished() && version >= &session.last_version {
-                break;
-            }
-            boundaries.push((version.clone(), session.timer_id.clone()));
+        boundaries.insert(start.clone());
+    }
+    for (version, _, _) in &session.observations {
+        if session.explicitly_finished() && version >= &session.last_version {
+            break;
         }
-        let act = effective_activation_version(session);
-        if act > session.started_version {
-            boundaries.push((act, session.timer_id.clone()));
-        }
-        if session.terminal_event_id.is_some() && session.superseded_by_timer_id.is_none() {
-            boundaries.push((session.last_version.clone(), session.timer_id.clone()));
-        }
+        boundaries.insert(version.clone());
+    }
+    let act = effective_activation_version(session);
+    if act > session.started_version {
+        boundaries.insert(act);
+    }
+    if session.terminal_event_id.is_some() && session.superseded_by_timer_id.is_none() {
+        boundaries.insert(session.last_version.clone());
     }
     boundaries
 }
@@ -1367,7 +1357,7 @@ fn completed_before_edit(session: &SnapshotSession, key: &VersionKey) -> bool {
     key.at_ms.saturating_sub(anchor.at_ms) >= session.elapsed_limit_ms().saturating_sub(elapsed)
 }
 
-fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, String)]) {
+fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &Boundaries) {
     if session.task_edits.is_empty() {
         return;
     }
@@ -1381,11 +1371,7 @@ fn resolve_task_edits(session: &mut SnapshotSession, boundaries: &[(VersionKey, 
     }
 }
 
-fn active_at_edit(
-    session: &SnapshotSession,
-    key: &VersionKey,
-    boundaries: &[(VersionKey, String)],
-) -> bool {
+fn active_at_edit(session: &SnapshotSession, key: &VersionKey, boundaries: &Boundaries) -> bool {
     if session.phase != "focus"
         || key < &session.started_version
         || (session.ended_at_ms.is_some() && !before_terminal(session, key))
@@ -1394,69 +1380,60 @@ fn active_at_edit(
         return false;
     }
     boundaries
-        .iter()
-        .filter(|(v, _)| v < key)
-        .max_by_key(|(v, _)| v)
+        .latest_before(key)
         .is_some_and(|(v, id)| id == &session.timer_id && !session.cancellations.contains(v))
 }
 
-pub(super) fn reconcile_late_overlapping_sessions(state: &mut EventLogSnapshot) {
-    let boundaries = interruption_boundaries(state);
-    for session in state.sessions.values_mut() {
-        let act_ver = effective_activation_version(session);
-        let next = boundaries
-            .iter()
-            .filter(|(ver, id)| *id != session.timer_id && *ver > act_ver)
-            .min_by(|a, b| a.0.cmp(&b.0));
-        if session.status == "superseded" {
-            if let Some((version, id)) = next.filter(|_| session.displaced_legacy_pause()) {
-                supersede_session(session, version, id);
-                continue;
-            }
-            // Legacy snapshots have no activation evidence to reconstruct this interval.
-            if session.last_activation_version.is_empty() && session.observations.is_empty() {
-                continue;
-            }
-            restore_displaced(session);
-        }
-        if session.explicitly_finished() {
-            let end = next.map_or(session.last_version.at_ms, |(v, _)| {
-                v.at_ms.min(session.last_version.at_ms)
-            });
-            if !session.last_activation_version.is_empty() || !session.observations.is_empty() {
-                session.resolve_finish_at(end);
-            }
-            continue;
-        }
-        let Some((next_ver, next_id)) = next else {
-            continue;
-        };
-        restore_natural_completion_if_earlier(session, next_ver.at_ms);
-        if !session.is_active() {
-            continue;
-        }
-        auto_complete_session(session, next_ver.at_ms);
-        if session.is_active() {
-            supersede_session(session, next_ver, next_id);
-        }
-    }
-    for session in state.sessions.values_mut() {
-        reconcile_archived_sessions(session, &boundaries);
-        resolve_task_edits(session, &boundaries);
-    }
-    (state.current_timer_id, state.current_timer_version) =
-        super::merge::select_current_timer(&state.sessions, &state.current_cleared_version);
+pub(super) fn reconcile_session(session: &mut SnapshotSession, boundaries: &Boundaries) {
+    reconcile_interruption(session, boundaries);
+    reconcile_archived_sessions(session, boundaries);
+    resolve_task_edits(session, boundaries);
 }
 
-fn reconcile_archived_sessions(session: &mut SnapshotSession, boundaries: &[(VersionKey, String)]) {
+fn reconcile_interruption(session: &mut SnapshotSession, boundaries: &Boundaries) {
+    let activation = effective_activation_version(session);
+    let next = boundaries.next_from_other(&activation, &session.timer_id);
+    if session.status == "superseded" {
+        if let Some((version, id)) = next.filter(|_| session.displaced_legacy_pause()) {
+            supersede_session(session, version, id);
+            return;
+        }
+        // Legacy snapshots have no activation evidence to reconstruct this interval.
+        if session.last_activation_version.is_empty() && session.observations.is_empty() {
+            return;
+        }
+        restore_displaced(session);
+    }
+    if session.explicitly_finished() {
+        let end = next.map_or(session.last_version.at_ms, |(v, _)| {
+            v.at_ms.min(session.last_version.at_ms)
+        });
+        if !session.last_activation_version.is_empty() || !session.observations.is_empty() {
+            session.resolve_finish_at(end);
+        }
+        return;
+    }
+    let Some((next_ver, next_id)) = next else {
+        return;
+    };
+    restore_natural_completion_if_earlier(session, next_ver.at_ms);
+    if !session.is_active() {
+        return;
+    }
+    auto_complete_session(session, next_ver.at_ms);
+    if session.is_active() {
+        supersede_session(session, next_ver, next_id);
+    }
+}
+
+fn reconcile_archived_sessions(session: &mut SnapshotSession, boundaries: &Boundaries) {
     let mut end = &session.started_version;
     for prior in session.replaced_sessions.iter_mut().rev() {
         restore_archived_pause(prior, boundaries);
         let activation = effective_activation_version(prior);
         if let Some((key, id)) = boundaries
-            .iter()
-            .filter(|(key, id)| id != &prior.timer_id && key > &activation && key < end)
-            .min_by_key(|(key, _)| key)
+            .next_from_other(&activation, &prior.timer_id)
+            .filter(|(key, _)| *key < end)
         {
             restore_natural_completion_if_earlier(prior, key.at_ms);
             if prior.is_active() {
@@ -1472,14 +1449,14 @@ fn reconcile_archived_sessions(session: &mut SnapshotSession, boundaries: &[(Ver
 
 // A later finish may have hidden the only surviving v1 pause before it was
 // reassigned to a restart. Recover the displacement from its original event.
-fn restore_archived_pause(prior: &mut SnapshotSession, boundaries: &[(VersionKey, String)]) {
+fn restore_archived_pause(prior: &mut SnapshotSession, boundaries: &Boundaries) {
     if prior.status != "running" || !prior.observations.is_empty() {
         return;
     }
     let Some((version, elapsed)) = prior.legacy_pauses.last().cloned() else {
         return;
     };
-    if let Some((_, id)) = boundaries.iter().find(|(key, _)| key == &version) {
+    if let Some(id) = boundaries.first_owner(&version) {
         prior.last_intent_type = Some("pause".into());
         prior.last_activation_version = VersionKey::default();
         prior.elapsed_at_anchor_ms = elapsed;
@@ -1529,16 +1506,11 @@ pub(crate) fn effective_task_version(session: &SnapshotSession) -> VersionKey {
     }
 }
 
-pub(crate) fn auto_complete_all(state: &mut EventLogSnapshot, at_ms: i64) {
-    for session in state.sessions.values_mut() {
-        auto_complete_session(session, at_ms);
-    }
-}
-
-fn auto_complete_session(session: &mut SnapshotSession, at_ms: i64) {
+/// Returns whether the timer reached its limit by `at_ms`.
+pub(super) fn auto_complete_session(session: &mut SnapshotSession, at_ms: i64) -> bool {
     let limit = session.elapsed_limit_ms();
     if session.status != "running" || elapsed_at_ms(session, at_ms) < limit {
-        return;
+        return false;
     }
     let remaining = (limit - session.elapsed_at_anchor_ms).max(0);
     let completed_at = session.anchor_at_ms.saturating_add(remaining);
@@ -1548,6 +1520,7 @@ fn auto_complete_session(session: &mut SnapshotSession, at_ms: i64) {
     session.elapsed_at_anchor_ms = limit;
     session.anchor_at_ms = completed_at;
     session.ended_at_ms = Some(completed_at);
+    true
 }
 
 fn elapsed_at_ms(session: &SnapshotSession, at_ms: i64) -> i64 {

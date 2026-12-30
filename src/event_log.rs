@@ -8,6 +8,7 @@ mod merge;
 pub(crate) mod model;
 mod project;
 mod reducer;
+mod timeline;
 mod validate;
 
 pub(crate) fn dispatch_event_log_operation(
