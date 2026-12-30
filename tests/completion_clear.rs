@@ -51,6 +51,26 @@ fn skip_names_the_terminal_timer_to_clear() {
 }
 
 #[test]
+fn skip_into_the_break_keeps_the_finished_focus() {
+    let mut request = skip();
+    request["sourcePhase"] = json!("focus");
+    let shipped = dispatch(&request).unwrap();
+    request["canonicalTimer"] = timer("completed", "focus");
+    assert_eq!(dispatch(&request).unwrap(), shipped);
+    assert_eq!(plan(&request)["selection"]["phase"], "short_break");
+
+    for (status, phase) in [
+        ("cancelled", "focus"),
+        ("superseded", "focus"),
+        ("completed", "short_break"),
+    ] {
+        request["canonicalTimer"] = timer(status, phase);
+        let result = plan(&request);
+        assert_eq!(result["clearTimerId"], "timer-a", "{status} {phase}");
+    }
+}
+
+#[test]
 fn skip_without_a_terminal_timer_keeps_the_shipped_output() {
     let shipped = dispatch(&skip()).unwrap();
     assert!(!shipped.contains("clearTimerId"));
