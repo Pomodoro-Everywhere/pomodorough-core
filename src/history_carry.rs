@@ -287,9 +287,9 @@ pub(crate) fn carry(
 fn move_along(task_id: &mut Option<String>, stay: &mut Stay, edge: &RenameEdge) {
     if task_id.as_deref() == Some(edge.from.as_str()) && edge.covers(*stay) {
         *task_id = Some(edge.to.clone());
+        stay.from_displaced = edge.displaced.is_some() || edge.lifts_time_bound(*stay);
         stay.joined = Some(edge.at);
         stay.generation = edge.to_generation;
-        stay.from_displaced |= edge.displaced.is_some();
     }
 }
 

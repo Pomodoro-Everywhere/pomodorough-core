@@ -12,7 +12,7 @@
 //! This needs the complete task operation log. A pending queue does not hold
 //! the operations of other devices.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::CoreError;
 use crate::sync_projection::{TaskOperation, operation_clock_key, renamed_task_id};
@@ -38,7 +38,7 @@ struct Name<'a> {
     /// `occurredAt` of the rename that gave this title.
     since: &'a str,
     /// The devices whose renames led here.
-    device_ids: Vec<&'a str>,
+    device_ids: BTreeSet<&'a str>,
     /// Those renames added the title, and it holds no other task.
     added: bool,
 }
@@ -149,7 +149,7 @@ impl<'a> Names<'a> {
             if earlier.task_id == from {
                 to.clone_into(&mut earlier.task_id);
                 earlier.since = &operation.clock.occurred_at;
-                earlier.device_ids.push(&operation.clock.device_id);
+                earlier.device_ids.insert(&operation.clock.device_id);
                 earlier.added &= added;
             }
         }
@@ -160,9 +160,7 @@ impl<'a> Names<'a> {
     /// The live title that only other devices' renames gave this task.
     fn earlier_name(&self, operation: &TaskOperation) -> Option<Name<'a>> {
         let name = self.renamed.get(&operation.task_id)?;
-        let concurrent = !name
-            .device_ids
-            .contains(&operation.clock.device_id.as_str());
+        let concurrent = !name.device_ids.contains(operation.clock.device_id.as_str());
         (name.added && concurrent && self.live.contains_key(&name.task_id)).then(|| name.clone())
     }
 }
@@ -171,7 +169,7 @@ fn name<'a>(to: &str, operation: &'a TaskOperation, added: bool) -> Name<'a> {
     Name {
         task_id: to.to_owned(),
         since: &operation.clock.occurred_at,
-        device_ids: vec![&operation.clock.device_id],
+        device_ids: BTreeSet::from([operation.clock.device_id.as_str()]),
         added,
     }
 }

@@ -371,6 +371,23 @@ fn late_displaced_history_stops_at_a_delete() {
     }
 }
 
+/// The clock of the device that renames `D -> E` is behind, so the rename is
+/// later in reducer order but its time is before the focus.
+#[test]
+fn displaced_history_that_crossed_a_delete_keeps_the_usual_time_bound() {
+    let mut operations = reused_after_delete("C");
+    for mut operation in rename_plan("device-d", "D", "E", 50) {
+        operation["occurredAt"] = json!(at(34));
+        operations.push(operation);
+    }
+    let mut commands = finished("on-b", "B", 35, 36).to_vec();
+    commands.extend(finished("on-c", "C", 37, 38));
+    let carried = carry(&reduce(commands), operations).unwrap();
+    for (timer, task) in tasks_by_timer(&carried["history"]) {
+        assert_eq!(task, id("D"), "{timer}");
+    }
+}
+
 #[test]
 fn a_delete_does_not_split_the_history_of_a_displaced_task() {
     let mut commands = finished("on-a", "A", 2, 5).to_vec();
