@@ -15,6 +15,19 @@ pub(crate) fn is_sealed(snapshot: &EventLogSnapshot) -> bool {
     snapshot_version_for(snapshot) == SNAPSHOT_VERSION_SEGMENTS
 }
 
+/// The greatest `compactedUpToSeq` that a sealed join of these snapshots may report.
+///
+/// Only a sealed snapshot keeps it below every event that it leaves out. The join has not seen
+/// what an unsealed side left out, so it must not repeat that side's value.
+pub(crate) fn sealed_up_to_seq(left: &EventLogSnapshot, right: &EventLogSnapshot) -> i64 {
+    [left, right]
+        .into_iter()
+        .filter(|snapshot| is_sealed(snapshot))
+        .map(|snapshot| snapshot.compacted_up_to_seq)
+        .max()
+        .unwrap_or(0)
+}
+
 /// Joins two snapshots when at least one has sealed history.
 ///
 /// A sealed session no longer carries the evidence a CRDT join needs. The join is therefore
@@ -28,7 +41,11 @@ pub(crate) fn merge_sealed_snapshots(
         Ordering::Less => (right, left),
         Ordering::Equal | Ordering::Greater => (left, right),
     };
-    newer.compacted_up_to_seq = newer.compacted_up_to_seq.max(older.compacted_up_to_seq);
+    newer.compacted_up_to_seq = if is_sealed(&newer) {
+        sealed_up_to_seq(&newer, &older)
+    } else {
+        newer.compacted_up_to_seq.max(older.compacted_up_to_seq)
+    };
     newer.compacted_at_ms = newer.compacted_at_ms.max(older.compacted_at_ms);
     for (id, event) in &mut newer.dependent_events {
         if let Some(other) = older.dependent_events.get(id) {

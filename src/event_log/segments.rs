@@ -354,7 +354,7 @@ fn project_archived_history(
     snapshot: Option<&EventLogSnapshot>,
     renames: &BTreeMap<String, SnapshotRename>,
 ) -> Result<Vec<HistoryItem>, CoreError> {
-    let mut seen = BTreeSet::new();
+    let mut present = snapshot.map_or_else(BTreeSet::new, archive::retained_timer_ids);
     let mut ordered = Vec::new();
     for (segment, seg_ref) in segments.iter().zip(refs) {
         if snapshot.is_some_and(|s| s.history_segments.get(&seg_ref.segment_id) != Some(seg_ref)) {
@@ -362,18 +362,10 @@ fn project_archived_history(
                 "history segment is not referenced by the snapshot".into(),
             ));
         }
-        for session in &segment.sessions {
-            // One log seals a timer once. Two rows come from different checkpoints, and picking
-            // one of them would guess at a history that neither checkpoint holds.
-            if !seen.insert(&session.timer_id)
-                || snapshot.is_some_and(|s| s.sessions.contains_key(&session.timer_id))
-            {
-                return Err(CoreError::InvalidInput(
-                    "timer is archived more than once or still retained".into(),
-                ));
-            }
-            ordered.push(session);
-        }
+        // Two copies of a timer come from different checkpoints, and picking one of them would
+        // guess at a history that neither checkpoint holds.
+        archive::claim_archived_timers(&mut present, &segment.evidence)?;
+        ordered.extend(&segment.sessions);
     }
     ordered.sort_by(|left, right| {
         left.ended_at_ms

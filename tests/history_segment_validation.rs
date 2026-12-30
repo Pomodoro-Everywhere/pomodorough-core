@@ -211,11 +211,28 @@ fn malformed_timer_keys_are_refused() {
 
 #[test]
 fn a_timer_cannot_be_both_sealed_and_retained() {
-    let (mut snapshot, segment) = sealed("timer-old");
-    snapshot["sessions"]["timer-old"] = segment["evidence"]["sessions"]["timer-old"].clone();
-    assert_refused(
-        &snapshot,
-        &json!([segment]),
-        "timer is archived more than once or still retained",
-    );
+    const REFUSED: &str = "timer is archived more than once or still retained";
+    let (snapshot, segment) = sealed("timer-old");
+    let segments = json!([segment]);
+    let project = |snapshot: &Value| {
+        let input = json!({ "snapshot": snapshot, "segments": segments });
+        call("eventLog.projectSegments.v1", &input)
+    };
+    project(&snapshot).expect("the untouched pair projects");
+
+    let session = &segment["evidence"]["sessions"]["timer-old"];
+    let late_pause = json!({
+        "id": "event-late", "deviceId": "device-a", "originSeq": 2, "atMs": 31_000,
+        "action": { "type": "timer.pause", "timerId": "timer-old", "observedElapsedMs": 30_000 }
+    });
+    for (field, key, retained) in [
+        ("sessions", "timer-old", session),
+        ("dependentEvents", "event-late", &late_pause),
+    ] {
+        let mut both = snapshot.clone();
+        both[field][key] = retained.clone();
+        assert_refused(&both, &segments, REFUSED);
+        let error = project(&both).expect_err(field);
+        assert!(error.contains(REFUSED), "{field}: {error}");
+    }
 }

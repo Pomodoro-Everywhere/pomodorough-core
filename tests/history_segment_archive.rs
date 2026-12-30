@@ -414,6 +414,63 @@ fn a_waiting_event_is_not_reported_as_applied() {
     assert_eq!(resolved["snapshot"]["compactedUpToSeq"], 5);
 }
 
+/// An unsealed checkpoint whose cursor passed an event that it still holds back.
+fn unsealed_past_a_held_event() -> Peer {
+    let mut peer = Peer::default();
+    peer.receive(sealed_parent_events());
+    // device-b's first event is missing, so its second one has to wait.
+    let mut after_gap = event('b', 2, NOW_MS - 1_000, start("timer-b"));
+    after_gap["seq"] = json!(4);
+    peer.receive(vec![after_gap]);
+    let mut input = peer.compact_input(NOW_MS, None);
+    input["compactedUpToSeq"] = json!(5);
+    let output = call("eventLog.compact.v1", &input).unwrap();
+    assert_eq!(output["uncompactedEventIds"], json!(["event-b-002"]));
+    assert_eq!(output["snapshot"]["compactedUpToSeq"], 5);
+    peer.adopt(&output);
+    peer
+}
+
+#[test]
+fn the_first_seal_lowers_a_cursor_that_passed_a_held_event() {
+    let peer = unsealed_past_a_held_event();
+    let mut input = peer.compact_input(NOW_MS, Some(CUTOFF_MS));
+    for requested in [0, 5] {
+        input["compactedUpToSeq"] = json!(requested);
+        for segments in [Value::Null, json!([])] {
+            input["segments"] = segments;
+            let sealed = call("eventLog.compact.v1", &input).unwrap();
+            assert_eq!(sealed["snapshot"]["version"], 3);
+            assert_eq!(sealed["uncompactedEventIds"], json!(["event-b-002"]));
+            assert_eq!(sealed["snapshot"]["compactedUpToSeq"], 3);
+        }
+    }
+}
+
+#[test]
+fn a_sealed_merge_ignores_the_cursor_of_an_unsealed_side() {
+    let unsealed = unsealed_past_a_held_event();
+    let mut sealed = Peer::sealed(sealed_parent_events());
+    sealed.snapshot["compactedUpToSeq"] = json!(3);
+    for (left, right) in [(&sealed, &unsealed), (&unsealed, &sealed)] {
+        for with_segments in [false, true] {
+            let merged = merge(left, right, with_segments).expect("equal clocks merge");
+            assert_eq!(merged.snapshot["version"], 3);
+            assert_eq!(merged.snapshot["compactedUpToSeq"], 3);
+        }
+    }
+
+    // A sealed side never passes an event it holds, so an unsealed result may repeat its cursor.
+    let mut newer = sealed_parent_events();
+    newer.push(event('c', 1, NOW_MS - 1_000, start("timer-c")));
+    let newer = Peer::unsealed(newer);
+    for (left, right) in [(&sealed, &newer), (&newer, &sealed)] {
+        let merged = merge(left, right, false).expect("one side saw every event");
+        assert_eq!(merged.snapshot["version"], 2);
+        assert_eq!(merged.snapshot["compactedUpToSeq"], 3);
+    }
+}
+
 #[test]
 fn a_rename_that_waits_for_a_gap_also_renames_sealed_rows() {
     let identity =

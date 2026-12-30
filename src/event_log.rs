@@ -351,7 +351,8 @@ fn compact_prefix(
     };
     reduced.state.version = model::snapshot_version_for(&reduced.state);
     if merge::is_sealed(&reduced.state) {
-        reduced.state.compacted_up_to_seq = covered_up_to_seq(base, up_to, &held);
+        let requested = reduced.state.compacted_up_to_seq;
+        reduced.state.compacted_up_to_seq = covered_up_to_seq(requested, &held);
     }
     Ok(CompactOutput {
         snapshot: reduced.state,
@@ -361,12 +362,15 @@ fn compact_prefix(
 }
 
 /// The highest requested server `seq` below every event the checkpoint does not include.
-fn covered_up_to_seq(base: &EventLogSnapshot, up_to: i64, held: &[Event]) -> i64 {
+///
+/// The first sealing can lower it, because an unsealed checkpoint may report a `seq` past an event
+/// that it holds back. A sealed checkpoint never does, so later sealings only raise it.
+fn covered_up_to_seq(requested: i64, held: &[Event]) -> i64 {
     held.iter()
         .filter_map(|event| event.seq)
         .map(|seq| seq - 1)
-        .fold(up_to, i64::min)
-        .max(base.compacted_up_to_seq)
+        .fold(requested, i64::min)
+        .max(0)
 }
 
 fn split_dependent_events(
@@ -452,6 +456,7 @@ fn merge_with_segments(
     let floor_ms = left
         .history_sealed_before_ms
         .max(right.history_sealed_before_ms);
+    let sealed_up_to_seq = merge::sealed_up_to_seq(&left, &right);
     let left = archive::hydrate(left, pool)?;
     let right = archive::hydrate(right, pool)?;
     validate_dependent_events(&left, &right)?;
@@ -462,6 +467,9 @@ fn merge_with_segments(
         restored: Some(pool),
     };
     let emitted_segments = sealing::seal_closed_sessions(&mut snapshot, &request, &[])?;
+    if merge::is_sealed(&snapshot) {
+        snapshot.compacted_up_to_seq = sealed_up_to_seq;
+    }
     let output = CompactOutput {
         snapshot,
         uncompacted_event_ids: Vec::new(),

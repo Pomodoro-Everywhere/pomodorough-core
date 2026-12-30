@@ -66,11 +66,7 @@ pub(super) fn hydrate(
     }
     let refs = std::mem::take(&mut snapshot.history_segments);
     let keys = std::mem::take(&mut snapshot.archived_timer_keys);
-    let mut present = timer_ids(
-        &snapshot.sessions,
-        &snapshot.dependent_events,
-        &snapshot.recovered_children,
-    );
+    let mut present = retained_timer_ids(&snapshot);
     for (id, seg_ref) in &refs {
         let (found, segment) = pool
             .segments
@@ -79,19 +75,37 @@ pub(super) fn hydrate(
         if found != seg_ref || keys.get(id) != Some(&timer_keys(&segment.evidence)) {
             return Err(invalid("history segment does not match its reference"));
         }
-        for timer_id in evidence_timer_ids(&segment.evidence) {
-            if !present.insert(timer_id) {
-                return Err(invalid(
-                    "timer is archived more than once or still retained",
-                ));
-            }
-        }
+        claim_archived_timers(&mut present, &segment.evidence)?;
         restore_evidence(&mut snapshot, &segment.evidence)?;
     }
     snapshot.history_sealed_before_ms = 0;
     snapshot.version = SNAPSHOT_VERSION;
     validate::validate_snapshot(&snapshot)?;
     Ok(snapshot)
+}
+
+/// Every timer that the snapshot itself still holds a fact about.
+pub(super) fn retained_timer_ids(snapshot: &EventLogSnapshot) -> BTreeSet<String> {
+    timer_ids(
+        &snapshot.sessions,
+        &snapshot.dependent_events,
+        &snapshot.recovered_children,
+    )
+}
+
+/// Adds a segment's timers to `present`. One log keeps a timer in exactly one place.
+pub(super) fn claim_archived_timers(
+    present: &mut BTreeSet<String>,
+    evidence: &SegmentEvidence,
+) -> Result<(), CoreError> {
+    for timer_id in evidence_timer_ids(evidence) {
+        if !present.insert(timer_id) {
+            return Err(invalid(
+                "timer is archived more than once or still retained",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn restore_evidence(

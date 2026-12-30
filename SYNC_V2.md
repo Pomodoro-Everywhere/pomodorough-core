@@ -156,7 +156,7 @@ Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed sessions tha
 
 **Late events**
 
-- An event can reach sealed history when it starts a timer before the cutoff, or when it names a sealed timer. Without `segments`, `eventLog.reduce.v1` reports it with the reason `requires archived history`, lists it in `historyRequiredEventIds` and omits the fingerprint. `eventLog.compact.v1` leaves it uncompacted. Neither operation advances its device clock. A sealed checkpoint also keeps `compactedUpToSeq` below the `seq` of every event that it leaves uncompacted.
+- An event can reach sealed history when it starts a timer before the cutoff, or when it names a sealed timer. Without `segments`, `eventLog.reduce.v1` reports it with the reason `requires archived history`, lists it in `historyRequiredEventIds` and omits the fingerprint. `eventLog.compact.v1` leaves it uncompacted. Neither operation advances its device clock. A sealed checkpoint also keeps `compactedUpToSeq` below the `seq` of every event that it leaves uncompacted. The first sealing can therefore lower it.
 - To resolve it, call again with `segments` set to exactly the segments that `historySegments` references. Core restores the sealed sessions, applies the event as in an unsealed log and seals the result again. Unchanged segments keep their IDs. Only new segments are in `emittedSegments`. After a successful write, segments that the new snapshot does not reference can be deleted.
 - A missing, extra, duplicate or changed segment is an error, as is a timer that is both sealed and retained.
 - A timer hash can match an unrelated timer. The event then waits for segments that it did not need. The result is still correct.
@@ -165,11 +165,12 @@ Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed sessions tha
 **Merging**
 
 - With `segments`, `eventLog.mergeSnapshots.v1` restores both sides, performs the normal join and seals the result at the later cutoff. Supply every segment that either side references.
-- Without `segments`, it cannot join sealed sessions. The snapshot whose `vectorClock` covers the other's clock wins whole. Only the greater `compactedUpToSeq`, `compactedAtMs`, and `seq` of shared dependent events carry over from the other side. For equal clocks, the higher `historySealedBeforeMs` wins, then the greater segment IDs, then the greater serialized bytes. If neither clock covers the other, the call fails with `cannot merge sealed history with concurrent events`.
+- Without `segments`, it cannot join sealed sessions. The snapshot whose `vectorClock` covers the other's clock wins whole. Only the greater `compactedAtMs` and `seq` of shared dependent events carry over from the other side, and `compactedUpToSeq` as described below. For equal clocks, the higher `historySealedBeforeMs` wins, then the greater segment IDs, then the greater serialized bytes. If neither clock covers the other, the call fails with `cannot merge sealed history with concurrent events`.
+- A sealed result reports the greatest `compactedUpToSeq` of the sealed sides only. An unsealed snapshot can report a `seq` past an event that it holds back, and the join cannot see that event. The value can therefore be lower than an unsealed side's value, and it can depend on the order in which three or more snapshots are joined. It is always safe to acknowledge.
 
 **Reading history**
 
-- `eventLog.projectSegments.v1` applies current task renames to sealed rows. Pass the same `snapshot` and `events` as to `eventLog.reduce.v1`; without `events`, a rename that is not compacted yet changes only the recent rows. It reports only the segments that it receives, so pass every referenced segment or `expectedRefs` to get the full history. It rejects segments that archive one timer twice, because two rows would need a guess between them.
+- `eventLog.projectSegments.v1` applies current task renames to sealed rows. Pass the same `snapshot` and `events` as to `eventLog.reduce.v1`; without `events`, a rename that is not compacted yet changes only the recent rows. It reports only the segments that it receives, so pass every referenced segment or `expectedRefs` to get the full history. It rejects a timer that two segments archive, or that a segment archives and the snapshot retains, because two copies would need a guess between them.
 - The fingerprint of a sealed snapshot has the prefix `<coreVersion>-sealed-<historySealedBeforeMs>-<layout16>:`, where `<layout16>` hashes the sorted `(segmentId, sha256)` entries. Compare digests only when the complete prefix matches.
 
 **Limits**
