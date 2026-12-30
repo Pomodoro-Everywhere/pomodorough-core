@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use super::model::{
-    EventLogSnapshot, PlanPeerDeltaInput, PlanPeerDeltaOutput, SNAPSHOT_VERSION,
-    SnapshotSelectedTask, SnapshotSession, VectorClock, VersionKey,
+    EventLogSnapshot, PlanPeerDeltaInput, PlanPeerDeltaOutput, SnapshotSelectedTask,
+    SnapshotSession, VectorClock, VersionKey, snapshot_version_for,
 };
 use super::reducer::{effective_activation_version, effective_task_version, resolve_rename_target};
 use super::timeline::Replay;
@@ -28,8 +28,15 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
     for sessions in [&mut a, &mut b] {
         recovered = merge_sessions(recovered, separate_children(sessions, &dependent_events));
     }
-    let mut merged = Replay::new(EventLogSnapshot {
-        version: SNAPSHOT_VERSION,
+    let mut history_segments = left.history_segments;
+    for (id, seg_ref) in right.history_segments {
+        history_segments.entry(id).or_insert(seg_ref);
+    }
+    let history_sealed_before_ms = left
+        .history_sealed_before_ms
+        .max(right.history_sealed_before_ms);
+    let mut snapshot = EventLogSnapshot {
+        version: 2,
         compacted_up_to_seq: left.compacted_up_to_seq.max(right.compacted_up_to_seq),
         compacted_at_ms: left.compacted_at_ms.max(right.compacted_at_ms),
         vector_clock,
@@ -46,7 +53,11 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         sessions: merge_sessions(a, b),
         recovered_children: recovered,
         dependent_events,
-    });
+        history_sealed_before_ms,
+        history_segments,
+    };
+    snapshot.version = snapshot_version_for(&snapshot);
+    let mut merged = Replay::new(snapshot);
     merged.reconcile();
     merged.into_log()
 }

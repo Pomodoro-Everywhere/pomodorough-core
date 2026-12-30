@@ -7,7 +7,7 @@ use crate::sync_projection::{DURATION_PHASES, is_canonical_task_identity, is_val
 
 use super::model::{
     Event, EventAction, EventLogSnapshot, MAX_OPEN_ENDED_MS, MAX_PLAN_MS, MAX_SAFE_INTEGER,
-    MIN_PLAN_MS, SNAPSHOT_VERSION, SnapshotSession,
+    MIN_PLAN_MS, SNAPSHOT_VERSION, SNAPSHOT_VERSION_SEGMENTS, SnapshotSession,
 };
 
 const MIN_ID_LEN: usize = 1;
@@ -21,7 +21,10 @@ pub(crate) fn validate_timestamp_ms(ms: i64, field: &str) -> Result<(), CoreErro
 }
 
 pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreError> {
-    if !matches!(snapshot.version, 1 | SNAPSHOT_VERSION) {
+    if !matches!(
+        snapshot.version,
+        1 | SNAPSHOT_VERSION | SNAPSHOT_VERSION_SEGMENTS
+    ) {
         return Err(CoreError::InvalidInput(
             "unsupported event log snapshot version".into(),
         ));
@@ -63,6 +66,7 @@ pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreE
         validate_snapshot_sessions([(&session.timer_id, session)])?;
     }
     validate_snapshot_durations(snapshot)?;
+    super::segments::validate_history_segments(snapshot)?;
     validate_snapshot_sessions(&snapshot.sessions)
 }
 
@@ -499,14 +503,14 @@ fn validate_elapsed(elapsed_ms: i64) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn validate_id(value: &str, field: &str) -> Result<(), CoreError> {
+pub(crate) fn validate_id(value: &str, field: &str) -> Result<(), CoreError> {
     if !(MIN_ID_LEN..=MAX_ID_LEN).contains(&value.len()) || value.trim() != value {
         return Err(CoreError::InvalidInput(format!("invalid {field}")));
     }
     Ok(())
 }
 
-fn validate_optional_id(value: Option<&str>, field: &str) -> Result<(), CoreError> {
+pub(crate) fn validate_optional_id(value: Option<&str>, field: &str) -> Result<(), CoreError> {
     match value {
         Some(id) => validate_id(id, field),
         None => Ok(()),

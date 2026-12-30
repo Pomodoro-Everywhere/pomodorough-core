@@ -14,6 +14,7 @@ mod completion_state;
 mod confirmed_compaction;
 mod durable_intent_admission;
 mod history_carry;
+mod history_segments;
 mod legacy_dependency_checker;
 mod public_terminal_pair;
 mod pwa_natural_checker;

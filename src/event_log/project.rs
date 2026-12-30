@@ -34,10 +34,18 @@ pub(crate) fn project_reduced(reduced: ReducedLog) -> Result<ReduceOutput, CoreE
         .filter(|id| active_task_ids.contains(id))
         .map(str::to_owned);
 
+    let mut history_segments: Vec<_> = state.history_segments.values().cloned().collect();
+    history_segments.sort_by(|left, right| {
+        left.month
+            .cmp(&right.month)
+            .then_with(|| left.segment_id.cmp(&right.segment_id))
+    });
+
     Ok(ReduceOutput {
         fingerprint: None,
         canonical_timer,
         history,
+        history_segments,
         tasks,
         task_completions,
         task_plans,
@@ -241,7 +249,7 @@ fn project_plans(
     by_task.into_values().map(|(_, item)| item).collect()
 }
 
-fn format_ms(ms: i64) -> Result<String, CoreError> {
+pub(crate) fn format_ms(ms: i64) -> Result<String, CoreError> {
     let timestamp = DateTime::<Utc>::from_timestamp_millis(ms)
         .ok_or_else(|| CoreError::InvalidTimestamp(ms.to_string()))?;
     Ok(timestamp.to_rfc3339_opts(SecondsFormat::Millis, true))

@@ -142,3 +142,13 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
   version 2, protecting elapsed-time observations from being silently discarded.
 - `eventLog.mergeSnapshots.v1`: `{ left, right } -> { snapshot }`
 - `eventLog.planPeerDelta.v1`: `{ localClock, localCompactedClock, remoteClock, remoteCompactedClock } -> { sendSnapshot, sendAfter, requestSnapshot }`
+- `eventLog.projectSegments.v1`: `{ segments, expectedRefs?, snapshot? } -> { history, verifiedRefs }` verifies each immutable history segment against its SHA-256 reference and projects archived sessions into `HistoryItem` rows with current task renames resolved.
+
+## 7. Bounded Snapshots & Immutable History Segments
+
+Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed terminal sessions (and closed parent/child dependent-break components) ending strictly before that cutoff out of `snapshot.sessions` and `snapshot.dependentEvents` into content-addressed UTC-month `emittedSegments` (chunked at 2,000 sessions per segment, `segmentId = "{YYYY-MM}:{sha256[..16]}"`).
+
+- `snapshot.historySegments` stores only the small manifest references (`version: 3` when sealing is used; `version: 2` unchanged otherwise). `eventLog.reduce.v1` emits `historySegments` alongside recent `history` and covers them in `fingerprint`.
+- Late offline control events (`pause`, `resume`, `finish`, `cancel`, `clear`, `retarget`) targeting an already-sealed timer are ignored (`unknown_timer`).
+- Late offline new sessions (`timer.start`) dated in an already-sealed month still apply into `snapshot.sessions` and seal into a new immutable addendum segment on the next compaction.
+- Task renames continue to apply dynamically when projecting archived segments via `eventLog.projectSegments.v1`.
