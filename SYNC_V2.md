@@ -72,6 +72,10 @@ Set `includeFingerprint: true` on `eventLog.reduce.v1` to compare confirmed
 projections. Compare only matching Core versions, epochs and complete frontiers.
 The version-prefixed SHA-256 covers the projection at the latest event time,
 excluding delivery outcomes. Keep pending events separate during comparison.
+A log with an `originSeq` gap gets no fingerprint from `eventLog.reduce.v1`. When a
+final page does carry one, a gap in the client's confirmed events means that an
+event was lost locally. `applySyncResponse.v1` reports it as a mismatch, so the
+client heals.
 
 ## 3. Server Delta Protocol (`POST /api/v2/sync`)
 

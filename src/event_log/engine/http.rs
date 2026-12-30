@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use crate::{CoreError, check_input_len};
 
 use super::super::model::{Event, EventLogSnapshot};
-use super::super::{contiguous_clock, merge_snapshots_checked, projection_fingerprint, validate};
+use super::super::{merge_snapshots_checked, projection_fingerprint, validate};
 use super::model::{
     ApplySyncOutcome, ApplySyncResponseInput, ApplySyncResponseOutput, BuildSyncRequestInput,
     BuildSyncRequestOutput, DEFAULT_PULL_LIMIT, DismissRejectedInput, DismissRejectedOutput,
@@ -462,10 +462,7 @@ fn check_fingerprint(
     }
     let base = state.snapshot.clone().unwrap_or_default();
     let confirmed: Vec<Event> = state.synced_events.values().cloned().collect();
-    let (_, complete) = contiguous_clock(&base.vector_clock, &confirmed);
-    if !complete {
-        return Ok(None);
-    }
+    // The server only fingerprints a log without gaps, so a gap here means a lost event.
     let actual = projection_fingerprint(&base, &confirmed)?;
     let same_version =
         expected.split_once(':').map(|(v, _)| v) == actual.split_once(':').map(|(v, _)| v);

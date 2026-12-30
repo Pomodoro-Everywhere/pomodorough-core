@@ -949,6 +949,66 @@ fn divergence_detection_flags_mismatch_and_batch_validation_reports_codes() {
     assert!(out["outcome"]["fingerprintMismatch"].is_object());
 }
 
+/// Applies one page to a client that already confirmed `held`, then returns the reported mismatch.
+fn mismatch_when_holding(held: &[&Value], fingerprint: &Value, has_more: bool) -> Value {
+    let mut state = empty_state("dev-a");
+    state["lastSeq"] = json!(3);
+    for event in held {
+        state["syncedEvents"][event["id"].as_str().unwrap()] = (*event).clone();
+    }
+    let response = json!({
+        "serverTimeMs": 1_766_728_800_000_i64,
+        "logEpoch": 1,
+        "reset": false,
+        "headSeq": 3,
+        "baseSeq": 0,
+        "hasMore": has_more,
+        "originHead": 0,
+        "snapshot": null,
+        "acks": [],
+        "events": [],
+        "fingerprint": fingerprint
+    });
+    let out = call(
+        "eventLog.engine.applySyncResponse.v1",
+        json!({ "state": state, "response": response }),
+    );
+    out["outcome"]["fingerprintMismatch"].clone()
+}
+
+#[test]
+fn lost_confirmed_event_is_reported_as_divergence() {
+    let events: Vec<Value> = (1..=3)
+        .map(|seq| {
+            json!({
+                "seq": seq,
+                "id": format!("event-{seq}"),
+                "deviceId": "dev-b",
+                "originSeq": seq,
+                "atMs": 1_766_728_700_000_i64 + seq,
+                "action": { "type": "pref.duration", "phase": "focus", "durationMs": 60_000 * seq }
+            })
+        })
+        .collect();
+    let server = call(
+        "eventLog.reduce.v1",
+        json!({ "events": events, "nowMs": 1_766_728_800_000_i64, "includeFingerprint": true }),
+    );
+    let fingerprint = &server["fingerprint"];
+    assert!(fingerprint.is_string());
+    let [first, middle, last] = [&events[0], &events[1], &events[2]];
+
+    assert!(mismatch_when_holding(&[first, middle, last], fingerprint, false).is_null());
+    for held in [[first, middle], [first, last], [middle, last]] {
+        let mismatch = mismatch_when_holding(&held, fingerprint, false);
+        assert_eq!(&mismatch["expected"], fingerprint, "held {held:?}");
+        assert_ne!(mismatch["actual"], mismatch["expected"]);
+        assert!(mismatch_when_holding(&held, fingerprint, true).is_null());
+        // A server whose own log has a gap sends no fingerprint, so nothing is comparable.
+        assert!(mismatch_when_holding(&held, &Value::Null, false).is_null());
+    }
+}
+
 #[test]
 fn iroh_room_key_rotation_revokes_member_and_updates_retained_peers() {
     let initial = json!({
