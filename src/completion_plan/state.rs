@@ -394,7 +394,7 @@ fn skip(input: Skip) -> Result<Output, CoreError> {
     }
     .into();
     let mut output = Output::selected(selection, "skipSelected");
-    output.clear_timer_id = clear::target(input.canonical_timer);
+    output.clear_timer_id = clear::target(input.canonical_timer, &input.source_phase);
     Ok(output)
 }
 
