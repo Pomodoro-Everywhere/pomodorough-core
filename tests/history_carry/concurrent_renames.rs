@@ -343,3 +343,28 @@ fn a_name_in_between_that_is_added_again_takes_nothing_from_the_task() {
     assert_eq!(tasks["on-new-c"], id("C"));
     assert_eq!(carried["canonicalTimer"]["taskId"], id("D"));
 }
+
+#[test]
+fn a_reused_title_cannot_take_displaced_history_across_a_delete() {
+    let mut commands = finished("early", "B", 22, 23).to_vec();
+    commands.extend(finished("late", "B", 50, 51));
+    commands.push(assigned(command("device-a", 9, "live", "start", 100), "B"));
+    let reduced = reduce(commands);
+    for source in ["X", "C"] {
+        let mut operations = log(&[
+            &two_renames(),
+            &[upsert("u-x", "X", 1), delete("delete-c", "C", 30)],
+            &rename_plan("device-c", "X", "C", 40),
+            &rename_plan("device-d", source, "D", 45),
+        ]);
+        for _ in 0..2 {
+            assert_eq!(titles(&operations), ["D"]);
+            let carried = carry(&reduced, operations.clone()).unwrap();
+            let tasks = tasks_by_timer(&carried["history"]);
+            assert_eq!(tasks["early"], id("C"));
+            assert_eq!(tasks["late"], id("C"));
+            assert_eq!(carried["canonicalTimer"]["taskId"], id("C"));
+            operations.reverse();
+        }
+    }
+}

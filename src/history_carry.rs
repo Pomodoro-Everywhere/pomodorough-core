@@ -32,6 +32,8 @@ use crate::timer::{CanonicalTimer, HistoryItem, WireSession, parse_time};
 pub(crate) struct RenameEdge {
     from: String,
     to: String,
+    from_generation: usize,
+    to_generation: usize,
     at: DateTime<Utc>,
     /// Set when `from` is a name that this rename replaced. These bounds then
     /// apply and not `at`. The edge also moves a live timer, because the
@@ -58,6 +60,7 @@ struct Stay {
     end: DateTime<Utc>,
     /// The rename that moved it to its current name, if any.
     joined: Option<DateTime<Utc>>,
+    generation: usize,
     /// It came from a displaced name. A device that knew only that name can use
     /// it after the task's later renames, so their time bounds do not apply.
     from_displaced: bool,
@@ -171,13 +174,25 @@ fn require_uncarried(
 fn full_log_edges(operations: &[TaskOperation]) -> Result<Vec<RenameEdge>, CoreError> {
     let mut displaced = displaced_names(operations)?.into_iter().peekable();
     let mut edges = Vec::new();
-    for (rename, edge) in ordered_renames(operations)
-        .into_iter()
-        .zip(rename_edges(operations)?)
-    {
+    let mut generations = BTreeMap::new();
+    let mut ordered = operations.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|op| operation_clock_key(&op.clock));
+    for (index, rename) in ordered.into_iter().enumerate() {
+        if rename.kind == "delete" {
+            generations.insert(&rename.task_id, index + 1);
+        }
+        if rename.kind != "rename" {
+            continue;
+        }
+        let mut edge = rename_edge(rename)?;
+        edge.from_generation = *generations.get(&edge.from).unwrap_or(&0);
+        edge.to_generation = *generations.get(&edge.to).unwrap_or(&0);
+        let to_generation = edge.to_generation;
         edges.push(edge);
         if let Some(name) = displaced.next_if(|name| name.rename_id == rename.clock.id) {
             edges.push(RenameEdge {
+                from_generation: *generations.get(&name.task_id).unwrap_or(&0),
+                to_generation,
                 from: name.task_id,
                 to: name.to,
                 at: parse_time(&rename.clock.occurred_at)?,
@@ -206,15 +221,19 @@ fn ordered_renames(operations: &[TaskOperation]) -> Vec<&TaskOperation> {
 pub(crate) fn rename_edges(operations: &[TaskOperation]) -> Result<Vec<RenameEdge>, CoreError> {
     ordered_renames(operations)
         .into_iter()
-        .map(|operation| {
-            Ok(RenameEdge {
-                from: operation.task_id.clone(),
-                to: renamed_task_id(operation)?,
-                at: parse_time(&operation.clock.occurred_at)?,
-                displaced: None,
-            })
-        })
+        .map(rename_edge)
         .collect()
+}
+
+fn rename_edge(operation: &TaskOperation) -> Result<RenameEdge, CoreError> {
+    Ok(RenameEdge {
+        from: operation.task_id.clone(),
+        to: renamed_task_id(operation)?,
+        from_generation: 0,
+        to_generation: 0,
+        at: parse_time(&operation.clock.occurred_at)?,
+        displaced: None,
+    })
 }
 
 /// Start time of each session. A timer ID may appear only once.
@@ -267,12 +286,17 @@ fn move_along(task_id: &mut Option<String>, stay: &mut Stay, edge: &RenameEdge) 
     if task_id.as_deref() == Some(edge.from.as_str()) && edge.covers(*stay) {
         *task_id = Some(edge.to.clone());
         stay.joined = Some(edge.at);
+        stay.generation = edge.to_generation;
         stay.from_displaced |= edge.displaced.is_some();
     }
 }
 
 impl RenameEdge {
     fn covers(&self, stay: Stay) -> bool {
+        // A deleted title may now name another task, even for late offline rows.
+        if stay.joined.is_some() && stay.generation != self.from_generation {
+            return false;
+        }
         match &self.displaced {
             None => stay.from_displaced || stay.start <= self.at,
             Some(bounds) => bounds.cover(stay),
@@ -303,6 +327,7 @@ fn row_stay(row: &HistoryItem, starts: &SessionStarts) -> Result<Stay, CoreError
         start,
         end: end.unwrap_or(start),
         joined: None,
+        generation: 0,
         from_displaced: false,
     })
 }
@@ -335,6 +360,7 @@ fn timer_stay(
             DateTime::<Utc>::MAX_UTC
         },
         joined: None,
+        generation: 0,
         from_displaced: false,
     })
 }
@@ -348,6 +374,8 @@ mod tests {
         RenameEdge {
             from: from.into(),
             to: to.into(),
+            from_generation: 0,
+            to_generation: 0,
             at: parse_time(at).unwrap(),
             displaced: None,
         }
@@ -362,6 +390,7 @@ mod tests {
             start,
             end: start,
             joined: None,
+            generation: 0,
             from_displaced: false,
         };
         move_along(&mut task, &mut stay, &edge("a", "b", at));
