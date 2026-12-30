@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::sync_projection::{
     AutoStartOperation, DurationOperation, OperationClock, SelectedTaskOperation, Task,
-    TaskOperation, replay_auto_start, replay_durations, replay_selected_task, replay_tasks,
+    TaskOperation, reduce_task_log, replay_auto_start, replay_durations, replay_selected_task,
 };
 use crate::{CoreError, SelectedTaskField};
 
@@ -124,7 +124,7 @@ pub fn reduce_projection_fixture_case_json(input: &str) -> Result<String, CoreEr
 
 fn project_tasks(operations: Vec<FixtureTaskOperation>) -> Result<Vec<Task>, CoreError> {
     let operations = operations.into_iter().map(TaskOperation::from).collect();
-    let mut tasks = replay_tasks(Vec::new(), operations)?.tasks;
+    let mut tasks = reduce_task_log(operations)?.tasks;
 
     // Legacy fixture output is ordered by task ID; production output uses the task list order.
     tasks.sort_by(|left, right| left.id.cmp(&right.id));

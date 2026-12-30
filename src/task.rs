@@ -7,6 +7,7 @@ use crate::CoreError;
 
 pub(crate) mod completions;
 pub(crate) mod day_plan;
+pub(crate) mod displaced_names;
 mod edits;
 mod order;
 pub(crate) mod plans;

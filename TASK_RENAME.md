@@ -59,8 +59,8 @@ at or before `at` to `to`.
 - **Canonical timer.** A terminal canonical timer (`completed`, `cancelled`,
   `superseded`) uses the start of its own history row, so the two always move
   together. Without a row it uses its session start, then `anchorAt`. A
-  running or paused timer never moves: its task follows the planner's
-  retarget command.
+  running or paused timer does not follow a rename edge: its task follows the
+  planner's retarget command. It does follow a displaced name (see below).
 - Only `taskId` changes. Row IDs, timer IDs, command IDs, timestamps, elapsed
   time, status and row order stay the same.
 
@@ -85,12 +85,43 @@ Consequences:
   start times from other devices. This is the same trust the reducers already
   place in operation timestamps.
 - **Two concurrent renames of one task.** `A -> B` at t1 and `A -> C` at
-  t2 > t1, from a device that never saw the first. The task reducer keeps the
-  later clock as the winner for A, and both upserts survive. The carry does
-  not look at the winner: it applies both edges in reducer order, so A rows
-  that start at or before t1 move to B, rows that start in (t1, t2] move to C,
-  and later rows stay on A. The log cannot tell this from `A -> B`, recreate
-  A, `A -> C`, where the time split is the right answer.
+  t2 > t1, from a device that never saw the first. The later rename names the
+  task: B is a displaced name. See the next section.
+- **Two renames onto other tasks.** When B is a task of its own, both edges
+  apply in reducer order: A rows that start at or before t1 move to B, rows
+  that start in (t1, t2] move to C, and later rows stay on A.
+
+## Displaced names
+
+Two devices can rename one task before they see each other. Both plans upsert
+their own title, so without more work the task becomes two tasks and its
+history splits. A full reduction (`task.reduce.v1`, `task.carryHistory.v1`)
+holds the operations of every device, so it can tell this case: the later
+rename finds that A is not a task, and nothing added A again in between.
+
+The later rename in reducer order wins. The earlier name B leaves the task
+list, and an extra edge `B -> C` follows the later rename's own edge. When A
+was renamed more than once (`A -> B`, `B -> D`), the last name D is displaced.
+The extra edge has no time bound, because the other device can start a focus
+on B until it syncs. It also moves a running or paused timer, because the
+planner of the later rename never saw B and could not retarget it.
+
+A name is displaced only when it exists for its rename alone:
+
+- The rename's own plan added it: an upsert from the same device with the same
+  `occurredAt`, and the title was not a task before.
+- No other upsert of the same title came before the later rename.
+- The two renames come from different devices. One device knows its own
+  renames.
+
+Otherwise both tasks stay. A title that is added again after it was displaced
+is a new task: the edge then moves only rows that start at or before that
+upsert.
+
+Pending queues (`projection.apply.v2`, `workspace.*`, `reconcile.*`) do not
+hold the other device's operations. They show both names until the server
+returns the reduced tasks and the carried history. `winningOperationIds` does
+not change.
 
 ## Where Core applies it
 

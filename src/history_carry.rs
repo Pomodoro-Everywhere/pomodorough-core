@@ -24,6 +24,7 @@ use crate::sync_projection::{
     TaskOperation, operation_clock_key, renamed_task_id, validate_standalone_timestamps,
     validate_task_log,
 };
+use crate::task::displaced_names::displaced_names;
 use crate::timer::{CanonicalTimer, HistoryItem, WireSession, parse_time};
 
 /// One rename: rows of `from` that started at or before `at` move to `to`.
@@ -31,7 +32,10 @@ use crate::timer::{CanonicalTimer, HistoryItem, WireSession, parse_time};
 pub(crate) struct RenameEdge {
     from: String,
     to: String,
-    at: DateTime<Utc>,
+    /// `None` moves every row of `from`: no task has that identity any more.
+    at: Option<DateTime<Utc>>,
+    /// The planner cannot retarget a live timer from a name it never saw.
+    moves_live_timer: bool,
 }
 
 /// Start time of each reducer session, keyed by timer ID.
@@ -66,7 +70,7 @@ pub(crate) fn carry_history_json(input: &str) -> Result<String, CoreError> {
         &input.history,
         &input.sessions,
     )?;
-    let edges = rename_edges(&input.task_operations)?;
+    let edges = full_log_edges(&input.task_operations)?;
     let starts = session_starts(&input.sessions)?;
     let mut output = CarryHistoryOutput {
         canonical_timer: input.canonical_timer,
@@ -137,8 +141,30 @@ fn require_uncarried(
     Ok(())
 }
 
-/// The rename edges of a validated task log, in reducer order.
-pub(crate) fn rename_edges(operations: &[TaskOperation]) -> Result<Vec<RenameEdge>, CoreError> {
+/// The rename edges of a complete log. A rename that replaced another device's
+/// name for the task also moves what that name collected.
+fn full_log_edges(operations: &[TaskOperation]) -> Result<Vec<RenameEdge>, CoreError> {
+    let mut displaced = displaced_names(operations)?.into_iter().peekable();
+    let mut edges = Vec::new();
+    for (rename, edge) in ordered_renames(operations)
+        .into_iter()
+        .zip(rename_edges(operations)?)
+    {
+        edges.push(edge);
+        if let Some(name) = displaced.next_if(|name| name.rename_id == rename.clock.id) {
+            let at = name.recreated_at.as_deref().map(parse_time).transpose()?;
+            edges.push(RenameEdge {
+                from: name.task_id,
+                to: name.to,
+                at,
+                moves_live_timer: true,
+            });
+        }
+    }
+    Ok(edges)
+}
+
+fn ordered_renames(operations: &[TaskOperation]) -> Vec<&TaskOperation> {
     let mut renames = operations
         .iter()
         .filter(|operation| operation.kind == "rename")
@@ -147,12 +173,18 @@ pub(crate) fn rename_edges(operations: &[TaskOperation]) -> Result<Vec<RenameEdg
         operation_clock_key(&left.clock).cmp(&operation_clock_key(&right.clock))
     });
     renames
+}
+
+/// The rename edges of a validated task log, in reducer order.
+pub(crate) fn rename_edges(operations: &[TaskOperation]) -> Result<Vec<RenameEdge>, CoreError> {
+    ordered_renames(operations)
         .into_iter()
         .map(|operation| {
             Ok(RenameEdge {
                 from: operation.task_id.clone(),
                 to: renamed_task_id(operation)?,
-                at: parse_time(&operation.clock.occurred_at)?,
+                at: Some(parse_time(&operation.clock.occurred_at)?),
+                moves_live_timer: false,
             })
         })
         .collect()
@@ -186,23 +218,26 @@ pub(crate) fn carry(
         .map(|row| row_start(row, starts))
         .collect::<Result<Vec<_>, _>>()?;
     let timer_start = match &canonical_timer {
-        Some(timer) => terminal_timer_start(timer, history, &row_starts, starts)?,
+        Some(timer) => Some(timer_start_time(timer, history, &row_starts, starts)?),
         None => None,
     };
+    let timer_ended = canonical_timer.as_deref().is_some_and(has_ended);
     let mut timer_task = canonical_timer;
     for edge in edges {
         for (row, start) in history.iter_mut().zip(&row_starts) {
             move_along(&mut row.task_id, *start, edge);
         }
         if let (Some(timer), Some(start)) = (timer_task.as_deref_mut(), timer_start) {
-            move_along(&mut timer.task_id, start, edge);
+            if timer_ended || edge.moves_live_timer {
+                move_along(&mut timer.task_id, start, edge);
+            }
         }
     }
     Ok(())
 }
 
 fn move_along(task_id: &mut Option<String>, start: DateTime<Utc>, edge: &RenameEdge) {
-    if task_id.as_deref() == Some(edge.from.as_str()) && start <= edge.at {
+    if task_id.as_deref() == Some(edge.from.as_str()) && edge.at.is_none_or(|at| start <= at) {
         *task_id = Some(edge.to.clone());
     }
 }
@@ -220,27 +255,28 @@ fn row_start(row: &HistoryItem, starts: &SessionStarts) -> Result<DateTime<Utc>,
     parse_time(end)
 }
 
-/// Start of a terminal canonical timer. It equals the start of its own
-/// history row when one exists, so the timer and its row always move
-/// together. A live timer never moves: its task follows the planner retarget.
-fn terminal_timer_start(
+/// A live timer follows the planner's retarget command instead of an edge.
+fn has_ended(timer: &CanonicalTimer) -> bool {
+    matches!(
+        timer.status.as_str(),
+        "completed" | "cancelled" | "superseded"
+    )
+}
+
+/// Start of the canonical timer. It equals the start of its own history row
+/// when one exists, so the timer and its row always move together.
+fn timer_start_time(
     timer: &CanonicalTimer,
     history: &[HistoryItem],
     row_starts: &[DateTime<Utc>],
     starts: &SessionStarts,
-) -> Result<Option<DateTime<Utc>>, CoreError> {
-    if !matches!(
-        timer.status.as_str(),
-        "completed" | "cancelled" | "superseded"
-    ) {
-        return Ok(None);
-    }
+) -> Result<DateTime<Utc>, CoreError> {
     if let Some(index) = history.iter().position(|row| row.timer_id == timer.id) {
-        return Ok(Some(row_starts[index]));
+        return Ok(row_starts[index]);
     }
     match starts.get(&timer.id) {
-        Some(start) => Ok(Some(*start)),
-        None => parse_time(&timer.anchor_at).map(Some),
+        Some(start) => Ok(*start),
+        None => parse_time(&timer.anchor_at),
     }
 }
 
@@ -253,7 +289,8 @@ mod tests {
         RenameEdge {
             from: from.into(),
             to: to.into(),
-            at: parse_time(at).unwrap(),
+            at: Some(parse_time(at).unwrap()),
+            moves_live_timer: false,
         }
     }
 
