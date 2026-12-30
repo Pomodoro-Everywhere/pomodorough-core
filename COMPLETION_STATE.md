@@ -21,7 +21,7 @@ The operation accepts three tagged requests. The original request fields below a
 
 `kind: "skip"` accepts `selection`, `sourcePhase`, `history`, `referenceTime`, and `calendarIntervals`. It computes an idle skip destination without adding a completion. Focus skips select long break after 3, 7, 11, and subsequent counts congruent to 3 modulo 4. Both break phases skip to focus. This differs from completion cadence, which selects long break after positive multiples of four.
 
-`skip` also accepts an optional `canonicalTimer`, the timer the client shows. When that timer is completed, cancelled, or superseded, the output names it in `clearTimerId`. The client then queues a `clear` command for that timer in the same commit as the new selection, so the skip reaches every other device. `workspace.intent.v1` uses the same terminal-status rule for its Apple profile. A skip that carries `canonicalTimer` must use JSON objects for every record; positional arrays are rejected. With no timer, a null timer, or an active timer the output has no `clearTimerId` and is byte-identical to the original skip output.
+`skip` also accepts an optional `canonicalTimer`, the timer the client shows. When that timer is completed, cancelled, or superseded, the output names it in `clearTimerId`. The client then queues a `clear` command for that timer in the same commit as the new selection. Every other device receives the clear; it changes its own selection only under the `peerClear` conditions below. `workspace.intent.v1` uses the same terminal-status rule for its Apple profile. A skip that carries `canonicalTimer` must use JSON objects for every record; positional arrays are rejected. With no timer, a null timer, or an active timer the output has no `clearTimerId` and is byte-identical to the original skip output.
 
 `kind: "peerClear"` accepts `selection`, `beforeTimer`, `afterTimer`, and `history`. A client sends it after it installs a new projection of the same workspace. Both timers are required and nullable, so an omitted timer cannot read as a cleared one. If `beforeTimer` is a completed focus, `afterTimer` is null, and `history` still holds that session as a completed focus, another device cleared the session. The selection then returns to focus without a generation change, unless `explicit` is true. The history check stops a room change or an undone finish from reading as a clear.
 
@@ -32,13 +32,13 @@ All three requests return:
 - `selection`: the complete resulting selection state.
 - `source`: null or `{historyId, timerId, commandId, phase, occurredAt}`. The source retains raw identity and timestamp text. Absent command IDs remain null, not fabricated finish IDs.
 - `reason`: `noNewCompletion`, `activeTimer`, `pendingCommands`, `explicitSelection`, `provisionalAdvance`, `pendingOperations`, `outsideReferenceDay`, `selectionDiffersFromSource`, `completionSelected`, or `skipSelected`. `peerClear` returns `completionCleared`, `explicitSelection`, or `noClearedCompletion`.
-- `advances`: unresolved durable advances in their original order.
+- `advances`: unresolved durable advances in their original order. `peerClear` takes no `advances` and always returns an empty list, so the caller keeps its stored advances after that request.
 - `retiredAdvanceIds`: resolved advance IDs, in resolution order.
 - `rolledBackAdvanceIds`: the subset that actually restored selection.
 
 The reason describes the installation selection decision, not acknowledgement acceptance. A rollback can occur before an installation is blocked. Effects report that rollback independently.
 
-The caller persists selection, unresolved advances, and the canonical snapshot in one transaction. The durable `afterHistory` becomes `beforeHistory` on the next call. Desktop therefore consumes an installed completion even when pending work blocks selection, matching D03. Retrying the same before/after request is deterministic. Restarting with the installed snapshot does not reconsume it. The output does not return rewritten commands or history rows.
+The caller persists selection, unresolved advances, and the canonical snapshot in one transaction. After `peerClear` it persists only the selection. The durable `afterHistory` becomes `beforeHistory` on the next call. Desktop therefore consumes an installed completion even when pending work blocks selection, matching D03. Retrying the same before/after request is deterministic. Restarting with the installed snapshot does not reconsume it. The output does not return rewritten commands or history rows.
 
 ## Preserved client policies and divergences
 
