@@ -684,7 +684,9 @@ impl ReductionState {
                 .insert(command.id, Outcome::ignored("timer is not active"));
             return;
         }
-        self.supersede_active(&command);
+        // A Start or Resume takes over; ending a session another timer already
+        // displaced must not end that timer too.
+        let keeps_current = self.other_timer_is_active(&command.timer_id);
         let Some(target) = self.sessions.get_mut(&command.timer_id) else {
             self.outcomes
                 .insert(command.id, Outcome::ignored("timer is not active"));
@@ -706,7 +708,9 @@ impl ReductionState {
                 clamp(command.observed_elapsed_ms, 0, target.elapsed_limit_ms());
         }
         transition_session(target, &command, intent, SessionTransition::Terminal);
-        self.current_id = Some(target.timer_id.clone());
+        if !keeps_current {
+            self.current_id = Some(target.timer_id.clone());
+        }
         self.outcomes.insert(command.id, Outcome::applied());
     }
 
@@ -743,6 +747,14 @@ impl ReductionState {
         // Task attribution is not a lifecycle intent. Preserve the shipped
         // intent vocabulary and pause/resume timing for older snapshot readers.
         self.outcomes.insert(command.id, Outcome::applied());
+    }
+
+    fn other_timer_is_active(&self, timer_id: &str) -> bool {
+        self.current_id
+            .as_ref()
+            .filter(|id| id.as_str() != timer_id)
+            .and_then(|id| self.sessions.get(id))
+            .is_some_and(is_active)
     }
 
     fn supersede_active(&mut self, command: &Command) {
