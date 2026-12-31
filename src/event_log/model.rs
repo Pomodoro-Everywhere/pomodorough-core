@@ -15,6 +15,16 @@ pub(crate) const MIN_PLAN_MS: i64 = 60_000;
 pub(crate) const MAX_PLAN_MS: i64 = 14_400_000;
 pub(crate) const MAX_OPEN_ENDED_MS: i64 = 86_400_000;
 
+/// The most elapsed time a session in the log can record. An open-ended focus
+/// may run longer here than the limit that Sync v1 has in `timer`.
+pub(crate) fn elapsed_limit_ms(planned_duration_ms: i64, open_ended: bool) -> i64 {
+    if open_ended {
+        MAX_OPEN_ENDED_MS
+    } else {
+        planned_duration_ms
+    }
+}
+
 pub(crate) type VectorClock = BTreeMap<String, i64>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -262,6 +272,11 @@ pub(crate) struct SnapshotSession {
     pub(crate) legacy_cancellations: std::collections::BTreeSet<VersionKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cleared_at: Option<VersionKey>,
+    // A seeded session that ended while another timer was current: its last
+    // change, and the last change of that timer. Later parts displace nothing.
+    // Peers can have ended it differently, and a join can keep either end.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) background_ends: std::collections::BTreeSet<(VersionKey, VersionKey)>,
     // A v1 pause without an activation key is known only by its displacement boundary.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) legacy_pauses: std::collections::BTreeSet<(VersionKey, i64)>,
@@ -496,15 +511,20 @@ impl SnapshotSession {
     }
 
     pub(crate) fn elapsed_limit_ms(&self) -> i64 {
-        if self.open_ended {
-            MAX_OPEN_ENDED_MS
-        } else {
-            self.planned_duration_ms
-        }
+        elapsed_limit_ms(self.planned_duration_ms, self.open_ended)
     }
 
     pub(crate) fn is_active(&self) -> bool {
         matches!(self.status.as_str(), "running" | "paused")
+    }
+
+    /// The version after which this session ran in the background. A change
+    /// after the seed brings the session back.
+    pub(crate) fn background_since(&self) -> Option<&VersionKey> {
+        self.background_ends
+            .iter()
+            .rev()
+            .find_map(|(end, since)| (*end == self.last_version).then_some(since))
     }
 }
 
@@ -591,7 +611,7 @@ impl EventOutcome {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectedTaskCompletion {
     pub(crate) task_id: String,
@@ -600,7 +620,7 @@ pub(crate) struct ProjectedTaskCompletion {
     pub(crate) updated_at_ms: i64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectedTaskPlan {
     pub(crate) task_id: String,

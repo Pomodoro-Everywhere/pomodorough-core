@@ -570,14 +570,14 @@ fn start_task_focus(
     outcome
 }
 
-struct StartArgs {
-    version: VersionKey,
-    timer_id: String,
-    phase: String,
-    planned_duration_ms: i64,
-    task_id: Option<String>,
-    open_ended: bool,
-    after_timer_id: Option<String>,
+pub(super) struct StartArgs {
+    pub(super) version: VersionKey,
+    pub(super) timer_id: String,
+    pub(super) phase: String,
+    pub(super) planned_duration_ms: i64,
+    pub(super) task_id: Option<String>,
+    pub(super) open_ended: bool,
+    pub(super) after_timer_id: Option<String>,
 }
 
 fn completed_before_late_control(
@@ -715,7 +715,7 @@ fn apply_timer_start(state: &mut Replay, args: StartArgs) -> EventOutcome {
     EventOutcome::applied()
 }
 
-fn new_started_session(args: &StartArgs) -> SnapshotSession {
+pub(super) fn new_started_session(args: &StartArgs) -> SnapshotSession {
     SnapshotSession {
         timer_id: args.timer_id.clone(),
         task_id: args.task_id.clone(),
@@ -737,6 +737,7 @@ fn new_started_session(args: &StartArgs) -> SnapshotSession {
         cancellations: BTreeSet::new(),
         legacy_cancellations: BTreeSet::new(),
         cleared_at: None,
+        background_ends: BTreeSet::new(),
         legacy_pauses: Default::default(),
         prior_starts: BTreeSet::new(),
         prior_limits: BTreeSet::new(),
@@ -1343,6 +1344,9 @@ pub(super) fn session_boundaries(session: &SnapshotSession) -> BTreeSet<VersionK
     if session.terminal_event_id.is_some() && session.superseded_by_timer_id.is_none() {
         boundaries.insert(session.last_version.clone());
     }
+    if let Some(since) = session.background_since() {
+        boundaries.retain(|version| version <= since);
+    }
     boundaries
 }
 
@@ -1545,7 +1549,7 @@ pub(super) fn auto_complete_session(session: &mut SnapshotSession, at_ms: i64) -
     true
 }
 
-fn elapsed_at_ms(session: &SnapshotSession, at_ms: i64) -> i64 {
+pub(super) fn elapsed_at_ms(session: &SnapshotSession, at_ms: i64) -> i64 {
     let delta = at_ms.saturating_sub(session.anchor_at_ms).max(0);
     session
         .elapsed_at_anchor_ms

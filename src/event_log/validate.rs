@@ -89,6 +89,15 @@ fn validate_snapshot_sessions<'a>(
             validate_id(&key.device_id, "clear deviceId")?;
             validate_timestamp_ms(key.at_ms, "clear atMs")?;
         }
+        for key in session
+            .background_ends
+            .iter()
+            .flat_map(|(end, at)| [end, at])
+        {
+            validate_id(&key.id, "background end id")?;
+            validate_id(&key.device_id, "background end deviceId")?;
+            validate_timestamp_ms(key.at_ms, "background end atMs")?;
+        }
         for key in &session.later_finishes {
             validate_id(&key.id, "later finish id")?;
             validate_id(&key.device_id, "later finish deviceId")?;
@@ -461,7 +470,7 @@ fn validate_task_rename(task_id: &str, new_task_id: &str, title: &str) -> Result
     Ok(())
 }
 
-fn validate_task_plan(
+pub(super) fn validate_task_plan(
     task_id: &str,
     day: Option<&str>,
     rank: i64,

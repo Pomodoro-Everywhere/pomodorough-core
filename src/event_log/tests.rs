@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 use super::timeline::REPLAY_STEPS;
 use crate::{dispatch_json, task};
 
+mod seed;
+
 const BASE_MS: i64 = 1_766_728_800_000;
 
 fn task_id_for(title: &str) -> String {
