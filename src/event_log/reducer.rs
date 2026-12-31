@@ -570,14 +570,14 @@ fn start_task_focus(
     outcome
 }
 
-struct StartArgs {
-    version: VersionKey,
-    timer_id: String,
-    phase: String,
-    planned_duration_ms: i64,
-    task_id: Option<String>,
-    open_ended: bool,
-    after_timer_id: Option<String>,
+pub(super) struct StartArgs {
+    pub(super) version: VersionKey,
+    pub(super) timer_id: String,
+    pub(super) phase: String,
+    pub(super) planned_duration_ms: i64,
+    pub(super) task_id: Option<String>,
+    pub(super) open_ended: bool,
+    pub(super) after_timer_id: Option<String>,
 }
 
 fn completed_before_late_control(
@@ -715,7 +715,7 @@ fn apply_timer_start(state: &mut Replay, args: StartArgs) -> EventOutcome {
     EventOutcome::applied()
 }
 
-fn new_started_session(args: &StartArgs) -> SnapshotSession {
+pub(super) fn new_started_session(args: &StartArgs) -> SnapshotSession {
     SnapshotSession {
         timer_id: args.timer_id.clone(),
         task_id: args.task_id.clone(),

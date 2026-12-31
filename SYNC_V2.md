@@ -143,6 +143,11 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
 - `eventLog.mergeSnapshots.v1`: `{ left, right, segments? } -> { snapshot, emittedSegments? }`
 - `eventLog.planPeerDelta.v1`: `{ localClock, localCompactedClock, remoteClock, remoteCompactedClock } -> { sendSnapshot, sendAfter, requestSnapshot }`
 - `eventLog.projectSegments.v1`: `{ segments, expectedRefs?, snapshot?, events? } -> { history, verifiedRefs }` checks each history segment against `expectedRefs` and the snapshot's references when they are given, and projects archived sessions into `HistoryItem` rows with current task renames resolved.
+- `eventLog.seedSnapshot.v1`: `{ state } -> { snapshot }` builds a checkpoint that reduces to `state`, a projection from any sync version. A client uses it to start an event log for a room from the records it already shows, both when it creates a room and when it moves an older room to the log.
+  - Peers seed independently from their own copies and then exchange snapshots through `eventLog.mergeSnapshots.v1`. Each seed has its own `room-seed-…` clock entry, so `eventLog.planPeerDelta.v1` makes peers with different copies send them. The joined copies show the same state in any order.
+  - Later events win over a seed. Between two seeds, the later start, end, task completion or day plan wins. Tasks, durations, automatic breaks and the selected task carry no edit time in the projection, so the join keeps both task lists and otherwise picks one value the same way on every peer. A task deleted on one peer before the move can return from another.
+  - A projection does not say which device started an ended timer. Seeded history shows `!seed:start` there, except for the current timer.
+  - A state with `historySegments` is refused, because its projection is incomplete.
 
 ## 7. Bounded Snapshots & Immutable History Segments
 

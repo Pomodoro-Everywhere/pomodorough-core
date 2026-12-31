@@ -10,6 +10,7 @@ pub(crate) mod model;
 mod project;
 mod reducer;
 mod sealing;
+mod seed;
 mod segments;
 mod timeline;
 mod validate;
@@ -24,6 +25,7 @@ pub(crate) fn dispatch_event_log_operation(
         "eventLog.mergeSnapshots.v1" => Some(merge_snapshots_v1_json(input)),
         "eventLog.planPeerDelta.v1" => Some(plan_peer_delta_v1_json(input)),
         "eventLog.validateBatch.v1" => Some(batch_validate::validate_batch_v1_json(input)),
+        "eventLog.seedSnapshot.v1" => Some(seed::seed_snapshot_v1_json(input)),
         "eventLog.projectSegments.v1" => Some(segments::project_segments_v1_json(input)),
         _ => engine::dispatch_engine_operation(operation, input),
     }

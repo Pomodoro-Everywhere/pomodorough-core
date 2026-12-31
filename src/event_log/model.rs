@@ -591,7 +591,7 @@ impl EventOutcome {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectedTaskCompletion {
     pub(crate) task_id: String,
@@ -600,7 +600,7 @@ pub(crate) struct ProjectedTaskCompletion {
     pub(crate) updated_at_ms: i64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectedTaskPlan {
     pub(crate) task_id: String,

@@ -1,0 +1,308 @@
+use super::*;
+
+const MINUTE_MS: i64 = 60_000;
+const STATE_FIELDS: [&str; 8] = [
+    "canonicalTimer",
+    "history",
+    "tasks",
+    "taskCompletions",
+    "taskPlans",
+    "durationsMs",
+    "autoStartBreaks",
+    "selectedTaskId",
+];
+
+fn try_seed(state: &Value) -> Result<Value, crate::CoreError> {
+    let input = json!({ "state": state }).to_string();
+    let output = dispatch_json("eventLog.seedSnapshot.v1", &input)?;
+    let parsed: Value = serde_json::from_str(&output)?;
+    Ok(parsed["snapshot"].clone())
+}
+
+fn seed(state: &Value) -> Value {
+    try_seed(state).expect("seed ok")
+}
+
+/// The part of a reduced state that a user can see or that an edit is ordered by.
+fn visible(state: &Value) -> Value {
+    let mut fields = json!({});
+    for name in STATE_FIELDS {
+        fields[name] = state[name].clone();
+    }
+    // A seeded start names itself, because history rows do not name the event.
+    let timer = &mut fields["canonicalTimer"];
+    if timer["lastIntent"]["type"] == "start" {
+        timer["lastIntent"]["commandId"] = json!("start");
+        timer["lastIntent"]["deviceId"] = json!("start");
+    }
+    fields
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % limit
+    }
+
+    fn timer_action(&mut self, timers: &mut Vec<String>) -> Value {
+        let kind = self.below(6);
+        if timers.is_empty() || kind < 2 {
+            timers.push(format!("timer-{}", timers.len()));
+            let phase = ["focus", "short_break"][self.below(2) as usize];
+            return json!({
+                "type": "timer.start", "timerId": timers.last(), "phase": phase,
+                "plannedDurationMs": (1 + self.below(4) as i64) * MINUTE_MS,
+                "openEnded": phase == "focus" && self.below(4) == 0,
+                "taskId": (self.below(2) == 0).then(|| task_id_for("Alpha")),
+            });
+        }
+        let back = self.below(timers.len().min(2) as u64) as usize;
+        let id = &timers[timers.len() - 1 - back];
+        let elapsed = self.below(50_000);
+        match kind {
+            2 => json!({"type": "timer.pause", "timerId": id, "observedElapsedMs": elapsed}),
+            3 => json!({"type": "timer.resume", "timerId": id, "observedElapsedMs": elapsed}),
+            4 => json!({"type": "timer.cancel", "timerId": id, "observedElapsedMs": elapsed}),
+            _ => [
+                json!({"type": "timer.finish", "timerId": id}),
+                json!({"type": "timer.clear", "timerId": id}),
+            ][self.below(2) as usize]
+                .clone(),
+        }
+    }
+
+    fn other_action(&mut self) -> Value {
+        let title = ["Alpha", "Beta", "Gamma"][self.below(3) as usize];
+        let task = task_id_for(title);
+        let flag = self.below(2) == 0;
+        match self.below(7) {
+            0 | 1 => json!({"type": "task.upsert", "taskId": task, "title": title}),
+            2 => json!({"type": "task.delete", "taskId": task}),
+            3 => json!({"type": "task.complete", "taskId": task, "done": flag}),
+            4 => json!({
+                "type": "task.plan", "taskId": task, "rank": 0,
+                "day": flag.then_some("2026-12-26"), "estimate": 1 + self.below(6),
+            }),
+            5 => json!({
+                "type": "pref.duration", "phase": "focus",
+                "durationMs": (1 + self.below(30) as i64) * MINUTE_MS,
+            }),
+            _ if flag => json!({"type": "pref.autoStart", "enabled": self.below(2) == 0}),
+            _ => json!({"type": "pref.selectedTask", "taskId": task}),
+        }
+    }
+
+    /// One device's log. Steps are often zero, so events share milliseconds.
+    fn events(&mut self, device: &str, from_ms: i64) -> (Vec<Value>, i64) {
+        let mut at_ms = from_ms;
+        let mut timers = Vec::new();
+        let events = (1..=40)
+            .map(|seq| {
+                at_ms += [0, 1, 20_000, 70_000][self.below(4) as usize];
+                let action = match self.below(2) {
+                    0 => self.timer_action(&mut timers),
+                    _ => self.other_action(),
+                };
+                ev(&format!("{device}-{seq}"), device, seq, at_ms, action)
+            })
+            .collect();
+        (events, at_ms)
+    }
+}
+
+fn random_state(random_seed: u64) -> (Value, i64) {
+    let (events, last_ms) = Random(random_seed * 0x9E37_79B9 + 1).events("dev-a", BASE_MS);
+    let now_ms = last_ms + 10_000;
+    (reduce(None, &events, now_ms), now_ms)
+}
+
+fn started(timer_id: &str) -> (Value, i64) {
+    let action = json!({
+        "type": "timer.start", "timerId": timer_id, "phase": "focus",
+        "plannedDurationMs": 25 * MINUTE_MS,
+    });
+    let events = [ev("start", "dev-a", 1, BASE_MS, action)];
+    let now_ms = BASE_MS + MINUTE_MS;
+    (reduce(None, &events, now_ms), now_ms)
+}
+
+#[test]
+fn a_seeded_log_shows_the_state_it_was_seeded_from() {
+    for random_seed in 1..=400 {
+        let (state, now_ms) = random_state(random_seed);
+        let snapshot = seed(&state);
+        let shown = reduce(Some(&snapshot), &[], now_ms);
+        assert_eq!(
+            visible(&shown),
+            visible(&state),
+            "random seed {random_seed}"
+        );
+        // Later compactions must keep it too.
+        let compacted = compact(Some(&snapshot), &[], 0, now_ms);
+        let shown = reduce(Some(&compacted), &[], now_ms);
+        assert_eq!(
+            visible(&shown),
+            visible(&state),
+            "random seed {random_seed}"
+        );
+    }
+}
+
+#[test]
+fn seeds_of_different_ages_join_the_same_in_any_order() {
+    for random_seed in 1..=400 {
+        let (events, last_ms) = Random(random_seed * 0x9E37_79B9 + 1).events("dev-a", BASE_MS);
+        let now_ms = last_ms + 10_000;
+        let seeds = [15, 28, 40].map(|known| {
+            let known_until = events[known - 1]["atMs"].as_i64().unwrap();
+            seed(&reduce(None, &events[..known], known_until))
+        });
+        let [older, old, new] = &seeds;
+        let joined = merge_snaps(&merge_snaps(older, old), new);
+        assert_eq!(
+            joined,
+            merge_snaps(new, &merge_snaps(old, older)),
+            "random seed {random_seed}"
+        );
+        assert_eq!(&merge_snaps(new, new), new, "random seed {random_seed}");
+        let shown = |snapshot: &Value| visible(&reduce(Some(snapshot), &[], now_ms));
+        for again in [
+            merge_snaps(&merge_snaps(new, older), old),
+            merge_snaps(&joined, old),
+            compact(Some(&joined), &[], 0, now_ms),
+        ] {
+            assert_eq!(shown(&again), shown(&joined), "random seed {random_seed}");
+        }
+    }
+}
+
+#[test]
+fn a_cancel_in_the_millisecond_of_its_start_joins_with_the_running_timer() {
+    let (state, _) = started("instant");
+    let mut cancelled = state.clone();
+    cancelled["canonicalTimer"]["status"] = json!("cancelled");
+    cancelled["canonicalTimer"]["lastIntent"] = json!({
+        "type": "cancel", "commandId": "cancel", "deviceId": "dev-a",
+        "occurredAt": cancelled["canonicalTimer"]["startedAt"],
+    });
+    for legacy in [
+        json!(null),
+        cancelled["canonicalTimer"]["lastIntent"].clone(),
+    ] {
+        cancelled["canonicalTimer"]["lastIntent"] = legacy;
+        let joined = merge_snaps(&seed(&state), &seed(&cancelled));
+        let shown = reduce(Some(&joined), &[], BASE_MS + MINUTE_MS);
+        assert_eq!(shown["canonicalTimer"]["status"], "cancelled");
+    }
+}
+
+#[test]
+fn a_seeded_running_timer_takes_later_events() {
+    let (state, now_ms) = started("running");
+    let snapshot = seed(&state);
+    let act = |kind: &str| {
+        let mut action = json!({"type": format!("timer.{kind}"), "timerId": "running"});
+        if matches!(kind, "pause" | "cancel") {
+            action["observedElapsedMs"] = json!(MINUTE_MS);
+        }
+        let event = ev(kind, "dev-b", 1, now_ms, action);
+        reduce(Some(&snapshot), &[event], now_ms)
+    };
+    let paused = act("pause");
+    assert_eq!(paused["canonicalTimer"]["status"], "paused");
+    assert_eq!(paused["canonicalTimer"]["elapsedAtAnchorMs"], MINUTE_MS);
+    for (kind, status) in [("finish", "completed"), ("cancel", "cancelled")] {
+        let ended = act(kind);
+        assert_eq!(ended["canonicalTimer"]["status"], status);
+        assert_eq!(ended["history"][0]["elapsedMs"], MINUTE_MS);
+        assert_eq!(ended["history"][0]["commandId"], kind);
+    }
+}
+
+#[test]
+fn a_start_after_the_seed_replaces_the_seeded_timer() {
+    let (state, now_ms) = started("running");
+    let start = json!({
+        "type": "timer.start", "timerId": "next", "phase": "focus",
+        "plannedDurationMs": 25 * MINUTE_MS,
+    });
+    let events = [ev("next", "dev-b", 1, now_ms, start)];
+    let shown = reduce(Some(&seed(&state)), &events, now_ms);
+    assert_eq!(shown["canonicalTimer"]["id"], "next");
+    assert_eq!(shown["history"][0]["timerId"], "running");
+    assert_eq!(shown["history"][0]["status"], "superseded");
+}
+
+#[test]
+fn a_cleared_timer_stays_hidden_and_a_new_one_shows() {
+    let (mut state, now_ms) = started("cleared");
+    state["history"] = json!([{
+        "id": "cleared", "timerId": "cleared", "phase": "focus", "status": "completed",
+        "plannedDurationMs": MINUTE_MS, "completedAt": "2025-12-26T06:01:00Z",
+        "elapsedMs": MINUTE_MS,
+    }]);
+    state["canonicalTimer"] = json!(null);
+    let cleared = seed(&state);
+    let shown = reduce(Some(&cleared), &[], now_ms);
+    assert_eq!(shown["canonicalTimer"], json!(null));
+    assert_eq!(shown["history"].as_array().unwrap().len(), 1);
+    let running = seed(&started("newer").0);
+    let shown = reduce(Some(&merge_snaps(&cleared, &running)), &[], now_ms);
+    assert_eq!(shown["canonicalTimer"]["id"], "newer");
+}
+
+#[test]
+fn an_ended_timer_without_a_history_row_gets_one() {
+    let (mut state, now_ms) = started("ended");
+    let timer = &mut state["canonicalTimer"];
+    timer["status"] = json!("completed");
+    timer["elapsedAtAnchorMs"] = json!(MINUTE_MS);
+    timer["anchorAt"] = timer["startedAt"].clone();
+    state["history"] = json!([]);
+    let shown = reduce(Some(&seed(&state)), &[], now_ms);
+    assert_eq!(shown["canonicalTimer"]["status"], "completed");
+    assert_eq!(shown["history"][0]["elapsedMs"], MINUTE_MS);
+}
+
+#[test]
+fn peers_with_different_seeds_ask_for_each_others_snapshot() {
+    let clock = |state: &Value| seed(state)["vectorClock"].clone();
+    let (one, other) = (clock(&started("one").0), clock(&started("other").0));
+    assert_eq!(one, clock(&started("one").0));
+    let plan_between = |local: &Value, remote: &Value| {
+        plan_delta(local.clone(), local.clone(), remote.clone(), remote.clone())
+    };
+    for (local, remote) in [(&one, &other), (&other, &one)] {
+        let plan = plan_between(local, remote);
+        assert_eq!(plan["sendSnapshot"], true);
+        assert_eq!(plan["requestSnapshot"], true);
+    }
+    let plan = plan_between(&one, &json!({}));
+    assert_eq!(plan["sendSnapshot"], true);
+    assert_eq!(plan["requestSnapshot"], false);
+    let plan = plan_between(&one, &one);
+    assert_eq!(plan["sendSnapshot"], false);
+}
+
+#[test]
+fn a_state_that_cannot_seed_a_whole_log_is_refused() {
+    let (state, _) = started("running");
+    let refused = |field: &str, value: Value| {
+        let mut state = state.clone();
+        state[field] = value;
+        try_seed(&state).expect_err(field).to_string()
+    };
+    let archived = refused("historySegments", json!([{"segmentId": "2025-12:0"}]));
+    assert!(archived.contains("whole history"), "{archived}");
+    let title = refused(
+        "tasks",
+        json!([{"id": task_id_for("Alpha"), "title": "Beta"}]),
+    );
+    assert!(title.contains("task identity"), "{title}");
+    refused("durationsMs", json!({"focus": 0}));
+    refused("durationsMs", json!({"nap": MINUTE_MS}));
+}
