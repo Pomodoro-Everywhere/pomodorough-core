@@ -573,3 +573,39 @@ fn task_edits_follow_the_rules_of_the_shared_task_lists() {
         assert!(try_seed(&refused).is_err(), "{refused}");
     }
 }
+
+/// The first timer ended in the millisecond it started, so its seeded end sorts
+/// after the seeded start of the timer that followed in that millisecond.
+#[test]
+fn a_late_finish_keeps_the_time_of_a_timer_that_ran_out_after_an_instant_one() {
+    let start = |id: &str, seq: i64, timer_id: &str| {
+        let action = json!({
+            "type": "timer.start", "timerId": timer_id, "phase": "focus",
+            "plannedDurationMs": MINUTE_MS,
+        });
+        ev(id, "dev-a", seq, BASE_MS, action)
+    };
+    let cancel = json!({ "type": "timer.cancel", "timerId": "first", "observedElapsedMs": 0 });
+    let cancel = ev("s1-cancel", "dev-a", 2, BASE_MS, cancel);
+    let finish = json!({ "type": "timer.finish", "timerId": "second" });
+    let finish = ev("finish", "dev-b", 1, BASE_MS + 5 * MINUTE_MS, finish);
+    let now_ms = BASE_MS + 6 * MINUTE_MS;
+    let replaced = vec![start("s1", 1, "first"), start("s2", 2, "second")];
+    let cancelled = vec![start("s1", 1, "first"), cancel, start("s2", 3, "second")];
+    for events in [replaced, cancelled] {
+        let state = reduce(None, &events, BASE_MS + 2 * MINUTE_MS);
+        let mut cleared = state.clone();
+        cleared["canonicalTimer"] = json!(null);
+        let mut rowless = state.clone();
+        rowless["history"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["timerId"] == "first");
+        for state in [state, cleared, rowless] {
+            let shown = reduce(Some(&seed(&state)), std::slice::from_ref(&finish), now_ms);
+            let rows = shown["history"].as_array().unwrap();
+            let second = rows.iter().find(|row| row["timerId"] == "second").unwrap();
+            assert_eq!(second["elapsedMs"], MINUTE_MS, "{second}");
+        }
+    }
+}

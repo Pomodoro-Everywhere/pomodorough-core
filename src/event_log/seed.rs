@@ -114,16 +114,21 @@ fn seed_sessions(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(
             snapshot.sessions.insert(session.timer_id.clone(), session);
         }
     }
+    if let Some(timer) = &state.canonical_timer
+        && !matches!(timer.status.as_str(), "running" | "paused")
+        && !snapshot.sessions.contains_key(&timer.id)
+    {
+        let session = terminal_session(&history_item_of(timer))?;
+        snapshot.sessions.insert(timer.id.clone(), session);
+    }
+    activate_after_instant_ends(&mut snapshot.sessions);
     let Some(timer) = &state.canonical_timer else {
         hide_latest_session(snapshot);
         return Ok(());
     };
     let mut session = match snapshot.sessions.remove(&timer.id) {
         Some(session) => session,
-        None if matches!(timer.status.as_str(), "running" | "paused") => {
-            active_session(timer, &snapshot.sessions)?
-        }
-        None => terminal_session(&history_item_of(timer))?,
+        None => active_session(timer, &snapshot.sessions)?,
     };
     // History rows do not name the starting device.
     session
@@ -187,6 +192,29 @@ fn terminal_session(item: &HistoryItem) -> Result<SnapshotSession, CoreError> {
     };
     session.last_version = seed_version(ended_ms, end_device, ended_by);
     Ok(session)
+}
+
+/// An end in the millisecond of its own start sorts after every seeded start in
+/// it. A timer that then ran out followed that end, so it was not stopped by it.
+fn activate_after_instant_ends(sessions: &mut BTreeMap<String, SnapshotSession>) {
+    let instant_ends: BTreeSet<i64> = sessions
+        .values()
+        .filter(|session| session.ended_at_ms == Some(session.started_at_ms))
+        .map(|session| session.started_at_ms)
+        .collect();
+    let ran_out = sessions.values_mut().filter(|session| {
+        session.status == "completed"
+            && session.terminal_event_id.is_none()
+            && instant_ends.contains(&session.started_at_ms)
+    });
+    for session in ran_out {
+        // The end identifies the change, as for a timer whose pauses moved it.
+        let id = session.ended_at_ms.unwrap_or(0).to_string();
+        let version = seed_version(session.started_at_ms, SEED_STATE_DEVICE, &id);
+        session.observations.insert((version.clone(), 0, true));
+        session.last_activation_version = version.clone();
+        session.last_version = version;
+    }
 }
 
 fn checked_limit_ms(planned_duration_ms: i64, open_ended: bool) -> Result<i64, CoreError> {
