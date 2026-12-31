@@ -76,7 +76,8 @@ impl SessionFacts {
     fn of(session: &SnapshotSession) -> Self {
         Self {
             boundaries: session_boundaries(session),
-            rank: (session.status != "superseded").then(|| session.last_version.clone()),
+            rank: (session.status != "superseded" && session.background_since().is_none())
+                .then(|| session.last_version.clone()),
             wide: !session.replaced_sessions.is_empty()
                 || effective_activation_version(session) < session.started_version,
         }

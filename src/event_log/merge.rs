@@ -623,6 +623,7 @@ fn merge_observations(
     winner.prior_finishes.extend(other.prior_finishes);
     winner.task_edits.extend(other.task_edits);
     winner.cleared_at = winner.cleared_at.take().max(other.cleared_at);
+    winner.background_end = winner.background_end.take().max(other.background_end);
     if winner.started_version != other.started_version {
         return;
     }
@@ -656,7 +657,7 @@ fn merge_observations(
 
 fn session_rank(
     session: &SnapshotSession,
-) -> (&VersionKey, bool, &VersionKey, u8, &VersionKey, i64) {
+) -> (&VersionKey, bool, &VersionKey, u8, &VersionKey, i64, i64) {
     let terminal_rank = match session.status.as_str() {
         "completed" => 3,
         "cancelled" => 2,
@@ -674,5 +675,6 @@ fn session_rank(
         terminal_rank,
         &session.last_activation_version,
         session.elapsed_at_anchor_ms,
+        session.planned_duration_ms,
     )
 }

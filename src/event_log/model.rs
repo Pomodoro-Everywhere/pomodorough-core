@@ -272,6 +272,10 @@ pub(crate) struct SnapshotSession {
     pub(crate) legacy_cancellations: std::collections::BTreeSet<VersionKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cleared_at: Option<VersionKey>,
+    // A seeded session that ended while another timer was current: its last
+    // change, and the last change of that timer. Later parts displace nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) background_end: Option<(VersionKey, VersionKey)>,
     // A v1 pause without an activation key is known only by its displacement boundary.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) legacy_pauses: std::collections::BTreeSet<(VersionKey, i64)>,
@@ -511,6 +515,13 @@ impl SnapshotSession {
 
     pub(crate) fn is_active(&self) -> bool {
         matches!(self.status.as_str(), "running" | "paused")
+    }
+
+    /// The version after which this session ran in the background. A change
+    /// after the seed brings the session back.
+    pub(crate) fn background_since(&self) -> Option<&VersionKey> {
+        let (end, since) = self.background_end.as_ref()?;
+        (*end == self.last_version).then_some(since)
     }
 }
 

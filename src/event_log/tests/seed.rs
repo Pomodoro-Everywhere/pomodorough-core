@@ -609,3 +609,113 @@ fn a_late_finish_keeps_the_time_of_a_timer_that_ran_out_after_an_instant_one() {
         }
     }
 }
+
+#[test]
+fn a_history_row_without_times_takes_them_from_the_current_timer() {
+    let (mut state, now_ms) = started("old");
+    let timer = &mut state["canonicalTimer"];
+    timer["status"] = json!("cancelled");
+    timer["elapsedAtAnchorMs"] = json!(10_000);
+    timer["anchorAt"] = json!("2025-12-26T06:01:00Z");
+    let started_at = timer["startedAt"].clone();
+    state["history"] = json!([{
+        "id": "old", "timerId": "old", "phase": "focus", "status": "cancelled",
+        "plannedDurationMs": 25 * MINUTE_MS, "endedAt": "2025-12-26T06:01:00Z",
+    }]);
+    let shown = reduce(Some(&seed(&state)), &[], now_ms);
+    assert_eq!(shown["canonicalTimer"]["elapsedAtAnchorMs"], 10_000);
+    assert_eq!(shown["canonicalTimer"]["startedAt"], started_at);
+    assert_eq!(shown["history"][0]["elapsedMs"], 10_000);
+}
+
+#[test]
+fn a_superseded_current_timer_does_not_bring_an_older_one_back() {
+    let (mut state, now_ms) = started("replaced");
+    state["canonicalTimer"]["status"] = json!("superseded");
+    state["history"] = json!([{
+        "id": "older", "timerId": "older", "phase": "focus", "status": "completed",
+        "plannedDurationMs": MINUTE_MS, "completedAt": "2025-12-26T05:01:00Z",
+        "elapsedMs": MINUTE_MS,
+    }]);
+    let snapshot = seed(&state);
+    assert_eq!(snapshot["currentTimerId"], json!(null));
+    let shown = reduce(Some(&snapshot), &[], now_ms);
+    assert_eq!(shown["canonicalTimer"], json!(null));
+    assert_eq!(shown["history"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn one_start_with_two_lengths_joins_the_same_in_any_order() {
+    let (short, now_ms) = started("break");
+    let mut long = short.clone();
+    long["canonicalTimer"]["plannedDurationMs"] = json!(50 * MINUTE_MS);
+    let (short, long) = (seed(&short), seed(&long));
+    for joined in [merge_snaps(&short, &long), merge_snaps(&long, &short)] {
+        let shown = reduce(Some(&joined), &[], now_ms);
+        assert_eq!(shown["canonicalTimer"]["plannedDurationMs"], 50 * MINUTE_MS);
+    }
+}
+
+/// A timer that one peer resumed at 65 s and still shows as running, because the
+/// older timer `b` was cancelled there at 100 s.
+fn resumed_and_outlasting() -> (Vec<Value>, Value) {
+    let action = |kind: &str| json!({ "type": kind, "timerId": "a", "observedElapsedMs": 20_000 });
+    let start = json!({
+        "type": "timer.start", "timerId": "a", "phase": "focus",
+        "plannedDurationMs": 25 * MINUTE_MS,
+    });
+    let events = vec![
+        ev("sa", "dev-a", 1, BASE_MS + 10_000, start),
+        ev("pa", "dev-b", 1, BASE_MS + 30_000, action("timer.pause")),
+        ev("ra", "dev-b", 2, BASE_MS + 65_000, action("timer.resume")),
+    ];
+    let mut running = reduce(None, &events, BASE_MS + 101_000);
+    running["history"] = json!([{
+        "id": "b", "timerId": "b", "phase": "focus", "status": "cancelled",
+        "commandId": "cb", "plannedDurationMs": 25 * MINUTE_MS, "elapsedMs": 1000,
+        "startedAt": "2025-12-26T06:00:00Z", "endedAt": "2025-12-26T06:01:40Z",
+    }]);
+    (events[..2].to_vec(), running)
+}
+
+#[test]
+fn an_older_end_does_not_undo_a_peers_later_change() {
+    let (shared, running) = resumed_and_outlasting();
+    let now_ms = BASE_MS + 101_000;
+    let running = seed(&running);
+    assert_eq!(
+        reduce(Some(&running), &[], now_ms)["canonicalTimer"]["status"],
+        "running"
+    );
+    for (kind, status) in [("timer.cancel", "cancelled"), ("timer.finish", "completed")] {
+        let mut events = shared.clone();
+        let end = json!({ "type": kind, "timerId": "a", "observedElapsedMs": 20_000 });
+        events.push(ev("ea", "dev-a", 2, BASE_MS + 70_000, end));
+        let ended = reduce(None, &events, now_ms);
+        let mut cleared = ended.clone();
+        cleared["canonicalTimer"] = json!(null);
+        let (ended, cleared) = (seed(&ended), seed(&cleared));
+        for joined in [merge_snaps(&running, &ended), merge_snaps(&ended, &running)] {
+            let timer = &reduce(Some(&joined), &[], now_ms)["canonicalTimer"];
+            assert_eq!(
+                (&timer["id"], &timer["status"]),
+                (&json!("a"), &json!(status))
+            );
+        }
+        for joined in [
+            merge_snaps(&running, &cleared),
+            merge_snaps(&cleared, &running),
+        ] {
+            let shown = reduce(Some(&joined), &[], now_ms);
+            assert_eq!(shown["canonicalTimer"], json!(null), "{kind}");
+            assert_eq!(shown["history"].as_array().unwrap().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn an_older_end_leaves_the_current_timers_last_change_alone() {
+    let (_, state) = resumed_and_outlasting();
+    let shown = reduce(Some(&seed(&state)), &[], BASE_MS + 101_000);
+    assert_eq!(shown["canonicalTimer"], state["canonicalTimer"]);
+}

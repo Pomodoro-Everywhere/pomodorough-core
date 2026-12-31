@@ -737,6 +737,7 @@ pub(super) fn new_started_session(args: &StartArgs) -> SnapshotSession {
         cancellations: BTreeSet::new(),
         legacy_cancellations: BTreeSet::new(),
         cleared_at: None,
+        background_end: None,
         legacy_pauses: Default::default(),
         prior_starts: BTreeSet::new(),
         prior_limits: BTreeSet::new(),
@@ -1342,6 +1343,9 @@ pub(super) fn session_boundaries(session: &SnapshotSession) -> BTreeSet<VersionK
     }
     if session.terminal_event_id.is_some() && session.superseded_by_timer_id.is_none() {
         boundaries.insert(session.last_version.clone());
+    }
+    if let Some(since) = session.background_since() {
+        boundaries.retain(|version| version <= since);
     }
     boundaries
 }

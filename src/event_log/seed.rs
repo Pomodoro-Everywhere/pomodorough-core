@@ -15,7 +15,7 @@ use super::model::{
     SnapshotAutoStart, SnapshotCompletion, SnapshotDuration, SnapshotPlan, SnapshotSelectedTask,
     SnapshotSession, SnapshotTask, VersionKey, elapsed_limit_ms,
 };
-use super::reducer::{StartArgs, elapsed_at_ms, new_started_session};
+use super::reducer::{StartArgs, new_started_session};
 use super::validate;
 
 // "!" sorts before every device ID that clients create, so a real edit wins
@@ -104,8 +104,13 @@ fn latest_change_ms(snapshot: &EventLogSnapshot) -> i64 {
 }
 
 fn seed_sessions(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(), CoreError> {
+    // A superseded timer lost to a newer one, so this state shows no timer.
+    let shown = state
+        .canonical_timer
+        .as_ref()
+        .filter(|timer| timer.status != "superseded");
     for item in &state.history {
-        let session = terminal_session(item)?;
+        let session = terminal_session(&with_timer_times(item, state.canonical_timer.as_ref()))?;
         let newer = snapshot
             .sessions
             .get(&session.timer_id)
@@ -122,7 +127,7 @@ fn seed_sessions(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(
         snapshot.sessions.insert(timer.id.clone(), session);
     }
     activate_after_instant_ends(&mut snapshot.sessions);
-    let Some(timer) = &state.canonical_timer else {
+    let Some(timer) = shown else {
         hide_latest_session(snapshot);
         return Ok(());
     };
@@ -137,11 +142,21 @@ fn seed_sessions(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(
     if let Some(intent) = &timer.last_intent {
         apply_last_intent(&mut session, intent)?;
     }
-    outlast_ended(&mut session, &snapshot.sessions);
+    end_in_background(&mut snapshot.sessions, &session);
     snapshot.current_timer_id = Some(session.timer_id.clone());
     snapshot.current_timer_version = session.last_version.clone();
     snapshot.sessions.insert(session.timer_id.clone(), session);
     Ok(())
+}
+
+/// Old rows can lack times that the timer itself still has.
+fn with_timer_times(item: &HistoryItem, timer: Option<&CanonicalTimer>) -> HistoryItem {
+    let mut item = item.clone();
+    if let Some(timer) = timer.filter(|timer| timer.id == item.timer_id) {
+        item.elapsed_ms = item.elapsed_ms.or(Some(timer.elapsed_at_anchor_ms));
+        item.started_at = item.started_at.or_else(|| timer.started_at.clone());
+    }
+    item
 }
 
 fn terminal_session(item: &HistoryItem) -> Result<SnapshotSession, CoreError> {
@@ -332,37 +347,16 @@ fn apply_last_intent(session: &mut SnapshotSession, intent: &Intent) -> Result<(
 }
 
 /// Sync v1 lets a device end an older timer after the current one took over. In
-/// the log the later change wins, so the current timer's last change moves after
-/// that end. Its time and status stay.
-fn outlast_ended(session: &mut SnapshotSession, ended: &BTreeMap<String, SnapshotSession>) {
-    let latest = ended
-        .values()
-        .filter(|other| other.status != "superseded")
-        .map(|other| &other.last_version)
-        .max();
-    let Some(latest) = latest else {
-        return;
-    };
-    if *latest < session.last_version {
-        return;
+/// the log the later change would take over, so that end is marked as one from
+/// the background. The current timer's own last change keeps its time, because a
+/// peer can have a later one.
+fn end_in_background(ended: &mut BTreeMap<String, SnapshotSession>, current: &SnapshotSession) {
+    let since = &current.last_version;
+    for other in ended.values_mut() {
+        if other.status != "superseded" && other.last_version >= *since {
+            other.background_end = Some((other.last_version.clone(), since.clone()));
+        }
     }
-    let version = VersionKey {
-        at_ms: latest.at_ms + 1,
-        ..session.last_version.clone()
-    };
-    if session.is_active() {
-        let running = session.status == "running";
-        let elapsed_ms = if running {
-            elapsed_at_ms(session, version.at_ms)
-        } else {
-            session.elapsed_at_anchor_ms
-        };
-        session
-            .observations
-            .insert((version.clone(), elapsed_ms, running));
-        session.last_activation_version = version.clone();
-    }
-    session.last_version = version;
 }
 
 fn observe(session: &mut SnapshotSession, version: VersionKey, kind: &str) {
