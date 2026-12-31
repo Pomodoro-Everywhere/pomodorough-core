@@ -719,3 +719,38 @@ fn an_older_end_leaves_the_current_timers_last_change_alone() {
     let shown = reduce(Some(&seed(&state)), &[], BASE_MS + 101_000);
     assert_eq!(shown["canonicalTimer"], state["canonicalTimer"]);
 }
+
+#[test]
+fn two_ends_of_an_older_timer_leave_the_running_one_alone() {
+    let ended_at = |status: &str, command_id: &str, minute: i64| {
+        let (mut state, _) = started("a");
+        state["history"] = json!([{
+            "id": "b", "timerId": "b", "phase": "focus", "status": status,
+            "commandId": command_id, "plannedDurationMs": 25 * MINUTE_MS, "elapsedMs": MINUTE_MS,
+            "startedAt": "2025-12-26T05:55:00Z", "endedAt": format!("2025-12-26T06:0{minute}:00Z"),
+        }]);
+        seed(&state)
+    };
+    let ends = [
+        ended_at("completed", "fin-1", 2),
+        ended_at("completed", "fin-2", 3),
+        ended_at("cancelled", "can-2", 3),
+        ended_at("cancelled", "can-3", 4),
+    ];
+    for (left, right) in ends
+        .iter()
+        .flat_map(|one| ends.iter().map(move |two| (one, two)))
+    {
+        let shown = reduce(
+            Some(&merge_snaps(left, right)),
+            &[],
+            BASE_MS + 5 * MINUTE_MS,
+        );
+        let timer = &shown["canonicalTimer"];
+        assert_eq!(
+            (&timer["id"], &timer["status"]),
+            (&json!("a"), &json!("running"))
+        );
+        assert_eq!(shown["history"].as_array().unwrap().len(), 1);
+    }
+}

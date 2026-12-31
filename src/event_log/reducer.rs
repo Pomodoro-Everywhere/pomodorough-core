@@ -737,7 +737,7 @@ pub(super) fn new_started_session(args: &StartArgs) -> SnapshotSession {
         cancellations: BTreeSet::new(),
         legacy_cancellations: BTreeSet::new(),
         cleared_at: None,
-        background_end: None,
+        background_ends: BTreeSet::new(),
         legacy_pauses: Default::default(),
         prior_starts: BTreeSet::new(),
         prior_limits: BTreeSet::new(),

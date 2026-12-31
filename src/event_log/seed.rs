@@ -354,7 +354,7 @@ fn end_in_background(ended: &mut BTreeMap<String, SnapshotSession>, current: &Sn
     let since = &current.last_version;
     for other in ended.values_mut() {
         if other.status != "superseded" && other.last_version >= *since {
-            other.background_end = Some((other.last_version.clone(), since.clone()));
+            other.background_ends = [(other.last_version.clone(), since.clone())].into();
         }
     }
 }

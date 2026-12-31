@@ -90,7 +90,7 @@ fn validate_snapshot_sessions<'a>(
             validate_timestamp_ms(key.at_ms, "clear atMs")?;
         }
         for key in session
-            .background_end
+            .background_ends
             .iter()
             .flat_map(|(end, at)| [end, at])
         {
