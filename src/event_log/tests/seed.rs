@@ -224,6 +224,28 @@ fn a_seeded_running_timer_takes_later_events() {
 }
 
 #[test]
+fn an_open_ended_focus_keeps_more_than_four_hours() {
+    let five_hours_ms = 300 * MINUTE_MS;
+    let now_ms = BASE_MS + five_hours_ms;
+    let start = json!({
+        "type": "timer.start", "timerId": "long", "phase": "focus",
+        "plannedDurationMs": 25 * MINUTE_MS, "openEnded": true,
+    });
+    let start = ev("start", "dev-a", 1, BASE_MS, start);
+    for kind in ["pause", "finish", "cancel"] {
+        let mut action = json!({"type": format!("timer.{kind}"), "timerId": "long"});
+        if kind != "finish" {
+            action["observedElapsedMs"] = json!(five_hours_ms);
+        }
+        let events = [start.clone(), ev(kind, "dev-a", 2, now_ms, action)];
+        let state = reduce(None, &events, now_ms);
+        assert_eq!(state["canonicalTimer"]["elapsedAtAnchorMs"], five_hours_ms);
+        let shown = reduce(Some(&seed(&state)), &[], now_ms);
+        assert_eq!(visible(&shown), visible(&state), "{kind}");
+    }
+}
+
+#[test]
 fn a_start_after_the_seed_replaces_the_seeded_timer() {
     let (state, now_ms) = started("running");
     let start = json!({
@@ -305,4 +327,70 @@ fn a_state_that_cannot_seed_a_whole_log_is_refused() {
     assert!(title.contains("task identity"), "{title}");
     refused("durationsMs", json!({"focus": 0}));
     refused("durationsMs", json!({"nap": MINUTE_MS}));
+}
+
+/// A resume from a device with a slow clock moves the end before the planned one.
+#[test]
+fn an_early_end_of_a_timer_that_ran_out_joins_the_same_in_any_order() {
+    let action = |id: &str, minutes: i64| {
+        json!({
+            "type": "timer.start", "timerId": id, "phase": "focus",
+            "plannedDurationMs": minutes * MINUTE_MS,
+        })
+    };
+    let start = ev("start", "dev-a", 1, BASE_MS, action("ended", 1));
+    let resume = json!({
+        "type": "timer.resume", "timerId": "ended", "observedElapsedMs": 20_000,
+    });
+    let resume = ev("resume", "dev-b", 1, BASE_MS + 1, resume);
+    let next_ms = BASE_MS + 5 * MINUTE_MS;
+    let next = ev("next", "dev-a", 2, next_ms, action("next", 25));
+    let planned = reduce(None, &[start.clone(), next.clone()], next_ms);
+    let early = reduce(None, &[start, resume, next], next_ms);
+    assert_ne!(planned["history"], early["history"]);
+    let (planned, early) = (seed(&planned), seed(&early));
+    let shown = |one, other| visible(&reduce(Some(&merge_snaps(one, other)), &[], next_ms));
+    assert_eq!(shown(&planned, &early), shown(&early, &planned));
+}
+
+/// Imported history can reuse a timer ID. One peer knows who restarted the
+/// timer, one lists only the ended row and one knows only the earlier start.
+#[test]
+fn a_restarted_timer_names_its_starter_however_seeds_are_grouped() {
+    let event = |device: &str, seq: i64, after_ms: i64, action: Value| {
+        ev(
+            &format!("{device}-{seq}"),
+            device,
+            seq,
+            BASE_MS + after_ms,
+            action,
+        )
+    };
+    let begin = |id: &str| {
+        json!({
+            "type": "timer.start", "timerId": id, "phase": "focus",
+            "plannedDurationMs": 25 * MINUTE_MS,
+        })
+    };
+    let first = event("dev-b", 1, 0, begin("reused"));
+    let restart = event("dev-c", 1, 200_000, begin("reused"));
+    let next = event("dev-c", 2, 250_000, begin("next"));
+    let pause = json!({
+        "type": "timer.pause", "timerId": "reused", "observedElapsedMs": 100_000,
+    });
+    let pause = event("dev-b", 2, 300_000, pause);
+    let known = [
+        vec![first.clone(), restart.clone(), next],
+        vec![first.clone(), pause],
+        vec![first, restart],
+    ];
+    let [ended, paused, restarted] = known.map(|events| {
+        let until_ms = events.last().unwrap()["atMs"].as_i64().unwrap();
+        seed(&reduce(None, &events, until_ms))
+    });
+    let left = merge_snaps(&merge_snaps(&ended, &paused), &restarted);
+    let right = merge_snaps(&ended, &merge_snaps(&paused, &restarted));
+    let starter = |snapshot: &Value| snapshot["sessions"]["reused"]["startedByDeviceId"].clone();
+    assert_eq!(starter(&right), "dev-c");
+    assert_eq!(starter(&left), "dev-c");
 }

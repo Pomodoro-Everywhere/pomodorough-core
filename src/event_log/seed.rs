@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::sync_projection::{Task, is_canonical_task_identity};
-use crate::timer::{CanonicalTimer, HistoryItem, Intent, elapsed_limit_ms, parse_time};
+use crate::timer::{CanonicalTimer, HistoryItem, Intent, parse_time};
 use crate::{CoreError, check_input_len};
 
 use super::model::{
     EventLogSnapshot, MAX_SNAPSHOT_BYTES, ProjectedTaskCompletion, ProjectedTaskPlan,
     SnapshotAutoStart, SnapshotCompletion, SnapshotDuration, SnapshotPlan, SnapshotSelectedTask,
-    SnapshotSession, SnapshotTask, VersionKey,
+    SnapshotSession, SnapshotTask, VersionKey, elapsed_limit_ms,
 };
 use super::reducer::{StartArgs, new_started_session};
 use super::validate;
@@ -111,7 +111,10 @@ fn seed_sessions(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(
         }
         None => terminal_session(&history_item_of(timer))?,
     };
-    name_starter(&mut session, &timer.started_by_device_id);
+    // History rows do not name the starting device.
+    session
+        .started_by_device_id
+        .clone_from(&timer.started_by_device_id);
     if let Some(intent) = &timer.last_intent {
         apply_last_intent(&mut session, intent)?;
     }
@@ -144,7 +147,7 @@ fn terminal_session(item: &HistoryItem) -> Result<SnapshotSession, CoreError> {
         ("completed", None) => {
             // Nobody ended a timer that ran out, so its start stays the last
             // change. Pauses move the end, and peers must see different ends.
-            if ended_ms - started_ms > limit {
+            if ended_ms - started_ms != limit {
                 let id = ended_ms.to_string();
                 session.last_version = seed_version(started_ms, SEED_STATE_DEVICE, &id);
             }
@@ -183,9 +186,8 @@ fn active_session(
     ended: &BTreeMap<String, SnapshotSession>,
 ) -> Result<SnapshotSession, CoreError> {
     let anchor_ms = parse_ms(&timer.anchor_at)?;
-    let elapsed_ms = timer
-        .elapsed_at_anchor_ms
-        .clamp(0, timer.elapsed_limit_ms());
+    let limit = elapsed_limit_ms(timer.planned_duration_ms, timer.open_ended);
+    let elapsed_ms = timer.elapsed_at_anchor_ms.clamp(0, limit);
     let started_ms = match &timer.started_at {
         Some(started_at) => parse_ms(started_at)?,
         None => (anchor_ms - elapsed_ms).max(1),
@@ -218,16 +220,6 @@ fn active_session(
         observe(&mut session, version, kind);
     }
     Ok(session)
-}
-
-/// History rows do not name the starting device. A version that names it makes
-/// the named start win over a peer's row for the same timer.
-fn name_starter(session: &mut SnapshotSession, device_id: &str) {
-    session.started_by_device_id = device_id.to_owned();
-    if session.status == "completed" && session.terminal_event_id.is_none() {
-        let id = format!("{}:{}", session.anchor_at_ms, digest(device_id.as_bytes()));
-        session.last_version = seed_version(session.started_at_ms, SEED_STATE_DEVICE, &id);
-    }
 }
 
 /// The row that history has for an ended timer. Old state can lack the row.

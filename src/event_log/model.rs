@@ -15,6 +15,16 @@ pub(crate) const MIN_PLAN_MS: i64 = 60_000;
 pub(crate) const MAX_PLAN_MS: i64 = 14_400_000;
 pub(crate) const MAX_OPEN_ENDED_MS: i64 = 86_400_000;
 
+/// The most elapsed time a session in the log can record. An open-ended focus
+/// may run longer here than the limit that Sync v1 has in `timer`.
+pub(crate) fn elapsed_limit_ms(planned_duration_ms: i64, open_ended: bool) -> i64 {
+    if open_ended {
+        MAX_OPEN_ENDED_MS
+    } else {
+        planned_duration_ms
+    }
+}
+
 pub(crate) type VectorClock = BTreeMap<String, i64>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
@@ -496,11 +506,7 @@ impl SnapshotSession {
     }
 
     pub(crate) fn elapsed_limit_ms(&self) -> i64 {
-        if self.open_ended {
-            MAX_OPEN_ENDED_MS
-        } else {
-            self.planned_duration_ms
-        }
+        elapsed_limit_ms(self.planned_duration_ms, self.open_ended)
     }
 
     pub(crate) fn is_active(&self) -> bool {

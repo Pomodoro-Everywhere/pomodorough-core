@@ -626,6 +626,10 @@ fn merge_observations(
     if winner.started_version != other.started_version {
         return;
     }
+    // Seeded history does not name the starter, and its placeholder sorts first.
+    if other.started_by_device_id > winner.started_by_device_id {
+        winner.started_by_device_id = other.started_by_device_id;
+    }
     winner.observations.extend(other.observations);
     winner.legacy_pauses.extend(other.legacy_pauses);
     winner.cancellations.extend(other.cancellations);
