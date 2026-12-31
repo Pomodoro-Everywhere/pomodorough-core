@@ -394,3 +394,54 @@ fn a_restarted_timer_names_its_starter_however_seeds_are_grouped() {
     assert_eq!(starter(&right), "dev-c");
     assert_eq!(starter(&left), "dev-c");
 }
+
+/// Sync v1 lets a device end an older timer after the current one took over.
+#[test]
+fn the_current_timer_stays_when_an_older_one_ended_later() {
+    let iso = |after_ms: i64| {
+        let time = chrono::DateTime::from_timestamp_millis(BASE_MS + after_ms).unwrap();
+        time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let ended = json!({
+        "id": "older", "timerId": "older", "commandId": "cancel-older", "phase": "focus",
+        "status": "cancelled", "plannedDurationMs": 25 * MINUTE_MS, "elapsedMs": MINUTE_MS,
+        "startedAt": iso(0), "endedAt": iso(7 * MINUTE_MS),
+    });
+    let now_ms = BASE_MS + 8 * MINUTE_MS;
+    for (status, kind, anchor, elapsed) in [
+        ("running", "start", 5, 0),
+        ("running", "resume", 6, 1),
+        ("paused", "pause", 6, 1),
+        ("completed", "start", 6, 1),
+    ] {
+        // The ended timer ran out.
+        let planned = if status == "completed" { 1 } else { 25 };
+        let state = json!({ "history": [ended], "canonicalTimer": {
+            "id": "current", "phase": "focus", "status": status,
+            "plannedDurationMs": planned * MINUTE_MS, "elapsedAtAnchorMs": elapsed * MINUTE_MS,
+            "startedAt": iso(5 * MINUTE_MS), "anchorAt": iso(anchor * MINUTE_MS),
+            "startedByDeviceId": "dev-a",
+            "lastIntent": { "type": kind, "commandId": "last", "occurredAt": iso(anchor * MINUTE_MS) },
+        }});
+        let shown = reduce(Some(&seed(&state)), &[], now_ms);
+        assert_eq!(shown["canonicalTimer"]["id"], "current", "{kind}");
+        for field in ["status", "anchorAt", "elapsedAtAnchorMs"] {
+            let expected = &state["canonicalTimer"][field];
+            assert_eq!(&shown["canonicalTimer"][field], expected, "{kind} {field}");
+        }
+        let older = shown["history"].as_array().unwrap().iter();
+        let older: Vec<_> = older.filter(|row| row["id"] == "older").collect();
+        assert_eq!(older.len(), 1, "{kind}");
+        assert_eq!(older[0]["status"], "cancelled", "{kind}");
+    }
+}
+
+#[test]
+fn a_negative_planned_duration_is_refused() {
+    let (running, _) = started("timer");
+    let mut state = json!({ "canonicalTimer": running["canonicalTimer"] });
+    state["canonicalTimer"]["plannedDurationMs"] = json!(-1);
+    assert!(try_seed(&state).is_err());
+    state["canonicalTimer"]["status"] = json!("completed");
+    assert!(try_seed(&state).is_err());
+}

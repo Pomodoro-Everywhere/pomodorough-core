@@ -15,7 +15,7 @@ use super::model::{
     SnapshotAutoStart, SnapshotCompletion, SnapshotDuration, SnapshotPlan, SnapshotSelectedTask,
     SnapshotSession, SnapshotTask, VersionKey, elapsed_limit_ms,
 };
-use super::reducer::{StartArgs, new_started_session};
+use super::reducer::{StartArgs, elapsed_at_ms, new_started_session};
 use super::validate;
 
 // "!" sorts before every device ID that clients create, so a real edit wins
@@ -118,6 +118,7 @@ fn seed_sessions(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(
     if let Some(intent) = &timer.last_intent {
         apply_last_intent(&mut session, intent)?;
     }
+    outlast_ended(&mut session, &snapshot.sessions);
     snapshot.current_timer_id = Some(session.timer_id.clone());
     snapshot.current_timer_version = session.last_version.clone();
     snapshot.sessions.insert(session.timer_id.clone(), session);
@@ -126,7 +127,7 @@ fn seed_sessions(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(
 
 fn terminal_session(item: &HistoryItem) -> Result<SnapshotSession, CoreError> {
     let ended_ms = parse_ms(item.recorded_end()?)?;
-    let limit = elapsed_limit_ms(item.planned_duration_ms, item.open_ended);
+    let limit = checked_limit_ms(item.planned_duration_ms, item.open_ended)?;
     let elapsed_ms = item.counted_elapsed_ms().clamp(0, limit);
     let started_ms = recorded_start_ms(item, ended_ms, elapsed_ms)?;
     let mut session = new_started_session(&StartArgs {
@@ -174,6 +175,13 @@ fn terminal_session(item: &HistoryItem) -> Result<SnapshotSession, CoreError> {
     Ok(session)
 }
 
+fn checked_limit_ms(planned_duration_ms: i64, open_ended: bool) -> Result<i64, CoreError> {
+    if planned_duration_ms < 1 {
+        return Err(CoreError::InvalidInput("invalid seed timer plan".into()));
+    }
+    Ok(elapsed_limit_ms(planned_duration_ms, open_ended))
+}
+
 fn recorded_start_ms(item: &HistoryItem, ended_ms: i64, elapsed_ms: i64) -> Result<i64, CoreError> {
     match &item.started_at {
         Some(started_at) => Ok(parse_ms(started_at)?.min(ended_ms)),
@@ -186,7 +194,7 @@ fn active_session(
     ended: &BTreeMap<String, SnapshotSession>,
 ) -> Result<SnapshotSession, CoreError> {
     let anchor_ms = parse_ms(&timer.anchor_at)?;
-    let limit = elapsed_limit_ms(timer.planned_duration_ms, timer.open_ended);
+    let limit = checked_limit_ms(timer.planned_duration_ms, timer.open_ended)?;
     let elapsed_ms = timer.elapsed_at_anchor_ms.clamp(0, limit);
     let started_ms = match &timer.started_at {
         Some(started_at) => parse_ms(started_at)?,
@@ -274,6 +282,40 @@ fn apply_last_intent(session: &mut SnapshotSession, intent: &Intent) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Sync v1 lets a device end an older timer after the current one took over. In
+/// the log the later change wins, so the current timer's last change moves after
+/// that end. Its time and status stay.
+fn outlast_ended(session: &mut SnapshotSession, ended: &BTreeMap<String, SnapshotSession>) {
+    let latest = ended
+        .values()
+        .filter(|other| other.status != "superseded")
+        .map(|other| &other.last_version)
+        .max();
+    let Some(latest) = latest else {
+        return;
+    };
+    if *latest < session.last_version {
+        return;
+    }
+    let version = VersionKey {
+        at_ms: latest.at_ms + 1,
+        ..session.last_version.clone()
+    };
+    if session.is_active() {
+        let running = session.status == "running";
+        let elapsed_ms = if running {
+            elapsed_at_ms(session, version.at_ms)
+        } else {
+            session.elapsed_at_anchor_ms
+        };
+        session
+            .observations
+            .insert((version.clone(), elapsed_ms, running));
+        session.last_activation_version = version.clone();
+    }
+    session.last_version = version;
 }
 
 fn observe(session: &mut SnapshotSession, version: VersionKey, kind: &str) {

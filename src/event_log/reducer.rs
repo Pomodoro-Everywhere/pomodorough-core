@@ -1545,7 +1545,7 @@ pub(super) fn auto_complete_session(session: &mut SnapshotSession, at_ms: i64) -
     true
 }
 
-fn elapsed_at_ms(session: &SnapshotSession, at_ms: i64) -> i64 {
+pub(super) fn elapsed_at_ms(session: &SnapshotSession, at_ms: i64) -> i64 {
     let delta = at_ms.saturating_sub(session.anchor_at_ms).max(0);
     session
         .elapsed_at_anchor_ms
