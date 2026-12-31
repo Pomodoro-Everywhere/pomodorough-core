@@ -148,6 +148,8 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
   - Later events win over a seed. Between two seeds, the later start, end, task completion or day plan wins. Tasks, durations, automatic breaks and the selected task carry no edit time in the projection, so the join keeps both task lists and otherwise picks one value the same way on every peer. A task deleted on one peer before the move can return from another.
   - A projection does not say which device started an ended timer. Seeded history shows `!seed:start` there, except for the current timer.
   - The projection's current timer stays current. When another timer ended after the current timer's last change, that change moves to one millisecond after the end, and `lastIntent.occurredAt` shows it. The status, start, anchor and elapsed time stay.
+  - `compactedAtMs` is the time of the latest change in the state. Date later edits after it.
+  - Task completions and day plans follow the rules of the shared task lists. A mark or plan from before those lists were shared can have `updatedAtMs: 0`.
   - A state with `historySegments` is refused, because its projection is incomplete.
 
 ## 7. Bounded Snapshots & Immutable History Segments

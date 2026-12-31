@@ -26,6 +26,8 @@ const SEED_START_DEVICE: &str = "!seed:start";
 /// The end of a timer that ended in the millisecond it started.
 const SEED_INSTANT_END_DEVICE: &str = "!seed:start-end";
 const SEED_STATE_DEVICE: &str = "!seed:state";
+/// Keeps a paused copy apart from a running one with the same anchor time.
+const SEED_PAUSED_DEVICE: &str = "!seed:state-paused";
 /// Settings and tasks have no edit time in the projection. Any real edit is later.
 const UNDATED_MS: i64 = 1;
 
@@ -75,6 +77,7 @@ pub(crate) fn seed_snapshot_v1_json(raw: &str) -> Result<String, CoreError> {
     seed_sessions(&mut snapshot, &state)?;
     seed_tasks(&mut snapshot, &state)?;
     seed_settings(&mut snapshot, &state)?;
+    snapshot.compacted_at_ms = latest_change_ms(&snapshot);
     let content = serde_json::to_vec(&snapshot)?;
     if content.len() > MAX_SNAPSHOT_BYTES {
         return Err(CoreError::InvalidInput(
@@ -87,6 +90,17 @@ pub(crate) fn seed_snapshot_v1_json(raw: &str) -> Result<String, CoreError> {
     snapshot.vector_clock.insert(clock_entry, 1);
     validate::validate_snapshot(&snapshot)?;
     Ok(serde_json::to_string(&SeedOutput { snapshot })?)
+}
+
+/// Clients date a later edit after this time, so that the edit wins.
+fn latest_change_ms(snapshot: &EventLogSnapshot) -> i64 {
+    let sessions = snapshot.sessions.values().map(|session| {
+        let changed_ms = session.last_version.at_ms.max(session.anchor_at_ms);
+        changed_ms.max(session.ended_at_ms.unwrap_or(0))
+    });
+    let completions = snapshot.completions.values().map(|item| item.version.at_ms);
+    let plans = snapshot.plans.values().map(|item| item.version.at_ms);
+    sessions.chain(completions).chain(plans).max().unwrap_or(0)
 }
 
 fn seed_sessions(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(), CoreError> {
@@ -224,7 +238,12 @@ fn active_session(
             (true, _) => "resume",
             _ => "pause",
         };
-        let version = seed_version(anchor_ms, SEED_STATE_DEVICE, &timer.id);
+        let device = if running {
+            SEED_STATE_DEVICE
+        } else {
+            SEED_PAUSED_DEVICE
+        };
+        let version = seed_version(anchor_ms, device, &timer.id);
         observe(&mut session, version, kind);
     }
     Ok(session)
@@ -329,6 +348,8 @@ fn observe(session: &mut SnapshotSession, version: VersionKey, kind: &str) {
 
 /// The state shows no timer, so its latest one was cleared. Only that session
 /// is marked: a log-wide mark would also hide a peer's older running timer.
+/// The mark is not before the end: a timer that ran out ended after its last
+/// change, and a peer can still have a resume from between them.
 fn hide_latest_session(snapshot: &mut EventLogSnapshot) {
     let latest = snapshot
         .sessions
@@ -338,7 +359,9 @@ fn hide_latest_session(snapshot: &mut EventLogSnapshot) {
             (&left.last_version, &left.timer_id).cmp(&(&right.last_version, &right.timer_id))
         });
     if let Some(session) = latest {
-        session.cleared_at = Some(session.last_version.clone());
+        let ended_ms = session.ended_at_ms.unwrap_or(0);
+        let at_end = seed_version(ended_ms, SEED_DEVICE, &session.timer_id);
+        session.cleared_at = Some(session.last_version.clone().max(at_end));
     }
 }
 
@@ -356,21 +379,28 @@ fn seed_tasks(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(), 
     }
     for completion in &state.task_completions {
         validate::validate_id(&completion.task_id, "completion taskId")?;
+        // Only a mark from before the lists were shared has no edit time.
+        let undated_allowed = completion.done;
         let item = SnapshotCompletion {
             done: completion.done,
-            version: edit_version(completion.updated_at_ms, &completion.edit_id)?,
+            version: edit_version(
+                completion.updated_at_ms,
+                &completion.edit_id,
+                undated_allowed,
+            )?,
         };
         snapshot
             .completions
             .insert(completion.task_id.clone(), item);
     }
     for plan in &state.task_plans {
-        validate::validate_id(&plan.task_id, "plan taskId")?;
+        validate::validate_task_plan(&plan.task_id, plan.day.as_deref(), plan.rank, plan.estimate)?;
+        let undated_allowed = plan.day.is_some() || plan.estimate.is_some();
         let item = SnapshotPlan {
             day: plan.day.clone(),
             rank: plan.rank,
             estimate: plan.estimate,
-            version: edit_version(plan.updated_at_ms, &plan.edit_id)?,
+            version: edit_version(plan.updated_at_ms, &plan.edit_id, undated_allowed)?,
         };
         snapshot.plans.insert(plan.task_id.clone(), item);
     }
@@ -421,9 +451,11 @@ fn undated(value: &str) -> VersionKey {
     seed_version(UNDATED_MS, SEED_DEVICE, value)
 }
 
-fn edit_version(at_ms: i64, edit_id: &str) -> Result<VersionKey, CoreError> {
+fn edit_version(at_ms: i64, edit_id: &str, undated_allowed: bool) -> Result<VersionKey, CoreError> {
     validate::validate_id(edit_id, "editId")?;
-    validate::validate_timestamp_ms(at_ms, "updatedAtMs")?;
+    if at_ms != 0 || !undated_allowed {
+        validate::validate_timestamp_ms(at_ms, "updatedAtMs")?;
+    }
     Ok(seed_version(at_ms, SEED_DEVICE, edit_id))
 }
 

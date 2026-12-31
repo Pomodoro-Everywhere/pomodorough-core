@@ -445,3 +445,131 @@ fn a_negative_planned_duration_is_refused() {
     state["canonicalTimer"]["status"] = json!("completed");
     assert!(try_seed(&state).is_err());
 }
+
+#[test]
+fn a_seed_carries_the_time_of_its_latest_change() {
+    let (mut state, _) = started("running");
+    let compacted_at_ms = |state: &Value| seed(state)["compactedAtMs"].as_i64().unwrap();
+    assert_eq!(compacted_at_ms(&state), BASE_MS);
+    let task_id = task_id_for("Alpha");
+    state["taskCompletions"] = json!([{
+        "taskId": task_id, "done": true, "editId": "done", "updatedAtMs": BASE_MS + 7,
+    }]);
+    assert_eq!(compacted_at_ms(&state), BASE_MS + 7);
+    state["taskPlans"] = json!([{
+        "taskId": task_id, "day": "2025-12-26", "rank": 0, "estimate": null,
+        "editId": "plan", "updatedAtMs": BASE_MS + 9,
+    }]);
+    assert_eq!(compacted_at_ms(&state), BASE_MS + 9);
+    // A timer that ran out ended after its last change.
+    let timer = &mut state["canonicalTimer"];
+    timer["status"] = json!("completed");
+    timer["elapsedAtAnchorMs"] = timer["plannedDurationMs"].clone();
+    timer["anchorAt"] = json!("2025-12-26T06:25:00.000Z");
+    assert_eq!(compacted_at_ms(&state), BASE_MS + 25 * MINUTE_MS);
+}
+
+/// Old rows can lack the last intent, so nothing else tells the copies apart.
+#[test]
+fn a_pause_and_a_resume_in_one_millisecond_join_the_same_in_any_order() {
+    let (mut running, now_ms) = started("timer");
+    let timer = &mut running["canonicalTimer"];
+    timer["elapsedAtAnchorMs"] = json!(MINUTE_MS);
+    timer["anchorAt"] = json!("2025-12-26T06:01:00.000Z");
+    timer["lastIntent"] = json!(null);
+    let mut paused = running.clone();
+    paused["canonicalTimer"]["status"] = json!("paused");
+    let (running, paused) = (seed(&running), seed(&paused));
+    let joined = merge_snaps(&running, &paused);
+    assert_eq!(joined, merge_snaps(&paused, &running));
+    let shown = reduce(Some(&joined), &[], now_ms + MINUTE_MS);
+    assert_eq!(shown["canonicalTimer"]["status"], "paused");
+}
+
+#[test]
+fn a_cleared_timer_that_ran_out_stays_hidden_from_a_peer_that_still_runs_it() {
+    let action =
+        |kind: &str| json!({ "type": kind, "timerId": "timer", "observedElapsedMs": MINUTE_MS });
+    let events = [
+        ev(
+            "start",
+            "dev-a",
+            1,
+            BASE_MS,
+            json!({
+                "type": "timer.start", "timerId": "timer", "phase": "focus",
+                "plannedDurationMs": 25 * MINUTE_MS,
+            }),
+        ),
+        ev(
+            "pause",
+            "dev-a",
+            2,
+            BASE_MS + MINUTE_MS,
+            action("timer.pause"),
+        ),
+        ev(
+            "resume",
+            "dev-a",
+            3,
+            BASE_MS + 2 * MINUTE_MS,
+            action("timer.resume"),
+        ),
+    ];
+    let running = reduce(None, &events, BASE_MS + 3 * MINUTE_MS);
+    let now_ms = BASE_MS + 30 * MINUTE_MS;
+    let mut cleared = reduce(None, &events, now_ms);
+    assert_eq!(cleared["canonicalTimer"]["status"], "completed");
+    cleared["canonicalTimer"] = json!(null);
+    let (running, cleared) = (seed(&running), seed(&cleared));
+    for joined in [
+        merge_snaps(&running, &cleared),
+        merge_snaps(&cleared, &running),
+    ] {
+        let shown = reduce(Some(&joined), &[], now_ms);
+        assert_eq!(shown["canonicalTimer"], json!(null));
+        assert_eq!(shown["history"][0]["status"], "completed");
+    }
+}
+
+#[test]
+fn task_edits_follow_the_rules_of_the_shared_task_lists() {
+    let task_id = task_id_for("Alpha");
+    let tasks = json!([{ "id": task_id, "title": "Alpha" }]);
+    let completion = |done: bool, at_ms: i64| {
+        json!({ "tasks": tasks, "taskCompletions": [{
+            "taskId": task_id, "done": done, "editId": "edit", "updatedAtMs": at_ms,
+        }]})
+    };
+    let plan = |day: Value, rank: i64, estimate: Value, at_ms: i64| {
+        json!({ "tasks": tasks, "taskPlans": [{
+            "taskId": task_id, "day": day, "rank": rank, "estimate": estimate,
+            "editId": "edit", "updatedAtMs": at_ms,
+        }]})
+    };
+    let (day, none) = (json!("2025-12-26"), json!(null));
+    // An edit from before the lists were shared has no time.
+    for state in [
+        completion(true, 0),
+        plan(day.clone(), 3, none.clone(), 0),
+        plan(none.clone(), 0, json!(12), 0),
+        plan(none.clone(), 0, none.clone(), BASE_MS),
+    ] {
+        let shown = reduce(Some(&seed(&state)), &[], BASE_MS);
+        for (field, rows) in state.as_object().unwrap() {
+            assert_eq!(&shown[field], rows);
+        }
+    }
+    for refused in [
+        completion(false, 0),
+        completion(true, -1),
+        plan(none.clone(), 0, none.clone(), 0),
+        plan(day.clone(), 0, none.clone(), -1),
+        plan(json!("2025-13-26"), 0, none.clone(), BASE_MS),
+        plan(none.clone(), 1, none.clone(), BASE_MS),
+        plan(day.clone(), 1 << 53, none.clone(), BASE_MS),
+        plan(day.clone(), 0, json!(13), BASE_MS),
+    ] {
+        assert!(try_seed(&refused).is_err(), "{refused}");
+    }
+}

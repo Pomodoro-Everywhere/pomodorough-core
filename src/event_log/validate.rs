@@ -461,7 +461,7 @@ fn validate_task_rename(task_id: &str, new_task_id: &str, title: &str) -> Result
     Ok(())
 }
 
-fn validate_task_plan(
+pub(super) fn validate_task_plan(
     task_id: &str,
     day: Option<&str>,
     rank: i64,
