@@ -50,7 +50,7 @@ fn late_finished_plan_end(
     Ok(reduced.state.sessions.get(focus_id).and_then(|focus| {
         let ran_out = focus.elapsed_at_anchor_ms >= focus.elapsed_limit_ms();
         let ended = focus.ended_at_ms?;
-        (focus.explicitly_finished() && ran_out && ended < focus.last_version.at_ms)
-            .then_some(ended)
+        let late = focus.explicitly_finished() && ended < focus.last_version.at_ms;
+        (focus.phase == "focus" && ran_out && late).then_some(ended)
     }))
 }

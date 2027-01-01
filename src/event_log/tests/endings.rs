@@ -288,6 +288,22 @@ fn recorded_break_keeps_its_own_time_without_a_late_finish() {
 }
 
 #[test]
+fn recorded_break_after_another_break_keeps_its_own_time() {
+    let late = BASE_MS + PLAN_MS + 120_000;
+    let mut first = focus_start("first");
+    first["phase"] = json!("short_break");
+    let engine = record(
+        &json!({"deviceId": "dev-a"}),
+        &[
+            (BASE_MS, first),
+            (late, finish_action("first")),
+            (late, break_after("first", "long_break")),
+        ],
+    );
+    assert_eq!(break_at(&engine), late + 1);
+}
+
+#[test]
 fn recorded_break_finds_its_focus_in_a_compacted_log() {
     let ended = BASE_MS + PLAN_MS;
     let reopened = ended + 120_000;
