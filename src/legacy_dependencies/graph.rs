@@ -326,7 +326,7 @@ fn pending_generated(
     edge["generatedBreak"] = json!(true);
     edge["sourceDayStart"] = bounds["sourceDayStart"].clone();
     edge["sourceDayEnd"] = bounds["sourceDayEnd"].clone();
-    let phase = evidence::expected_phase(projection, source, &bounds)?;
+    let phase = evidence::expected_phase(projection, source, parent, &bounds)?;
     let duration =
         break_length::after_row(&phase, &input.workspace["base"]["durationsMs"], source)?;
     if frozen_payload_requires_decision(context, parent, child, (&phase, duration)) {
@@ -516,7 +516,7 @@ fn discharge(
         );
         return Ok(());
     };
-    let phase = evidence::expected_phase(&input.workspace["base"], source, &bounds)?;
+    let phase = evidence::expected_phase(&input.workspace["base"], source, saved, &bounds)?;
     let durations = &input.workspace["base"]["durationsMs"];
     if child["phase"] != phase
         || child["plannedDurationMs"] != break_length::after_row(&phase, durations, source)?

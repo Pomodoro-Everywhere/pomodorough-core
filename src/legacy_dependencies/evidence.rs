@@ -332,9 +332,17 @@ pub(super) fn completion_time(source: &Value) -> Result<DateTime<Utc>, CoreError
 pub(super) fn expected_phase(
     projection: &Value,
     source: &Value,
+    finish: &Value,
     bounds: &Value,
 ) -> Result<String, CoreError> {
     let source_at = completion_time(source)?;
+    let finished_at = time(finish)?;
+    let day = (
+        crate::timer::parse_time(bounds["sourceDayStart"].as_str().unwrap())?,
+        crate::timer::parse_time(bounds["sourceDayEnd"].as_str().unwrap())?,
+    );
+    // A break on the day of a later Finish counts the focuses that the day had then.
+    let ended_before_day = source_at < day.0;
     let key = source["commandId"].as_str().unwrap();
     let history: Vec<crate::timer::HistoryItem> =
         serde_json::from_value(projection["history"].clone())?;
@@ -345,7 +353,10 @@ pub(super) fn expected_phase(
         };
         let at = crate::timer::parse_time(at)?;
         let identity = row.command_id.as_deref().unwrap_or(&row.timer_id);
-        if at < source_at || (at == source_at && identity <= key) {
+        if at < source_at
+            || (at == source_at && identity <= key)
+            || (ended_before_day && at <= finished_at)
+        {
             causal.push(row);
         }
     }
@@ -355,12 +366,5 @@ pub(super) fn expected_phase(
     {
         causal.push(serde_json::from_value(source.clone())?);
     }
-    crate::completion_plan::phase_after(
-        "focus",
-        &causal,
-        (
-            crate::timer::parse_time(bounds["sourceDayStart"].as_str().unwrap())?,
-            crate::timer::parse_time(bounds["sourceDayEnd"].as_str().unwrap())?,
-        ),
-    )
+    crate::completion_plan::phase_after("focus", &causal, day)
 }

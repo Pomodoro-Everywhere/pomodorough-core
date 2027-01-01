@@ -315,6 +315,25 @@ fn day_of_a_completion_wins_over_the_day_of_its_later_finish() {
 }
 
 #[test]
+fn break_on_the_day_of_a_later_finish_counts_the_focuses_until_that_finish() {
+    let phase_after = |ends: &[&str]| {
+        let mut input = request("complete");
+        input["calendarIntervals"] =
+            json!([{"start": "2026-08-31T00:00:00Z", "end": "2026-09-01T00:00:00Z"}]);
+        let rows = ends.iter().enumerate().map(|(index, end)| json!({
+            "id": format!("other-{index}"), "timerId": format!("other-{index}"),
+            "commandId": format!("other-finish-{index}"), "phase": "focus", "status": "completed",
+            "plannedDurationMs": 1_500_000, "completedAt": end, "endedAt": end
+        }));
+        input["workspace"]["base"]["history"] = rows.collect();
+        plan(&input)["classifications"][0]["sourcePhaseAfter"].clone()
+    };
+    let (before, after) = ("2026-08-31T00:10:00Z", "2026-08-31T23:00:00Z");
+    assert_eq!(phase_after(&[before; 4]), "long_break");
+    assert_eq!(phase_after(&[before, before, before, after]), "short_break");
+}
+
+#[test]
 fn proven_legacy_sibling_after_saved_source_ack_uses_retained_start_without_wire_rewrite() {
     let mut input = request("canonical-source-applied");
     let mut pause = input["workspace"]["local"]["commands"][0].clone();
