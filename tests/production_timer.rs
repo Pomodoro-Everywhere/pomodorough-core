@@ -588,6 +588,140 @@ fn timer_reduce_v1_finish_at_deadline_claims_auto_completion() {
     assert_eq!(result["history"][0]["endedAt"], "2026-07-15T10:05:00Z");
 }
 
+fn finished_late(before_finish: Vec<Value>, finish_ms: i64) -> Value {
+    let mut commands = vec![command(
+        "command-a",
+        "device-a",
+        "timer-a",
+        "start",
+        1,
+        100,
+        0,
+        0,
+    )];
+    commands.extend(before_finish);
+    commands.push(command(
+        "command-z",
+        "device-a",
+        "timer-a",
+        "finish",
+        9,
+        900,
+        finish_ms,
+        0,
+    ));
+    reduce(commands, finish_ms)
+}
+
+#[test]
+fn timer_reduce_v1_a_late_finish_ends_the_session_when_its_time_ran_out() {
+    let result = finished_late(vec![], 3_000_000);
+    assert_outcome(&result, "command-z", "applied", "");
+    let row = &result["history"][0];
+    assert_eq!(row["commandId"], "command-z");
+    assert_eq!(row["completedAt"], "2026-07-15T10:05:00Z");
+    assert_eq!(row["endedAt"], "2026-07-15T10:05:00Z");
+    let timer = &result["canonicalTimer"];
+    assert_eq!(timer["anchorAt"], "2026-07-15T10:05:00Z");
+    assert_eq!(timer["elapsedAtAnchorMs"], 300_000);
+    assert_eq!(timer["lastIntent"]["occurredAt"], "2026-07-15T10:50:00Z");
+}
+
+#[test]
+fn timer_reduce_v1_a_late_finish_measures_the_deadline_from_the_last_resume() {
+    let pause = command(
+        "command-b",
+        "device-a",
+        "timer-a",
+        "pause",
+        2,
+        200,
+        100_000,
+        100_000,
+    );
+    let resume = command(
+        "command-c",
+        "device-a",
+        "timer-a",
+        "resume",
+        3,
+        300,
+        600_000,
+        100_000,
+    );
+    let result = finished_late(vec![pause, resume], 3_000_000);
+    assert_eq!(result["history"][0]["endedAt"], "2026-07-15T10:13:20Z");
+}
+
+#[test]
+fn timer_reduce_v1_a_finish_before_the_deadline_or_while_paused_ends_when_sent() {
+    let early = finished_late(vec![], 299_999);
+    assert_eq!(early["history"][0]["endedAt"], "2026-07-15T10:04:59.999Z");
+    let pause = command(
+        "command-b",
+        "device-a",
+        "timer-a",
+        "pause",
+        2,
+        200,
+        100_000,
+        100_000,
+    );
+    let paused = finished_late(vec![pause], 3_000_000);
+    assert_eq!(paused["history"][0]["endedAt"], "2026-07-15T10:50:00Z");
+    assert_eq!(paused["canonicalTimer"]["elapsedAtAnchorMs"], 100_000);
+}
+
+#[test]
+fn timer_reduce_v1_a_second_finish_keeps_the_time_the_session_ran_out() {
+    let first = command(
+        "command-y",
+        "device-b",
+        "timer-a",
+        "finish",
+        8,
+        800,
+        2_000_000,
+        0,
+    );
+    let result = finished_late(vec![first], 3_000_000);
+    assert_eq!(result["history"][0]["commandId"], "command-z");
+    assert_eq!(result["history"][0]["endedAt"], "2026-07-15T10:05:00Z");
+    assert_eq!(result["canonicalTimer"]["anchorAt"], "2026-07-15T10:05:00Z");
+}
+
+/// Another device already showed that the time ran out, and the clock of the
+/// device that sends the Finish is ten seconds slow.
+#[test]
+fn timer_reduce_v1_a_finish_sent_before_the_end_it_follows_gives_a_state_core_accepts() {
+    let other_timer = command(
+        "command-p",
+        "device-b",
+        "timer-b",
+        "pause",
+        5,
+        500,
+        301_000,
+        0,
+    );
+    let result = finished_late(vec![other_timer], 290_000);
+    assert_outcome(&result, "command-z", "applied", "");
+    assert_eq!(result["history"][0]["endedAt"], "2026-07-15T10:04:50Z");
+    assert_eq!(result["canonicalTimer"]["anchorAt"], "2026-07-15T10:04:50Z");
+
+    let stored = json!({
+        "commands": [],
+        "canonicalTimer": result["canonicalTimer"],
+        "history": result["history"],
+        "now": "2026-07-15T10:06:40Z"
+    });
+    let again: Value =
+        serde_json::from_str(&dispatch_json("timer.reduce.v1", &stored.to_string()).unwrap())
+            .unwrap();
+    assert_eq!(again["canonicalTimer"], result["canonicalTimer"]);
+    assert_eq!(again["history"], result["history"]);
+}
+
 #[test]
 fn timer_reduce_v1_latest_start_and_resume_supersede_active_timer() {
     let result = reduce(

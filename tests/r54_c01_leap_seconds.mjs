@@ -153,6 +153,10 @@ for (const [anchor, intent] of [["2016-12-31T23:59:60.123456789Z", "2016-12-31T2
     const label = `${status}/${anchor}/intent-${intent}`;
     const input = request(anchor, status);
     input.base.canonicalTimer.lastIntent.occurredAt = intent;
+    // A Finish can be sent later than the end of a session whose time ran out.
+    // An early finish keeps the two times equal.
+    input.base.canonicalTimer.elapsedAtAnchorMs = 59999;
+    input.base.history[0].elapsedMs = 59999;
     const result = call(label, "workspace.project.v1", input, false);
     assert.match(result.error, /conflicting workspace terminal timer\/history/, label);
   }

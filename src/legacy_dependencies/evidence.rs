@@ -283,8 +283,10 @@ pub(super) fn bounds(
     input: &Input,
     edge: &Value,
     source: &Value,
+    finish: &Value,
 ) -> Result<Option<Value>, CoreError> {
-    let at = completion_time(source)?;
+    let completed_at = completion_time(source)?;
+    let finished_at = time(finish)?;
     let explicit = edge.get("sourceDayStart").zip(edge.get("sourceDayEnd"));
     if edge.get("sourceDayStart").is_some() != edge.get("sourceDayEnd").is_some() {
         return Err(invalid("incomplete legacy source day"));
@@ -293,20 +295,26 @@ pub(super) fn bounds(
         let first = crate::timer::parse_time(start.as_str().unwrap())?;
         let last = crate::timer::parse_time(end.as_str().unwrap())?;
         if !(1..=26 * 60 * 60 * 1000).contains(&(last - first).num_milliseconds())
-            || at < first
-            || at >= last
+            || !crate::completion_plan::source_day_contains(
+                (first, last),
+                completed_at,
+                finished_at,
+            )
         {
             return Err(invalid("legacy source day excludes exact completion"));
         }
         return Ok(Some(json!({"sourceDayStart": start, "sourceDayEnd": end})));
     }
-    for interval in &input.calendar_intervals {
-        if at >= crate::timer::parse_time(&interval.start)?
-            && at < crate::timer::parse_time(&interval.end)?
-        {
-            return Ok(Some(
-                json!({"sourceDayStart": interval.start, "sourceDayEnd": interval.end}),
-            ));
+    // The day of the completion wins over the day of a later Finish.
+    for at in [completed_at, finished_at.max(completed_at)] {
+        for interval in &input.calendar_intervals {
+            if at >= crate::timer::parse_time(&interval.start)?
+                && at < crate::timer::parse_time(&interval.end)?
+            {
+                return Ok(Some(
+                    json!({"sourceDayStart": interval.start, "sourceDayEnd": interval.end}),
+                ));
+            }
         }
     }
     Ok(None)
@@ -324,9 +332,17 @@ pub(super) fn completion_time(source: &Value) -> Result<DateTime<Utc>, CoreError
 pub(super) fn expected_phase(
     projection: &Value,
     source: &Value,
+    finish: &Value,
     bounds: &Value,
 ) -> Result<String, CoreError> {
     let source_at = completion_time(source)?;
+    let finished_at = time(finish)?;
+    let day = (
+        crate::timer::parse_time(bounds["sourceDayStart"].as_str().unwrap())?,
+        crate::timer::parse_time(bounds["sourceDayEnd"].as_str().unwrap())?,
+    );
+    // A break on the day of a later Finish counts the focuses that the day had then.
+    let ended_before_day = source_at < day.0;
     let key = source["commandId"].as_str().unwrap();
     let history: Vec<crate::timer::HistoryItem> =
         serde_json::from_value(projection["history"].clone())?;
@@ -337,7 +353,10 @@ pub(super) fn expected_phase(
         };
         let at = crate::timer::parse_time(at)?;
         let identity = row.command_id.as_deref().unwrap_or(&row.timer_id);
-        if at < source_at || (at == source_at && identity <= key) {
+        if at < source_at
+            || (at == source_at && identity <= key)
+            || (ended_before_day && at <= finished_at)
+        {
             causal.push(row);
         }
     }
@@ -347,12 +366,5 @@ pub(super) fn expected_phase(
     {
         causal.push(serde_json::from_value(source.clone())?);
     }
-    crate::completion_plan::phase_after(
-        "focus",
-        &causal,
-        (
-            crate::timer::parse_time(bounds["sourceDayStart"].as_str().unwrap())?,
-            crate::timer::parse_time(bounds["sourceDayEnd"].as_str().unwrap())?,
-        ),
-    )
+    crate::completion_plan::phase_after("focus", &causal, day)
 }

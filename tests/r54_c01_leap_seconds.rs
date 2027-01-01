@@ -228,6 +228,10 @@ fn terminal_intent_mismatch_is_rejected_in_both_directions() {
         for status in ["completed", "cancelled"] {
             let mut input = request(anchor, status);
             input["base"]["canonicalTimer"]["lastIntent"]["occurredAt"] = json!(intent);
+            // A Finish can be sent later than the end of a session whose time ran out.
+            // An early finish keeps the two times equal.
+            input["base"]["canonicalTimer"]["elapsedAtAnchorMs"] = json!(59_999);
+            input["base"]["history"][0]["elapsedMs"] = json!(59_999);
             let error = call("workspace.project.v1", &input).unwrap_err();
             assert!(
                 error.contains("conflicting workspace terminal timer/history"),

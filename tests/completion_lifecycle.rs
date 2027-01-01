@@ -621,6 +621,51 @@ fn optimistic_start_is_provisional_and_exact_source_ack_corrects_fourth_focus() 
     );
 }
 
+/// A focus that ran out on July 20 and was finished on July 21. The break is
+/// requested later, and the client sends only the interval of `day`.
+fn late_finish_then_break(day: u32, accepted: bool) -> Result<Value, String> {
+    let interval = |day: u32| {
+        json!([{"start": format!("2026-07-{day}T00:00:00Z"),
+            "end": format!("2026-07-{}T00:00:00Z", day + 1)}])
+    };
+    let mut input = base("desktopStorage");
+    input["replicationMode"] = json!("centralized");
+    input["stage"] = json!("finishCommit");
+    set_clock(&mut input, "2026-07-21T23:59:00.000Z");
+    input["calendarIntervals"] = interval(21);
+    let first = call(&input).unwrap();
+    let mut opportunity = deferred(&input, &first);
+    set_clock(&mut opportunity, "2026-07-22T00:01:00.000Z");
+    opportunity["calendarIntervals"] = interval(day);
+    if accepted {
+        install_source(&mut opportunity, &first);
+    }
+    call(&opportunity)
+}
+
+#[test]
+fn a_later_break_keeps_the_day_of_the_finish_or_of_the_completion() {
+    for day in [20, 21] {
+        let result = late_finish_then_break(day, false).unwrap();
+        assert_eq!(result["commands"][0]["type"], "start", "{day}");
+        assert_eq!(
+            result["workspace"]["timerDependencies"][0]["sourceDayStart"],
+            format!("2026-07-{day}T00:00:00Z")
+        );
+        let result = late_finish_then_break(day, true).unwrap();
+        assert_eq!(result["sourceStatus"], "accepted", "{day}");
+        assert_eq!(result["commands"][0]["type"], "start", "{day}");
+        assert_eq!(result["workspace"]["timerDependencies"], json!([]));
+    }
+    for accepted in [false, true] {
+        let error = late_finish_then_break(22, accepted).unwrap_err();
+        assert!(
+            error.contains("missing completion calendar interval"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn rejected_discarded_and_nonexact_ack_drop_trigger_without_allocation() {
     let (input, first) = finish("desktopStorage", "centralized", false);

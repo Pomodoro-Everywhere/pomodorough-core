@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::{CoreError, Request as FinishRequest, invalid};
 use crate::workspace_intent::{
-    model::{Input, ReplicationMode},
+    model::{Input, Interval, ReplicationMode},
     projection,
 };
 
@@ -107,24 +107,52 @@ pub(super) fn finish_opportunity(
     Ok(())
 }
 
-fn day<'a>(
-    request: &'a Request,
-    at: &str,
-) -> Result<&'a crate::workspace_intent::model::Interval, CoreError> {
-    let at = crate::timer::parse_time(at)?;
-    request
-        .calendar_intervals
-        .iter()
-        .find(|day| {
+/// The day of the Finish, or the day of the completion if the client sent only
+/// that day. A session that ran out on an earlier day ends at the Finish if
+/// another device paused it before the deadline. Only the day of the Finish
+/// fits both ends.
+pub(super) fn source_day<'a>(
+    days: &'a [Interval],
+    completed_at: &str,
+    finished_at: &str,
+) -> Result<&'a Interval, CoreError> {
+    let completed_at = crate::timer::parse_time(completed_at)?;
+    let finished_at = crate::timer::parse_time(finished_at)?;
+    let day_of = |at| {
+        days.iter().find(|day| {
             let start = crate::timer::parse_time(&day.start).expect("calendar validated");
             let end = crate::timer::parse_time(&day.end).expect("calendar validated");
             start <= at && at < end
         })
+    };
+    day_of(finished_at)
+        .filter(|_| completed_at <= finished_at)
+        .or_else(|| day_of(completed_at))
         .ok_or_else(|| invalid("missing completion calendar interval"))
 }
 
+/// The day of a completion that an earlier request recorded.
+fn recorded_day<'a>(request: &'a Request, source: &Value) -> Result<&'a Interval, CoreError> {
+    let workspace = &request.workspace;
+    let commands = workspace["local"]["commands"].as_array().unwrap();
+    let accepted = &workspace["base"]["canonicalTimer"]["lastIntent"];
+    let finished_at = commands
+        .iter()
+        .find(|command| command["id"] == source["commandId"])
+        .or_else(|| {
+            let ended_it = !accepted.is_null() && accepted["commandId"] == source["commandId"];
+            ended_it.then_some(accepted)
+        })
+        .map_or(&source["completedAt"], |finish| &finish["occurredAt"]);
+    source_day(
+        &request.calendar_intervals,
+        source["completedAt"].as_str().unwrap(),
+        finished_at.as_str().unwrap(),
+    )
+}
+
 fn phase(request: &Request, workspace: &Value, source: &Value) -> Result<String, CoreError> {
-    let bounds = day(request, source["completedAt"].as_str().unwrap())?;
+    let bounds = recorded_day(request, source)?;
     let context = json!({"kind": "finishApplied", "source": {
         "commandId": source["commandId"].as_str().unwrap_or(source["timerId"].as_str().unwrap()),
         "timerId": source["timerId"], "phase": source["phase"], "occurredAt": source["completedAt"]},

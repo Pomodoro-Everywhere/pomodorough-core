@@ -3,7 +3,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const FIXTURE: &[u8] = include_bytes!("../fixtures/convergence-v1.json");
-const EXPECTED_SHA256: &str = "60ee91bed591a89fb728e6d252cfc47a202ca87cac3adc7f4c4bfab3de7038f3";
+const EXPECTED_SHA256: &str = "aa14907ac47e12ae77d448874dfcddbd5ae3fdc6997fcc7514a7efdb76ad0018";
 
 #[test]
 fn canonical_timer_reducer_matches_every_fixture_arrival_order() {

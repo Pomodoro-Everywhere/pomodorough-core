@@ -1,8 +1,8 @@
 use super::{
     BTreeMap, CanonicalTimer, Command, CoreError, HistoryItem, Session, TimerReductionOutput,
-    WireCommand, check_command_counts, check_unique_command_ids, clamp, parse_time,
-    reduce_from_state, session_from_canonical, session_from_history, validate_canonical_timer,
-    validate_history,
+    WireCommand, check_command_counts, check_unique_command_ids, clamp, finish_can_end_at,
+    parse_time, reduce_from_state, session_from_canonical, session_from_history,
+    validate_canonical_timer, validate_history,
 };
 
 pub(crate) mod observation;
@@ -250,10 +250,7 @@ fn validate_terminal_elapsed(timer: &CanonicalTimer) -> Result<(), CoreError> {
         .last_intent
         .as_ref()
         .is_some_and(|intent| intent.kind == "finish");
-    if timer.status == "completed"
-        && !finished_by_command
-        && timer.elapsed_at_anchor_ms != timer.elapsed_limit_ms()
-    {
+    if timer.status == "completed" && !finished_by_command && !timer.ran_out() {
         return Err(conflict());
     }
     Ok(())
@@ -274,7 +271,8 @@ fn validate_terminal_intent(
     let anchor = parse_time(&timer.anchor_at)?;
     let exact_command = terminal_command == Some(intent.command_id.as_str());
     let valid = match (timer.status.as_str(), intent.kind.as_str()) {
-        ("completed", "finish") | ("cancelled", "cancel") => exact_command && at == anchor,
+        ("completed", "finish") => exact_command && finish_can_end_at(at, anchor, timer.ran_out()),
+        ("cancelled", "cancel") => exact_command && at == anchor,
         // Deadline completion preserves the prior active intent, not a finish command.
         ("completed", "start" | "resume") => terminal_command.is_none() && at <= anchor,
         // Superseding another session changes terminal provenance but preserves its intent.
@@ -308,14 +306,15 @@ fn validate_terminal_command(
     if timer.status == "superseded" {
         return validate_superseding_command(timer, command);
     }
-    let expected_kind = if timer.status == "completed" {
-        "finish"
+    let (expected_kind, may_have_run_out) = if timer.status == "completed" {
+        ("finish", timer.ran_out())
     } else {
-        "cancel"
+        ("cancel", false)
     };
+    let sent_at = parse_time(&command.occurred_at)?;
     if command.kind != expected_kind
         || command.timer_id != timer.id
-        || parse_time(&command.occurred_at)? != parse_time(&timer.anchor_at)?
+        || !finish_can_end_at(sent_at, parse_time(&timer.anchor_at)?, may_have_run_out)
         || (timer.status == "cancelled"
             && clamp(command.observed_elapsed_ms, 0, timer.elapsed_limit_ms())
                 != timer.elapsed_at_anchor_ms)

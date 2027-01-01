@@ -731,16 +731,11 @@ fn completion_phase<'a>(
     source: &Value,
     command: &Value,
 ) -> Result<(String, bool, &'a Interval), CoreError> {
-    let stamp = crate::timer::parse_time(source["completedAt"].as_str().unwrap())?;
-    let day = request
-        .calendar_intervals
-        .iter()
-        .find(|day| {
-            let start = crate::timer::parse_time(&day.start).expect("calendar validated");
-            let end = crate::timer::parse_time(&day.end).expect("calendar validated");
-            start <= stamp && stamp < end
-        })
-        .ok_or_else(|| invalid("missing completion calendar interval"))?;
+    let day = lifecycle::source_day(
+        &request.calendar_intervals,
+        source["completedAt"].as_str().unwrap(),
+        command["occurredAt"].as_str().unwrap(),
+    )?;
     let owner = completion_owner(request, command);
     let context = json!({"kind": "finishApplied", "source": {
         "commandId": command["id"], "timerId": command["timerId"],

@@ -260,13 +260,29 @@ fn original_numeric_extensions_and_saved_body_survive_single_pass_envelope() {
 }
 
 #[test]
+fn an_open_focus_runs_out_at_its_limit_and_not_at_its_plan() {
+    const FOUR_HOURS_MS: i64 = 4 * 60 * 60 * 1000;
+    for (elapsed_ms, recovered) in [(1_500_000, false), (FOUR_HOURS_MS, true)] {
+        let mut input = request("canonical-source-applied");
+        let row = &mut input["workspace"]["base"]["history"][0];
+        row["openEnded"] = json!(true);
+        row["elapsedMs"] = json!(elapsed_ms);
+        for field in ["completedAt", "endedAt"] {
+            row[field] = json!("2026-08-31T11:55:00Z");
+        }
+        let result = dispatch_json(OPERATION, &input.to_string());
+        assert_eq!(result.is_ok(), recovered, "{elapsed_ms}: {result:?}");
+    }
+}
+
+#[test]
 fn raw_physical_observation_selects_platform_interval_without_rewriting_wire_time() {
     let mut input = request("complete");
     for command in input["workspace"]["local"]["commands"]
         .as_array_mut()
         .unwrap()
     {
-        command["physicalOccurredAt"] = json!("2026-08-30T14:00:00Z");
+        command["physicalOccurredAt"] = json!("2026-08-30T12:10:00Z");
     }
     input["calendarIntervals"] =
         json!([{"start": "2026-08-30T00:00:00Z", "end": "2026-08-31T00:00:00Z"}]);
@@ -274,13 +290,47 @@ fn raw_physical_observation_selects_platform_interval_without_rewriting_wire_tim
     assert_eq!(output["outcome"], "planned");
     assert_eq!(
         output["classifications"][0]["sourceCompletedAt"],
-        "2026-08-30T14:00:00Z"
+        "2026-08-30T12:10:00Z"
     );
     assert_eq!(
         output["timerDependencies"][0]["sourceDayStart"],
         "2026-08-30T00:00:00Z"
     );
     assert_eq!(output["workspace"]["local"], input["workspace"]["local"]);
+}
+
+#[test]
+fn day_of_a_completion_wins_over_the_day_of_its_later_finish() {
+    let day = |start: &str, end: &str| json!({"start": start, "end": end});
+    let ended = day("2026-08-30T00:00:00Z", "2026-08-31T00:00:00Z");
+    let finished = day("2026-08-31T00:00:00Z", "2026-09-01T00:00:00Z");
+    let source_day = |days: Value| {
+        let mut input = request("complete");
+        input["calendarIntervals"] = days;
+        plan(&input)["timerDependencies"][0]["sourceDayStart"].clone()
+    };
+    assert_eq!(source_day(json!([finished])), finished["start"]);
+    assert_eq!(source_day(json!([ended, finished])), ended["start"]);
+    assert_eq!(source_day(json!([finished, ended])), ended["start"]);
+}
+
+#[test]
+fn break_on_the_day_of_a_later_finish_counts_the_focuses_until_that_finish() {
+    let phase_after = |ends: &[&str]| {
+        let mut input = request("complete");
+        input["calendarIntervals"] =
+            json!([{"start": "2026-08-31T00:00:00Z", "end": "2026-09-01T00:00:00Z"}]);
+        let rows = ends.iter().enumerate().map(|(index, end)| json!({
+            "id": format!("other-{index}"), "timerId": format!("other-{index}"),
+            "commandId": format!("other-finish-{index}"), "phase": "focus", "status": "completed",
+            "plannedDurationMs": 1_500_000, "completedAt": end, "endedAt": end
+        }));
+        input["workspace"]["base"]["history"] = rows.collect();
+        plan(&input)["classifications"][0]["sourcePhaseAfter"].clone()
+    };
+    let (before, after) = ("2026-08-31T00:10:00Z", "2026-08-31T23:00:00Z");
+    assert_eq!(phase_after(&[before; 4]), "long_break");
+    assert_eq!(phase_after(&[before, before, before, after]), "short_break");
 }
 
 #[test]

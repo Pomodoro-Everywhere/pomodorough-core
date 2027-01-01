@@ -310,10 +310,21 @@ fn reconcile_generated_breaks(
 impl GeneratedBreakContext<'_> {
     fn reconcile(mut self, outcome: &str) -> Result<GeneratedBreakOutcome, CoreError> {
         let (day_start, day_end) = self.generated_range();
-        let exact_completion = exact_focus_completion_time(self.response, self.source())?;
-        if exact_completion
-            .is_some_and(|completed_at| completed_at < day_start || completed_at >= day_end)
-        {
+        let exact_completion = exact_focus_completion(self.response, self.source())?;
+        let finished_at = crate::timer::parse_time(&self.source().occurred_at)?;
+        if exact_completion.is_some_and(|completion| {
+            // Only a session that ran out can end before its Finish.
+            let finished_at = if completion.ran_out {
+                finished_at
+            } else {
+                completion.at
+            };
+            !crate::completion_plan::source_day_contains(
+                (day_start, day_end),
+                completion.at,
+                finished_at,
+            )
+        }) {
             return Err(CoreError::InvalidInput(
                 "generated break source day excludes canonical completion".into(),
             ));
@@ -595,10 +606,20 @@ fn validate_generated_break_batch(
     Ok(())
 }
 
-fn exact_focus_completion_time(
+/// The end that the server recorded for the focus of exactly this Finish.
+#[derive(Clone, Copy)]
+struct ExactCompletion {
+    at: DateTime<Utc>,
+    ran_out: bool,
+}
+
+fn exact_focus_completion(
     response: &CanonicalResponse,
     source: &WireCommand,
-) -> Result<Option<DateTime<Utc>>, CoreError> {
+) -> Result<Option<ExactCompletion>, CoreError> {
+    let completion = |stamp: &str, ran_out| {
+        crate::timer::parse_time(stamp).map(|at| ExactCompletion { at, ran_out })
+    };
     if let Some(item) = response.history.iter().find(|item| {
         item.timer_id == source.timer_id
             && item.command_id.as_deref() == Some(source.id.as_str())
@@ -609,11 +630,11 @@ fn exact_focus_completion_time(
             .completed_at
             .as_deref()
             .or(item.ended_at.as_deref())
-            .map(crate::timer::parse_time)
+            .map(|stamp| completion(stamp, item.ran_out()))
             .transpose();
     }
     exact_completed_timer(response, source)
-        .map(|timer| crate::timer::parse_time(&timer.anchor_at))
+        .map(|timer| completion(&timer.anchor_at, timer.ran_out()))
         .transpose()
 }
 
@@ -645,5 +666,16 @@ fn completed_focus_count(
         &source.timer_id,
         (day_start, day_end),
     )?;
-    Ok(completed.through_source.unwrap_or(completed.total + 1))
+    if let Some(through_source) = completed.through_source {
+        return Ok(through_source);
+    }
+    let earlier = exact_focus_completion(response, source)?.is_some_and(|end| end.at < day_start);
+    if !earlier {
+        return Ok(completed.total + 1);
+    }
+    // A focus that ran out on an earlier day is not one of this day's focuses. Its
+    // break counts the focuses that the day had when the Finish was sent.
+    let finished_at = crate::timer::parse_time(&source.occurred_at)?;
+    let until = day_end.min(finished_at + chrono::Duration::nanoseconds(1));
+    crate::completion_plan::completed_focus_count(&response.history, (day_start, until))
 }

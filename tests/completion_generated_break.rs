@@ -55,6 +55,10 @@ fn call(input: &Value) -> Result<Value, String> {
 }
 
 fn prior_focuses(input: &mut Value, count: usize) {
+    prior_focuses_at(input, count, "2026-07-20T11:00:00Z");
+}
+
+fn prior_focuses_at(input: &mut Value, count: usize, completed_at: &str) {
     for index in 0..count {
         input["workspace"]["base"]["history"]
             .as_array_mut()
@@ -63,7 +67,7 @@ fn prior_focuses(input: &mut Value, count: usize) {
                 "id": format!("past-{index}"), "timerId": format!("past-timer-{index}"),
                 "commandId": format!("past-finish-{index}"), "phase": "focus",
                 "status": "completed", "plannedDurationMs": 60000,
-                "completedAt": "2026-07-20T11:00:00Z"
+                "completedAt": completed_at
             }));
     }
 }
@@ -502,12 +506,21 @@ fn rebase_pending(
     response: Value,
     proof: Value,
 ) -> Value {
+    try_rebase_pending(local, dependencies, sent, response, proof).unwrap()
+}
+
+fn try_rebase_pending(
+    local: &Value,
+    dependencies: &Value,
+    sent: Value,
+    response: Value,
+    proof: Value,
+) -> Result<Value, String> {
     let input = json!({"local": local, "sent": sent, "response": response,
         "timerDependencies": dependencies, "neverSent": {"commands": proof}});
-    serde_json::from_str(
-        &pomodorough_core::dispatch_json("reconcile.rebase.v2", &input.to_string()).unwrap(),
-    )
-    .unwrap()
+    pomodorough_core::dispatch_json("reconcile.rebase.v2", &input.to_string())
+        .map(|output| serde_json::from_str(&output).unwrap())
+        .map_err(|error| error.to_string())
 }
 
 #[test]
@@ -919,5 +932,205 @@ fn an_open_focus_does_not_finish_by_itself_at_its_plan() {
         let result = call(&input).unwrap_or_else(|error| panic!("{profile}: {error}"));
         assert_eq!(result["commands"][0]["type"], "finish", "{profile}");
         assert_eq!(result["projection"]["history"][0]["elapsedMs"], 14_400_000);
+    }
+}
+
+/// Yesterday's focus ran out, and the user finishes it this morning. The
+/// clients send only the interval of the current day.
+fn next_morning(profile: &str, automatic: bool) -> Value {
+    let mut input = request(profile, automatic);
+    for key in ["occurredAt", "physicalNow", "observedAt"] {
+        input["clock"][key] = json!("2026-07-21T08:00:00Z");
+    }
+    input["identities"]["commandUuids"] = json!([
+        "019f83b0-5800-7000-8000-000000000001",
+        "019f83b0-5800-7000-8000-000000000002"
+    ]);
+    input["calendarIntervals"] =
+        json!([{"start": "2026-07-21T00:00:00Z", "end": "2026-07-22T00:00:00Z"}]);
+    if profile == "pwaStorage" {
+        input["leaseNowMs"] = json!(1_784_620_800_000_i64);
+        input["ownership"]["leaseExpiresAtMs"] = json!(1_784_620_810_000_i64);
+    }
+    input
+}
+
+#[test]
+fn a_focus_that_ran_out_yesterday_can_be_finished_today_and_starts_its_break() {
+    for profile in ["pwaStorage", "androidCoordinator", "appleWorkspace"] {
+        for automatic in [false, true] {
+            let input = next_morning(profile, automatic);
+            let result =
+                call(&input).unwrap_or_else(|error| panic!("{profile}/{automatic}: {error}"));
+            assert_eq!(result["outcome"], "planned", "{profile}/{automatic}");
+            let commands = result["commands"].as_array().unwrap();
+            assert_eq!(commands.len(), 2, "{profile}/{automatic}");
+            let row = &result["projection"]["history"][0];
+            assert_eq!(row["endedAt"], "2026-07-20T12:00:55Z");
+            let edge = &result["workspace"]["timerDependencies"][0];
+            assert_eq!(edge["sourceDayStart"], "2026-07-21T00:00:00Z");
+            assert_eq!(edge["sourceDayEnd"], "2026-07-22T00:00:00Z");
+            assert_break_survives_finish_acknowledgement(&input, &result);
+        }
+    }
+}
+
+#[test]
+fn a_finish_acknowledgement_keeps_the_break_of_a_focus_that_ran_out_yesterday() {
+    for (focuses_today, phase) in [(2, "short_break"), (3, "short_break"), (4, "long_break")] {
+        let mut input = next_morning("androidCoordinator", true);
+        prior_focuses_at(&mut input, focuses_today, "2026-07-21T07:00:00Z");
+        let result = call(&input).unwrap();
+        assert_eq!(result["commands"][1]["phase"], phase, "{focuses_today}");
+        assert_break_survives_finish_acknowledgement(&input, &result);
+    }
+}
+
+#[test]
+fn a_focus_finished_after_the_late_finish_does_not_change_its_break() {
+    let mut input = next_morning("androidCoordinator", true);
+    prior_focuses_at(&mut input, 3, "2026-07-21T07:00:00Z");
+    let result = call(&input).unwrap();
+    for (ended_at, phase) in [
+        ("2026-07-21T08:00:00Z", "long_break"),
+        ("2026-07-21T08:00:01Z", "short_break"),
+    ] {
+        let reduced = rebase_after_finish(&input, &result, |history| {
+            let mut other = history[1].clone();
+            for field in ["id", "timerId", "commandId"] {
+                other[field] = json!("other-device");
+            }
+            other["completedAt"] = json!(ended_at);
+            history.push(other);
+        });
+        assert_eq!(reduced.unwrap()["pending"][0]["phase"], phase, "{ended_at}");
+    }
+}
+
+#[test]
+fn a_finish_acknowledgement_from_another_day_needs_a_session_that_ran_out() {
+    let input = next_morning("androidCoordinator", true);
+    let result = call(&input).unwrap();
+    for (elapsed_ms, accepted) in [(60_000, true), (59_999, false)] {
+        let reduced = rebase_after_finish(&input, &result, |history| {
+            history[0]["elapsedMs"] = json!(elapsed_ms);
+        });
+        assert_eq!(reduced.is_ok(), accepted, "{elapsed_ms}: {reduced:?}");
+    }
+}
+
+fn assert_break_survives_finish_acknowledgement(input: &Value, result: &Value) {
+    let start = &result["commands"][1];
+    let reduced = rebase_after_finish(input, result, |_| {}).unwrap();
+    assert_eq!(reduced["pending"][0]["id"], start["id"]);
+    assert_eq!(reduced["pending"][0]["phase"], start["phase"]);
+    assert_eq!(reduced["droppedTimerOperationIds"], json!([]));
+}
+
+/// The server accepts the Finish. `change` edits the history it answers with:
+/// the finished focus first, then the history of the base.
+fn rebase_after_finish(
+    input: &Value,
+    result: &Value,
+    change: impl Fn(&mut Vec<Value>),
+) -> Result<Value, String> {
+    let finish = &result["commands"][0];
+    let mut reduce_input = json!({"commands": [finish], "now": "2026-07-21T08:00:01Z",
+        "canonicalTimer": input["workspace"]["base"]["canonicalTimer"]});
+    reduce_input["commands"][0]["observedElapsedMs"] = json!(60_000);
+    let server: Value = serde_json::from_str(
+        &pomodorough_core::dispatch_json("timer.reduce.v1", &reduce_input.to_string()).unwrap(),
+    )
+    .unwrap();
+    let mut history = server["history"].as_array().unwrap().clone();
+    history.extend(
+        input["workspace"]["base"]["history"]
+            .as_array()
+            .unwrap()
+            .clone(),
+    );
+    change(&mut history);
+    let response = central_response(
+        json!([{"commandId": finish["id"], "outcome": "applied"}]),
+        Value::Null,
+        json!(history),
+    );
+    let mut sent = input["workspace"]["local"].clone();
+    sent["commands"] = json!([finish]);
+    try_rebase_pending(
+        &result["workspace"]["local"],
+        &result["workspace"]["timerDependencies"],
+        sent,
+        response,
+        json!([result["commands"][1]["id"]]),
+    )
+}
+
+/// The retarget is from yesterday, so the browser sends both days.
+fn retarget_pending_since_yesterday() -> Value {
+    let mut input = next_morning("pwaStorage", false);
+    let wall_ms = 1_784_548_811_000_i64;
+    input["workspace"]["local"]["commands"] = json!([{
+        "id": "019f7f65-e0f8-7000-8000-000000000001", "deviceId": "device-local",
+        "deviceSequence": 8, "timerId": "existing-timer", "type": "retarget", "phase": "focus",
+        "plannedDurationMs": 60000, "observedElapsedMs": 16000, "taskId": null,
+        "occurredAt": "2026-07-20T12:00:11.000Z", "hlcWallMs": wall_ms, "hlcCounter": 0
+    }]);
+    input["allocation"]["deviceSequence"] = json!(8);
+    input["allocation"]["hlc"] = json!({"wallMs": wall_ms, "counter": 0});
+    input["calendarIntervals"] = json!([
+        {"start": "2026-07-21T00:00:00Z", "end": "2026-07-22T00:00:00Z"},
+        {"start": "2026-07-20T00:00:00Z", "end": "2026-07-21T00:00:00Z"}
+    ]);
+    input
+}
+
+fn reduce(input: &Value) -> Value {
+    serde_json::from_str(
+        &pomodorough_core::dispatch_json("timer.reduce.v1", &input.to_string()).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Here the focus ran out yesterday. On the server another device stopped its
+/// clock first, so it ends at the Finish of today.
+#[test]
+fn a_break_survives_if_another_device_stopped_the_focus_before_it_ran_out() {
+    for stop in ["pause", "cancel"] {
+        let input = retarget_pending_since_yesterday();
+        let result = call(&input).unwrap();
+        let row = &result["projection"]["history"][0];
+        assert_eq!(row["endedAt"], "2026-07-20T12:00:55Z", "{stop}");
+        let stopped = reduce(&json!({"now": "2026-07-20T12:00:31Z",
+            "canonicalTimer": input["workspace"]["base"]["canonicalTimer"],
+            "commands": [{"id": "command-phone", "timerId": "existing-timer", "type": stop,
+                "phase": "focus", "plannedDurationMs": 60000, "observedElapsedMs": 35000,
+                "occurredAt": "2026-07-20T12:00:30Z", "deviceId": "device-phone",
+                "deviceSequence": 1, "hlcWallMs": 1_784_548_830_000_i64, "hlcCounter": 0,
+                "taskId": null}]}));
+        let sent_commands = &result["workspace"]["local"]["commands"];
+        let server = reduce(
+            &json!({"now": "2026-07-21T08:00:01Z", "commands": sent_commands,
+            "canonicalTimer": stopped["canonicalTimer"], "history": stopped["history"]}),
+        );
+        let acknowledgements: Vec<_> = sent_commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|command| {
+                let outcome = &server["outcomes"][command["id"].as_str().unwrap()]["outcome"];
+                json!({"commandId": command["id"], "outcome": outcome})
+            })
+            .collect();
+        let response = central_response(
+            json!(acknowledgements),
+            server["canonicalTimer"].clone(),
+            server["history"].clone(),
+        );
+        let local = &result["workspace"]["local"];
+        let dependencies = &result["workspace"]["timerDependencies"];
+        let rebased = try_rebase_pending(local, dependencies, local.clone(), response, json!([]))
+            .unwrap_or_else(|error| panic!("{stop}: {error}"));
+        assert_eq!(rebased["droppedTimerOperationIds"], json!([]), "{stop}");
     }
 }

@@ -200,7 +200,7 @@ fn record_dependency(
     let Some(trigger) = trigger else {
         return Ok(());
     };
-    let day = super::day(request, source["completedAt"].as_str().unwrap())?;
+    let day = super::recorded_day(request, source)?;
     workspace["timerDependencies"]
         .as_array_mut()
         .ok_or_else(|| invalid("missing timer dependencies"))?

@@ -33,14 +33,14 @@ Core upgrades a legacy sibling edge only when the child has `neverSent` proof an
 
 A retained source must replay to an exact completed focus with the same command identity, timer identity, and duration. Core uses its existing workspace replay. Valid persisted `physicalOccurredAt` observations enter only the private observed replay. They never replace wire timestamps or saved canonical history.
 
-An existing source-day range is preserved when valid. Core checks its length and requires it to contain the exact completion. A missing range requires a matching platform interval. Cadence counts only focus completions causally at or before the source, including deterministic identity ordering for timestamp ties. Later completions in the same day do not affect that source's phase.
+An existing source-day range is preserved when valid. Core checks its length and requires it to contain the exact completion. If the session ran out before its Finish, the range can contain the Finish instead. A missing range requires a matching platform interval, and the interval of the completion wins over the interval of the Finish. Cadence counts only focus completions causally at or before the source, including deterministic identity ordering for timestamp ties. Later completions in the same day do not affect that source's phase.
 
 A source absent from the local queue requires all of the following before Core can discharge its edge:
 
 1. Exact canonical completion evidence in stored history, or an exact completed canonical timer whose last intent is the same Finish.
-2. The saved Finish command with the same source identity, timer identity, phase, and duration. Its wire `occurredAt` must equal the canonical completion instant. Every supplied `completedAt` and `endedAt` must agree with that instant.
+2. The saved Finish command with the same source identity, timer identity, phase, and duration. Its wire `occurredAt` must equal the canonical completion instant, or follow it if the session ran its whole plan. Every supplied `completedAt` and `endedAt` must agree with the completion instant.
 3. A stored `applied` or `ignored` acknowledgement for that saved identity.
-4. Valid causal ordering and a source-day range or platform interval containing the completion.
+4. Valid causal ordering and a source-day range or platform interval containing the completion, or the later Finish of a session that ran out.
 5. The existing generated Start payload matching the canonical phase and duration.
 
 Core does not fabricate a missing parent command. Canonical-timer-only evidence remains a private observation and does not add persisted history or operation identities. Rejected sources and canonical payload differences require an explicit decision. This migration does not discard their queues.

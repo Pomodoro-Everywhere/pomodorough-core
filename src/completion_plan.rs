@@ -329,6 +329,17 @@ fn owns(timer_id: &str, local_device_id: &str, ownership: Option<&Ownership>) ->
         .is_some_and(|value| value.timer_id == timer_id && value.owner_device_id == local_device_id)
 }
 
+/// The source day holds the completion, or the later Finish of a session that
+/// had already run out on an earlier day.
+pub(crate) fn source_day_contains(
+    (day_start, day_end): (DateTime<Utc>, DateTime<Utc>),
+    completed_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+) -> bool {
+    let holds = |at| at >= day_start && at < day_end;
+    holds(completed_at) || (completed_at < finished_at && holds(finished_at))
+}
+
 pub(crate) fn phase_after(
     phase: &str,
     history: &[HistoryItem],
@@ -359,7 +370,7 @@ fn break_phase_for_count(completed: usize) -> String {
     .into()
 }
 
-fn completed_focus_count(
+pub(crate) fn completed_focus_count(
     history: &[HistoryItem],
     (day_start, day_end): (DateTime<Utc>, DateTime<Utc>),
 ) -> Result<usize, CoreError> {
