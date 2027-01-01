@@ -370,7 +370,7 @@ fn break_phase_for_count(completed: usize) -> String {
     .into()
 }
 
-fn completed_focus_count(
+pub(crate) fn completed_focus_count(
     history: &[HistoryItem],
     (day_start, day_end): (DateTime<Utc>, DateTime<Utc>),
 ) -> Result<usize, CoreError> {

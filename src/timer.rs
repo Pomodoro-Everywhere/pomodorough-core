@@ -299,6 +299,10 @@ pub(crate) struct HistoryItem {
 }
 
 impl HistoryItem {
+    pub(crate) fn ran_out(&self) -> bool {
+        self.counted_elapsed_ms() >= elapsed_limit_ms(self.planned_duration_ms, self.open_ended)
+    }
+
     /// Elapsed time to count for this row. A row without `elapsedMs` predates
     /// the field: the contract of that time required a completed session to
     /// have run its whole plan and recorded nothing for the other statuses.

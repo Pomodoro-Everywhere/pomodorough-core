@@ -107,9 +107,10 @@ pub(super) fn finish_opportunity(
     Ok(())
 }
 
-/// The day of the completion. A session that ran out on an earlier day counts
-/// for the day of its Finish if the client sent only that day. Reconciliation
-/// accepts no other day.
+/// The day of the Finish, or the day of the completion if the client sent only
+/// that day. A session that ran out on an earlier day ends at the Finish if
+/// another device paused it before the deadline. Only the day of the Finish
+/// fits both ends.
 pub(super) fn source_day<'a>(
     days: &'a [Interval],
     completed_at: &str,
@@ -124,8 +125,9 @@ pub(super) fn source_day<'a>(
             start <= at && at < end
         })
     };
-    day_of(completed_at)
-        .or_else(|| day_of(finished_at).filter(|_| completed_at < finished_at))
+    day_of(finished_at)
+        .filter(|_| completed_at <= finished_at)
+        .or_else(|| day_of(completed_at))
         .ok_or_else(|| invalid("missing completion calendar interval"))
 }
 
