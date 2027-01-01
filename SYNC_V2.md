@@ -68,6 +68,18 @@ cannot extend it. An explicit finish wins over pause, resume or cancellation.
 The last observation before the finish determines elapsed time. Snapshots
 retain those observations so that a late finish can use the same anchor.
 
+A session ends when its time stops, not when its finish is recorded. A finish
+that arrives after the plan ran out keeps its own time only as the last intent.
+A paused session, or one with an inferred elapsed time, ends at the finish.
+
+A finish or cancel ends only its own session. It never supersedes another timer
+and never makes its session the current one. Starts, pauses and resumes do.
+
+`eventLog.engine.recordAction.v1` dates a break with `afterTimerId` at the end
+of its focus when the focus ran its whole plan before the finish was recorded.
+That event can be older than `maxAtMs`, which never goes back. Other actions
+keep the recorded time. Clients must record through this operation to get it.
+
 Set `includeFingerprint: true` on `eventLog.reduce.v1` to compare confirmed
 projections. Compare only matching Core versions, epochs and complete frontiers.
 The version-prefixed SHA-256 covers the projection at the latest event time,

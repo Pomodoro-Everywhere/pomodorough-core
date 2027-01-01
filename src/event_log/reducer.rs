@@ -875,12 +875,7 @@ fn apply_timer_finish(state: &mut Replay, version: VersionKey, timer_id: String)
     let invalidates_activation =
         version < existing.last_version || version < effective_activation_version(existing);
     restore_natural_completion_if_earlier(existing, version.at_ms);
-    supersede_active_before(state, &timer_id, &version);
-    finish_session(state.session_mut(&timer_id).expect("checked"), &version);
-    if state.current_timer_id.as_deref() == Some(&timer_id) {
-        state.log_mut().current_timer_version = version.clone();
-    }
-    maybe_promote_current(state, &timer_id, &version);
+    finish_session(existing, &version);
     if invalidates_activation {
         state.reconcile();
     }
@@ -932,8 +927,7 @@ fn apply_timer_cancel(
         return outcome;
     }
     restore_natural_completion_if_earlier(existing, version.at_ms);
-    supersede_active_before(state, &timer_id, &version);
-    let target = state.session_mut(&timer_id).expect("checked");
+    let target = existing;
     let limit = target.elapsed_limit_ms();
     target.status = "cancelled".to_owned();
     target.superseded_by_timer_id = None;
@@ -944,8 +938,7 @@ fn apply_timer_cancel(
     target.pre_auto_anchor_at_ms = None;
     target.pre_auto_elapsed_ms = None;
     target.last_intent_type = Some("cancel".to_owned());
-    target.last_version = version.clone();
-    maybe_promote_current(state, &timer_id, &version);
+    target.last_version = version;
     EventOutcome::applied()
 }
 
@@ -1320,30 +1313,47 @@ fn remember_prior_control(session: &mut SnapshotSession, key: VersionKey, finish
     }
 }
 
+/// The event that last made this session the current one. Ending a session is
+/// not one, so a late end cannot take over from a timer that started since.
+pub(super) fn claim_version(session: &SnapshotSession) -> VersionKey {
+    let activation = effective_activation_version(session);
+    // A control that arrives after the end is only an observation, so the
+    // activation alone can miss it.
+    let observed = session.observations.iter().rev().map(|(key, _, _)| key);
+    observed
+        .filter(|key| !session.explicitly_finished() || **key < session.last_version)
+        .chain([&activation])
+        .filter(|key| !session.cancellations.contains(key))
+        .max()
+        .unwrap_or(&session.started_version)
+        .clone()
+        .max(session.started_version.clone())
+}
+
+/// The events of this session that displace other timers. Its ends do not.
 pub(super) fn session_boundaries(session: &SnapshotSession) -> BTreeSet<VersionKey> {
-    let mut boundaries = BTreeSet::from([session.started_version.clone()]);
-    for start in session.prior_starts.union(&session.prior_controls) {
-        if !session.prior_starts.contains(start) {
-            let parent = session.prior_starts.range(..start).next_back();
-            if parent.is_none() || session.prior_finishes.range(..start).next_back() > parent {
-                continue;
-            }
+    let mut boundaries = session.prior_starts.clone();
+    boundaries.insert(session.started_version.clone());
+    for control in session.prior_controls.difference(&session.prior_finishes) {
+        let parent = session.prior_starts.range(..control).next_back();
+        if parent.is_some() && session.prior_finishes.range(..control).next_back() <= parent {
+            boundaries.insert(control.clone());
         }
-        boundaries.insert(start.clone());
+    }
+    for (version, _, cancelled) in &session.prior_stops {
+        if *cancelled && !session.prior_starts.contains(version) {
+            boundaries.remove(version);
+        }
     }
     for (version, _, _) in &session.observations {
         if session.explicitly_finished() && version >= &session.last_version {
             break;
         }
-        boundaries.insert(version.clone());
+        if !session.cancellations.contains(version) {
+            boundaries.insert(version.clone());
+        }
     }
-    let act = effective_activation_version(session);
-    if act > session.started_version {
-        boundaries.insert(act);
-    }
-    if session.terminal_event_id.is_some() && session.superseded_by_timer_id.is_none() {
-        boundaries.insert(session.last_version.clone());
-    }
+    boundaries.insert(claim_version(session));
     if let Some(since) = session.background_since() {
         boundaries.retain(|version| version <= since);
     }
@@ -1405,9 +1415,15 @@ fn active_at_edit(session: &SnapshotSession, key: &VersionKey, boundaries: &Boun
     {
         return false;
     }
-    boundaries
-        .latest_before(key)
-        .is_some_and(|(v, id)| id == &session.timer_id && !session.cancellations.contains(v))
+    let cancelled = session
+        .observations
+        .range(..(key.clone(), i64::MIN, false))
+        .next_back()
+        .is_some_and(|(v, _, _)| session.cancellations.contains(v));
+    !cancelled
+        && boundaries
+            .latest_before(key)
+            .is_some_and(|(_, id)| id == &session.timer_id)
 }
 
 pub(super) fn reconcile_session(session: &mut SnapshotSession, boundaries: &Boundaries) {

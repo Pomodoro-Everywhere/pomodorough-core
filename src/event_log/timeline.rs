@@ -12,7 +12,8 @@ use std::ops::{
 
 use super::model::{EventLogSnapshot, SnapshotSession, VersionKey};
 use super::reducer::{
-    auto_complete_session, effective_activation_version, reconcile_session, session_boundaries,
+    auto_complete_session, claim_version, effective_activation_version, reconcile_session,
+    session_boundaries,
 };
 
 /// Event versions and the timers they belong to, in total event order.
@@ -77,7 +78,7 @@ impl SessionFacts {
         Self {
             boundaries: session_boundaries(session),
             rank: (session.status != "superseded" && session.background_since().is_none())
-                .then(|| session.last_version.clone()),
+                .then(|| claim_version(session)),
             wide: !session.replaced_sessions.is_empty()
                 || effective_activation_version(session) < session.started_version,
         }
