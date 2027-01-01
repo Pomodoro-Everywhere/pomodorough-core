@@ -8,7 +8,8 @@ use super::model::{
     SNAPSHOT_VERSION_SEGMENTS, SnapshotSelectedTask, SnapshotSession, VectorClock, VersionKey,
     snapshot_version_for,
 };
-use super::reducer::{effective_activation_version, effective_task_version, resolve_rename_target};
+use super::reducer::{effective_activation_version, effective_task_version};
+use super::task_renames::{merge_edits, prune_all_edits};
 use super::timeline::Replay;
 
 pub(crate) fn is_sealed(snapshot: &EventLogSnapshot) -> bool {
@@ -91,11 +92,11 @@ fn clock_covers(clock: &VectorClock, other: &VectorClock) -> bool {
 /// Neither may have sealed history; `merge_sealed_snapshots` handles those.
 pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -> EventLogSnapshot {
     let vector_clock = merge_clocks(&left.vector_clock, &right.vector_clock);
-    let renames = merge_lww_map(left.renames, right.renames, |item| &item.version);
+    let renames = merge_edits(left.renames, right.renames);
     let current_cleared_version = left
         .current_cleared_version
         .max(right.current_cleared_version);
-    let selected_task = merge_selected_task(left.selected_task, right.selected_task, &renames);
+    let selected_task = merge_selected_task(left.selected_task, right.selected_task);
     let mut dependent_events = left.dependent_events;
     for (id, event) in right.dependent_events {
         dependent_events
@@ -119,8 +120,8 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         current_cleared_version,
         tasks: merge_lww_map(left.tasks, right.tasks, |item| &item.version),
         renames,
-        completions: merge_lww_map(left.completions, right.completions, |item| &item.version),
-        plans: merge_lww_map(left.plans, right.plans, |item| &item.version),
+        completions: merge_edits(left.completions, right.completions),
+        plans: merge_edits(left.plans, right.plans),
         durations: merge_lww_map(left.durations, right.durations, |item| &item.version),
         auto_start: pick_newer(left.auto_start, right.auto_start, |item| &item.version),
         selected_task,
@@ -132,7 +133,9 @@ pub(crate) fn merge_snapshots(left: EventLogSnapshot, right: EventLogSnapshot) -
         archived_timer_keys: BTreeMap::new(),
     });
     merged.reconcile();
-    merged.into_log()
+    let mut log = merged.into_log();
+    prune_all_edits(&mut log);
+    log
 }
 
 pub(super) fn separate_children(
@@ -207,9 +210,8 @@ pub(crate) fn plan_peer_delta(input: PlanPeerDeltaInput) -> PlanPeerDeltaOutput 
 fn merge_selected_task(
     left: SnapshotSelectedTask,
     right: SnapshotSelectedTask,
-    renames: &BTreeMap<String, super::model::SnapshotRename>,
 ) -> SnapshotSelectedTask {
-    let mut winner = if right.version > left.version {
+    if right.version > left.version {
         right
     } else if left.version > right.version {
         left
@@ -217,11 +219,7 @@ fn merge_selected_task(
         right
     } else {
         left
-    };
-    if let Some(id) = winner.task_id.as_deref() {
-        winner.task_id = Some(resolve_rename_target(renames, id).to_owned());
     }
-    winner
 }
 
 fn merge_clocks(left: &VectorClock, right: &VectorClock) -> VectorClock {
@@ -566,6 +564,8 @@ fn truncate_replaced_session(session: &mut SnapshotSession, end: &VersionKey) {
     session.cancellations.retain(|key| key < end);
     session.legacy_cancellations.retain(|key| key < end);
     session.later_finishes.retain(|key| key < end);
+    // The live session keeps the newest clear, and recovery reads it from there.
+    session.cleared_at = None;
     if session.last_version >= *end && !session.displaced_legacy_pause() {
         session.inferred_elapsed_ms = session.legacy_elapsed_bound();
         session.pre_auto_anchor_at_ms = None;

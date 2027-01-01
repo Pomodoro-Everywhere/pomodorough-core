@@ -9,9 +9,9 @@ use crate::timer::{CanonicalTimer, HistoryItem, Intent};
 
 use super::model::{
     EventLogSnapshot, ProjectedTaskCompletion, ProjectedTaskPlan, ReduceOutput, SnapshotSession,
-    VersionKey,
 };
-use super::reducer::{REQUIRES_ARCHIVED_HISTORY, ReducedLog, resolve_rename_target};
+use super::reducer::{REQUIRES_ARCHIVED_HISTORY, ReducedLog, effective_task_version};
+use super::task_renames::{TaskEdit, TaskRenames, edits};
 
 pub(crate) fn project_reduced(reduced: ReducedLog) -> Result<ReduceOutput, CoreError> {
     let state = &reduced.state;
@@ -26,11 +26,12 @@ pub(crate) fn project_reduced(reduced: ReducedLog) -> Result<ReduceOutput, CoreE
         .iter()
         .map(|(phase, item)| (phase.clone(), item.duration_ms))
         .collect();
+    let renames = TaskRenames::of(state);
     let selected_task_id = state
         .selected_task
         .task_id
         .as_deref()
-        .map(|id| resolve_rename_target(&state.renames, id))
+        .map(|id| renames.resolve(id, &state.selected_task.version))
         .filter(|id| active_task_ids.contains(id))
         .map(str::to_owned);
 
@@ -99,10 +100,7 @@ fn canonical_timer_from_session(
     session: &SnapshotSession,
     state: &EventLogSnapshot,
 ) -> Result<CanonicalTimer, CoreError> {
-    let task_id = session
-        .task_id
-        .as_deref()
-        .map(|id| resolve_rename_target(&state.renames, id).to_owned());
+    let task_id = session_task_id(session, &TaskRenames::of(state));
     let last_intent = session
         .last_intent_type
         .as_ref()
@@ -164,10 +162,7 @@ fn history_item_from_session(
     let end_ms = session.ended_at_ms.unwrap_or(session.anchor_at_ms);
     let ended_at = format_ms(end_ms)?;
     let completed_at = (session.status == "completed").then(|| ended_at.clone());
-    let task_id = session
-        .task_id
-        .as_deref()
-        .map(|id| resolve_rename_target(&state.renames, id).to_owned());
+    let task_id = session_task_id(session, &TaskRenames::of(state));
     Ok(HistoryItem {
         id: session.timer_id.clone(),
         timer_id: session.timer_id.clone(),
@@ -188,68 +183,65 @@ fn history_item_from_session(
     })
 }
 
+/// The task a session belongs to after the renames made since it was assigned.
+fn session_task_id(session: &SnapshotSession, renames: &TaskRenames<'_>) -> Option<String> {
+    let task_id = session.task_id.as_deref()?;
+    let assigned = effective_task_version(session);
+    Some(renames.resolve(task_id, &assigned).to_owned())
+}
+
+/// The newest edit of each live task, after every edit has moved along the renames.
+fn newest_edits<'a, E: TaskEdit>(
+    items: &'a BTreeMap<String, E>,
+    renames: &TaskRenames<'a>,
+    active_task_ids: &BTreeSet<&str>,
+) -> BTreeMap<&'a str, &'a E> {
+    let mut by_task: BTreeMap<&str, &E> = BTreeMap::new();
+    for (task_id, newest) in items {
+        for edit in edits(newest) {
+            let resolved = renames.resolve(task_id, edit.version());
+            if !active_task_ids.contains(resolved) {
+                continue;
+            }
+            let current = by_task.entry(resolved).or_insert(edit);
+            if edit.version() > current.version() {
+                *current = edit;
+            }
+        }
+    }
+    by_task
+}
+
 fn project_completions(
     state: &EventLogSnapshot,
     active_task_ids: &BTreeSet<&str>,
 ) -> Vec<ProjectedTaskCompletion> {
-    let mut by_task: BTreeMap<String, (&VersionKey, ProjectedTaskCompletion)> = BTreeMap::new();
-    for (task_id, item) in &state.completions {
-        let resolved = resolve_rename_target(&state.renames, task_id);
-        if !active_task_ids.contains(resolved) {
-            continue;
-        }
-        let replace = by_task
-            .get(resolved)
-            .is_none_or(|(existing_ver, _)| item.version > **existing_ver);
-        if replace {
-            by_task.insert(
-                resolved.to_owned(),
-                (
-                    &item.version,
-                    ProjectedTaskCompletion {
-                        task_id: resolved.to_owned(),
-                        done: item.done,
-                        edit_id: item.version.id.clone(),
-                        updated_at_ms: item.version.at_ms,
-                    },
-                ),
-            );
-        }
-    }
-    by_task.into_values().map(|(_, item)| item).collect()
+    newest_edits(&state.completions, &TaskRenames::of(state), active_task_ids)
+        .into_iter()
+        .map(|(task_id, item)| ProjectedTaskCompletion {
+            task_id: task_id.to_owned(),
+            done: item.done,
+            edit_id: item.version.id.clone(),
+            updated_at_ms: item.version.at_ms,
+        })
+        .collect()
 }
 
 fn project_plans(
     state: &EventLogSnapshot,
     active_task_ids: &BTreeSet<&str>,
 ) -> Vec<ProjectedTaskPlan> {
-    let mut by_task: BTreeMap<String, (&VersionKey, ProjectedTaskPlan)> = BTreeMap::new();
-    for (task_id, item) in &state.plans {
-        let resolved = resolve_rename_target(&state.renames, task_id);
-        if !active_task_ids.contains(resolved) {
-            continue;
-        }
-        let replace = by_task
-            .get(resolved)
-            .is_none_or(|(existing_ver, _)| item.version > **existing_ver);
-        if replace {
-            by_task.insert(
-                resolved.to_owned(),
-                (
-                    &item.version,
-                    ProjectedTaskPlan {
-                        task_id: resolved.to_owned(),
-                        day: item.day.clone(),
-                        rank: item.rank,
-                        estimate: item.estimate,
-                        edit_id: item.version.id.clone(),
-                        updated_at_ms: item.version.at_ms,
-                    },
-                ),
-            );
-        }
-    }
-    by_task.into_values().map(|(_, item)| item).collect()
+    newest_edits(&state.plans, &TaskRenames::of(state), active_task_ids)
+        .into_iter()
+        .map(|(task_id, item)| ProjectedTaskPlan {
+            task_id: task_id.to_owned(),
+            day: item.day.clone(),
+            rank: item.rank,
+            estimate: item.estimate,
+            edit_id: item.version.id.clone(),
+            updated_at_ms: item.version.at_ms,
+        })
+        .collect()
 }
 
 pub(crate) fn format_ms(ms: i64) -> Result<String, CoreError> {

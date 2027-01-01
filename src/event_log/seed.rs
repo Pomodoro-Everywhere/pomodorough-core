@@ -410,6 +410,7 @@ fn seed_tasks(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(), 
                 &completion.edit_id,
                 undated_allowed,
             )?,
+            earlier: Vec::new(),
         };
         snapshot
             .completions
@@ -423,6 +424,7 @@ fn seed_tasks(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(), 
             rank: plan.rank,
             estimate: plan.estimate,
             version: edit_version(plan.updated_at_ms, &plan.edit_id, undated_allowed)?,
+            earlier: Vec::new(),
         };
         snapshot.plans.insert(plan.task_id.clone(), item);
     }

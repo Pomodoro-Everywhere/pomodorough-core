@@ -9,6 +9,7 @@ use super::model::{
     Event, EventAction, EventLogSnapshot, MAX_OPEN_ENDED_MS, MAX_PLAN_MS, MAX_SAFE_INTEGER,
     MIN_PLAN_MS, SNAPSHOT_VERSION, SNAPSHOT_VERSION_SEGMENTS, SnapshotSession,
 };
+use super::task_renames::in_order;
 
 const MIN_ID_LEN: usize = 1;
 const MAX_ID_LEN: usize = 128;
@@ -65,9 +66,17 @@ pub(crate) fn validate_snapshot(snapshot: &EventLogSnapshot) -> Result<(), CoreE
         }
         validate_snapshot_sessions([(&session.timer_id, session)])?;
     }
+    validate_task_edits(snapshot)?;
     validate_snapshot_durations(snapshot)?;
     super::segments::validate_history_segments(snapshot)?;
     validate_snapshot_sessions(&snapshot.sessions)
+}
+
+fn validate_task_edits(snapshot: &EventLogSnapshot) -> Result<(), CoreError> {
+    if in_order(&snapshot.renames) && in_order(&snapshot.completions) && in_order(&snapshot.plans) {
+        return Ok(());
+    }
+    Err(CoreError::InvalidInput("invalid earlier task edits".into()))
 }
 
 fn validate_snapshot_sessions<'a>(

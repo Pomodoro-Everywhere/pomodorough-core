@@ -545,6 +545,9 @@ pub(crate) struct SnapshotTask {
 pub(crate) struct SnapshotRename {
     pub(crate) target_task_id: String,
     pub(crate) version: VersionKey,
+    /// Older renames of the same task ID, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) earlier: Vec<Self>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -552,6 +555,9 @@ pub(crate) struct SnapshotRename {
 pub(crate) struct SnapshotCompletion {
     pub(crate) done: bool,
     pub(crate) version: VersionKey,
+    /// Older ones, newest first. A rename can still move them to another task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) earlier: Vec<Self>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -561,6 +567,9 @@ pub(crate) struct SnapshotPlan {
     pub(crate) rank: i64,
     pub(crate) estimate: Option<u8>,
     pub(crate) version: VersionKey,
+    /// Older ones, newest first. A rename can still move them to another task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) earlier: Vec<Self>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -728,6 +737,9 @@ pub(crate) struct ArchivedSession {
     pub(crate) elapsed_ms: i64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) open_ended: bool,
+    /// When the session got its task, if the evidence alone does not show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_version: Option<VersionKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

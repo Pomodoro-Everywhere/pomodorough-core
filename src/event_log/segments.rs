@@ -11,10 +11,11 @@ use crate::{CoreError, check_input_len};
 use super::model::{
     ArchivedSession, EmittedHistorySegment, Event, EventAction, EventLogSnapshot, HistorySegment,
     HistorySegmentRef, MAX_OPEN_ENDED_MS, MAX_PLAN_MS, MAX_SAFE_INTEGER, MAX_SEGMENT_SESSIONS,
-    MIN_PLAN_MS, SNAPSHOT_VERSION_SEGMENTS, SegmentEvidence, SnapshotRename, VectorClock,
+    MIN_PLAN_MS, SNAPSHOT_VERSION_SEGMENTS, SegmentEvidence, VectorClock, VersionKey,
 };
 use super::project::format_ms;
-use super::reducer::resolve_rename_target;
+use super::reducer::effective_task_version;
+use super::task_renames::TaskRenames;
 use super::{archive, replay, validate};
 
 pub(crate) const HISTORY_SEGMENT_VERSION: u32 = 1;
@@ -166,12 +167,12 @@ pub(crate) fn project_segments_v1_json(raw: &str) -> Result<String, CoreError> {
     }
     let verified = verify_segments(&input.segments, input.expected_refs.as_deref())?;
     let events = validate::validate_and_dedup_events(input.events)?;
-    let renames = current_renames(input.snapshot.as_ref(), events);
+    let current = state_with_events(input.snapshot.as_ref(), events);
     let history = project_archived_history(
         &input.segments,
         &verified,
         input.snapshot.as_ref(),
-        &renames,
+        &TaskRenames::of(&current),
     )?;
     Ok(serde_json::to_string(&ProjectSegmentsOutput {
         history,
@@ -179,17 +180,14 @@ pub(crate) fn project_segments_v1_json(raw: &str) -> Result<String, CoreError> {
     })?)
 }
 
-/// The same renames that a reduction of this snapshot and these events applies to recent rows.
-fn current_renames(
-    snapshot: Option<&EventLogSnapshot>,
-    events: Vec<Event>,
-) -> BTreeMap<String, SnapshotRename> {
+/// Holds the same renames and tasks that a reduction of this snapshot and these events has.
+fn state_with_events(snapshot: Option<&EventLogSnapshot>, events: Vec<Event>) -> EventLogSnapshot {
     let base = snapshot.cloned().unwrap_or_default();
     if events.is_empty() {
-        return base.renames;
+        return base;
     }
     let now_ms = base.compacted_at_ms;
-    replay(base, events, now_ms).state.renames
+    replay(base, events, now_ms).state
 }
 
 fn verify_segments(
@@ -338,6 +336,7 @@ fn validate_archived_session(session: &ArchivedSession, month: &str) -> Result<(
     if !(0..=limit).contains(&session.elapsed_ms) {
         return Err(CoreError::InvalidInput("invalid archived elapsedMs".into()));
     }
+    validate_archived_task_version(session)?;
     validate::validate_timestamp_ms(session.started_at_ms, "archived startedAtMs")?;
     validate::validate_timestamp_ms(session.ended_at_ms, "archived endedAtMs")?;
     if utc_month_from_ms(session.ended_at_ms)? != month {
@@ -348,11 +347,25 @@ fn validate_archived_session(session: &ArchivedSession, month: &str) -> Result<(
     Ok(())
 }
 
+fn validate_archived_task_version(session: &ArchivedSession) -> Result<(), CoreError> {
+    let Some(version) = &session.task_version else {
+        return Ok(());
+    };
+    if session.task_id.is_none() {
+        return Err(CoreError::InvalidInput(
+            "archived taskVersion needs a taskId".into(),
+        ));
+    }
+    validate::validate_id(&version.id, "archived taskVersion id")?;
+    validate::validate_id(&version.device_id, "archived taskVersion deviceId")?;
+    validate::validate_timestamp_ms(version.at_ms, "archived taskVersion atMs")
+}
+
 fn project_archived_history(
     segments: &[HistorySegment],
     refs: &[HistorySegmentRef],
     snapshot: Option<&EventLogSnapshot>,
-    renames: &BTreeMap<String, SnapshotRename>,
+    renames: &TaskRenames<'_>,
 ) -> Result<Vec<HistoryItem>, CoreError> {
     let mut present = snapshot.map_or_else(BTreeSet::new, archive::retained_timer_ids);
     let mut ordered = Vec::new();
@@ -365,29 +378,57 @@ fn project_archived_history(
         // Two copies of a timer come from different checkpoints, and picking one of them would
         // guess at a history that neither checkpoint holds.
         archive::claim_archived_timers(&mut present, &segment.evidence)?;
-        ordered.extend(&segment.sessions);
+        let rows = segment.sessions.iter();
+        ordered.extend(rows.map(|session| (session, &segment.evidence)));
     }
-    ordered.sort_by(|left, right| {
+    ordered.sort_by(|(left, _), (right, _)| {
         left.ended_at_ms
             .cmp(&right.ended_at_ms)
             .then_with(|| left.timer_id.cmp(&right.timer_id))
     });
     ordered
         .into_iter()
-        .map(|session| history_item_from_archived(session, renames))
+        .map(|(session, evidence)| history_item_from_archived(session, evidence, renames))
         .collect()
+}
+
+/// When the session got its task, so that only later renames move it.
+fn assigned_version(session: &ArchivedSession, evidence: &SegmentEvidence) -> VersionKey {
+    session
+        .task_version
+        .clone()
+        .or_else(|| evidence_task_version(&session.timer_id, evidence))
+        .unwrap_or_default()
+}
+
+/// The task version in the stored states of a timer. Dependent events are not enough to tell,
+/// because the timer that decides about them can be in another segment.
+pub(super) fn evidence_task_version(
+    timer_id: &str,
+    evidence: &SegmentEvidence,
+) -> Option<VersionKey> {
+    let recovered = || {
+        let children = evidence.recovered_children.values();
+        children
+            .filter(|child| child.timer_id == timer_id)
+            .max_by_key(|child| &child.started_version)
+    };
+    let stored = evidence.sessions.get(timer_id).or_else(recovered);
+    stored.map(effective_task_version)
 }
 
 fn history_item_from_archived(
     session: &ArchivedSession,
-    renames: &BTreeMap<String, SnapshotRename>,
+    evidence: &SegmentEvidence,
+    renames: &TaskRenames<'_>,
 ) -> Result<HistoryItem, CoreError> {
     let ended_at = format_ms(session.ended_at_ms)?;
     let completed_at = (session.status == "completed").then(|| ended_at.clone());
-    let task_id = session
-        .task_id
-        .as_deref()
-        .map(|id| resolve_rename_target(renames, id).to_owned());
+    let task_id = session.task_id.as_deref().map(|id| {
+        renames
+            .resolve(id, &assigned_version(session, evidence))
+            .to_owned()
+    });
     Ok(HistoryItem {
         id: session.timer_id.clone(),
         timer_id: session.timer_id.clone(),

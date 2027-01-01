@@ -8,7 +8,8 @@ use super::model::{
     HistorySegmentRef, MAX_SEGMENT_SESSIONS, SegmentEvidence, SnapshotSession,
     snapshot_version_for,
 };
-use super::segments::{build_segment_record, utc_month_from_ms};
+use super::reducer::effective_task_version;
+use super::segments::{build_segment_record, evidence_task_version, utc_month_from_ms};
 use super::{dependent_timer, replay};
 
 /// How far one compaction may seal.
@@ -145,7 +146,8 @@ fn archive_rows(
         row.evidence.recovered_children.insert(id, child);
     }
     for (timer_id, row) in &mut rows {
-        row.session = scope.resolved.get(timer_id).map(archived_from_session);
+        let resolved = scope.resolved.get(timer_id);
+        row.session = resolved.map(|session| archived_from_session(session, &row.evidence));
     }
     rows
 }
@@ -491,7 +493,10 @@ impl SealScope<'_> {
     }
 }
 
-fn archived_from_session(session: &SnapshotSession) -> ArchivedSession {
+fn archived_from_session(session: &SnapshotSession, evidence: &SegmentEvidence) -> ArchivedSession {
+    let assigned = effective_task_version(session);
+    let shown = evidence_task_version(&session.timer_id, evidence).unwrap_or_default();
+    let hidden = session.task_id.is_some() && assigned != shown;
     ArchivedSession {
         timer_id: session.timer_id.clone(),
         task_id: session.task_id.clone(),
@@ -505,5 +510,6 @@ fn archived_from_session(session: &SnapshotSession) -> ArchivedSession {
             .elapsed_at_anchor_ms
             .clamp(0, session.elapsed_limit_ms()),
         open_ended: session.open_ended,
+        task_version: hidden.then_some(assigned),
     }
 }
