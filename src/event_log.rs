@@ -9,6 +9,7 @@ mod merge;
 pub(crate) mod model;
 mod project;
 mod reducer;
+mod restore;
 mod sealing;
 mod seed;
 mod segments;
@@ -41,6 +42,7 @@ use model::{
     MAX_SAFE_INTEGER, MAX_SNAPSHOT_BYTES, MergeSnapshotsInput, PlanPeerDeltaInput, ReduceInput,
     VectorClock,
 };
+use restore::Restoration;
 use sealing::SealRequest;
 
 pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
@@ -54,15 +56,11 @@ pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
         }
         None => EventLogSnapshot::default(),
     };
-    let base = match input.segments {
-        Some(segments) => {
-            let pool = SegmentPool::verified(segments)?;
-            pool.require_all_used(&[&base])?;
-            archive::hydrate(base, &pool)?
-        }
-        None => base,
-    };
+    let pool = input.segments.map(SegmentPool::verified).transpose()?;
+    let restoration = Restoration::of(base, pool.as_ref())?;
     let events = validate::validate_and_dedup_events(input.events)?;
+    let required_segment_ids = restoration.required_segment_ids(&events);
+    let base = restoration.base;
     let (_, complete) = contiguous_clock(&base.vector_clock, &events);
     let fingerprint = if input.include_fingerprint && complete {
         Some(projection_fingerprint(&base, &events)?)
@@ -73,6 +71,7 @@ pub(crate) fn reduce_v1_json(raw: &str) -> Result<String, CoreError> {
     let mut output = project::project_reduced(reduced)?;
     // A held event is missing from the projection, so peers could not compare it.
     output.fingerprint = fingerprint.filter(|_| output.history_required_event_ids.is_empty());
+    output.history_required_segment_ids = required_segment_ids;
     Ok(serde_json::to_string(&output)?)
 }
 
@@ -161,25 +160,14 @@ pub(crate) fn compact_v1_json(raw: &str) -> Result<String, CoreError> {
         }
         None => EventLogSnapshot::default(),
     };
-    let up_to = input.compacted_up_to_seq;
-    let output = match input.segments {
-        Some(segments) => compact_with_segments(
-            base,
-            input.events,
-            up_to,
-            input.seal_history_before_ms,
-            &SegmentPool::verified(segments)?,
-        )?,
-        None => {
-            let request = input.seal_history_before_ms.map(|before_ms| SealRequest {
-                requested_before_ms: before_ms,
-                floor_ms: base.history_sealed_before_ms,
-                restored: None,
-            });
-            let budget = checkpoint_budget(&base)?;
-            compact_within_budget(&base, input.events, up_to, request.as_ref(), budget)?
-        }
-    };
+    let pool = input.segments.map(SegmentPool::verified).transpose()?;
+    let output = compact_with_segments(
+        base,
+        input.events,
+        input.compacted_up_to_seq,
+        input.seal_history_before_ms,
+        pool.as_ref(),
+    )?;
     Ok(serde_json::to_string(&output)?)
 }
 
@@ -189,28 +177,39 @@ pub(crate) fn compact_prefix_checked(
     compacted_up_to_seq: i64,
 ) -> Result<CompactOutput, CoreError> {
     let budget = checkpoint_budget(base)?;
-    compact_within_budget(base, raw_events, compacted_up_to_seq, None, budget)
+    compact_within_budget(base, raw_events, compacted_up_to_seq, None, &[], budget)
 }
 
-/// Compacts a snapshot whose sealed sessions were restored from `pool`, then seals them again.
+/// Compacts a snapshot after restoring sealed sessions from `pool`, then seals them again.
 fn compact_with_segments(
     stored: EventLogSnapshot,
     raw_events: Vec<Event>,
     compacted_up_to_seq: i64,
     seal_history_before_ms: Option<i64>,
-    pool: &SegmentPool,
+    pool: Option<&SegmentPool>,
 ) -> Result<CompactOutput, CoreError> {
     let budget = checkpoint_budget(&stored)?;
     let floor_ms = stored.history_sealed_before_ms;
-    pool.require_all_used(&[&stored])?;
-    let base = archive::hydrate(stored, pool)?;
-    let request = SealRequest {
-        requested_before_ms: seal_history_before_ms.unwrap_or(floor_ms),
-        floor_ms,
-        restored: Some(pool),
-    };
-    let seal = Some(&request);
-    compact_within_budget(&base, raw_events, compacted_up_to_seq, seal, budget)
+    let restoration = Restoration::of(stored, pool)?;
+    let required_segment_ids = restoration.required_segment_ids(&raw_events);
+    let base = restoration.base;
+    let restored = base.history_sealed_before_ms < floor_ms;
+    let request =
+        seal_history_before_ms
+            .or(restored.then_some(floor_ms))
+            .map(|requested_before_ms| SealRequest {
+                requested_before_ms,
+                floor_ms,
+                restored: pool.filter(|_| restored),
+            });
+    compact_within_budget(
+        &base,
+        raw_events,
+        compacted_up_to_seq,
+        request.as_ref(),
+        &required_segment_ids,
+        budget,
+    )
 }
 
 fn compact_within_budget(
@@ -218,6 +217,7 @@ fn compact_within_budget(
     raw_events: Vec<Event>,
     compacted_up_to_seq: i64,
     seal: Option<&SealRequest>,
+    required_segment_ids: &[String],
     budget: usize,
 ) -> Result<CompactOutput, CoreError> {
     let events = compaction_candidates(base, raw_events)?;
@@ -225,6 +225,7 @@ fn compact_within_budget(
     loop {
         let mut output = compact_prefix(base, events.clone(), limit, compacted_up_to_seq, seal)?;
         output.uncompacted_event_ids.sort();
+        output.history_required_segment_ids = required_segment_ids.to_vec();
         if compact_output_fits(&output, budget)? {
             return Ok(output);
         }
@@ -269,6 +270,7 @@ fn compact_output_fits(output: &CompactOutput, budget: usize) -> Result<bool, Co
         snapshot: output.snapshot.clone(),
         uncompacted_event_ids: output.uncompacted_event_ids.clone(),
         emitted_segments: Vec::new(),
+        history_required_segment_ids: Vec::new(),
     })?
     .len();
     if persisted > budget {
@@ -361,6 +363,7 @@ fn compact_prefix(
         snapshot: reduced.state,
         uncompacted_event_ids: held.into_iter().map(|ev| ev.id).collect(),
         emitted_segments,
+        history_required_segment_ids: Vec::new(),
     })
 }
 
@@ -422,6 +425,7 @@ pub(crate) fn merge_snapshots_v1_json(raw: &str) -> Result<String, CoreError> {
             snapshot: merge_snapshots_checked(input.left, input.right)?,
             uncompacted_event_ids: Vec::new(),
             emitted_segments: Vec::new(),
+            history_required_segment_ids: Vec::new(),
         },
     };
     Ok(serde_json::to_string(&output)?)
@@ -441,6 +445,7 @@ pub(crate) fn merge_snapshots_checked(
         snapshot,
         uncompacted_event_ids: Vec::new(),
         emitted_segments: Vec::new(),
+        history_required_segment_ids: Vec::new(),
     };
     if serde_json::to_vec(&output)?.len() > budget {
         return Err(snapshot_size_error());
@@ -477,6 +482,7 @@ fn merge_with_segments(
         snapshot,
         uncompacted_event_ids: Vec::new(),
         emitted_segments,
+        history_required_segment_ids: Vec::new(),
     };
     if !compact_output_fits(&output, budget)? {
         return Err(snapshot_size_error());

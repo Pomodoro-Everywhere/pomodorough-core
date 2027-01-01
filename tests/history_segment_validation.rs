@@ -103,7 +103,9 @@ fn the_exact_segments_are_accepted() {
 fn missing_extra_and_duplicate_segments_are_refused() {
     let (snapshot, segment) = sealed("timer-old");
     let (_, foreign) = sealed("timer-other");
-    assert_refused(&snapshot, &json!([]), "missing history segment");
+    let merge = json!({ "left": snapshot, "right": snapshot, "segments": [] });
+    let error = call("eventLog.mergeSnapshots.v1", &merge).expect_err("a join needs every segment");
+    assert!(error.contains("missing history segment"), "{error}");
     assert_refused(
         &snapshot,
         &json!([segment, foreign]),

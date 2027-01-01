@@ -6,9 +6,10 @@ use sha2::{Digest, Sha256};
 use crate::CoreError;
 
 use super::model::{
-    Event, EventAction, EventLogSnapshot, HistorySegment, HistorySegmentRef, SNAPSHOT_VERSION,
-    SegmentEvidence,
+    Event, EventAction, EventLogSnapshot, HistorySegment, HistorySegmentRef, SegmentEvidence,
+    snapshot_version_for,
 };
+use super::sealing::is_start;
 use super::{dependent_timer, segments, validate};
 
 const TIMER_KEY_LEN: usize = 8;
@@ -35,6 +36,10 @@ impl SegmentPool {
         self.segments.values()
     }
 
+    pub(super) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.segments.keys().map(String::as_str)
+    }
+
     pub(super) fn contains(&self, segment_id: &str) -> bool {
         self.segments.contains_key(segment_id)
     }
@@ -56,31 +61,74 @@ impl SegmentPool {
     }
 }
 
-/// Puts sealed sessions back, so that reducing and joining see the same facts as before sealing.
+/// Puts every sealed session back, so that joining sees the same facts as before sealing.
 pub(super) fn hydrate(
+    snapshot: EventLogSnapshot,
+    pool: &SegmentPool,
+) -> Result<EventLogSnapshot, CoreError> {
+    if !snapshot.history_segments.keys().all(|id| pool.contains(id)) {
+        return Err(invalid("missing history segment"));
+    }
+    hydrate_supplied(snapshot, pool)
+}
+
+/// Puts back the sealed sessions in `pool`. The cutoff moves back to where the other segments end.
+pub(super) fn hydrate_supplied(
     mut snapshot: EventLogSnapshot,
     pool: &SegmentPool,
 ) -> Result<EventLogSnapshot, CoreError> {
     if snapshot.history_segments.is_empty() && snapshot.history_sealed_before_ms == 0 {
         return Ok(snapshot);
     }
-    let refs = std::mem::take(&mut snapshot.history_segments);
-    let keys = std::mem::take(&mut snapshot.archived_timer_keys);
+    let (refs, remaining) = std::mem::take(&mut snapshot.history_segments)
+        .into_iter()
+        .partition(|(id, _)| pool.contains(id));
     let mut present = retained_timer_ids(&snapshot);
+    snapshot.history_segments = remaining;
     for (id, seg_ref) in &refs {
-        let (found, segment) = pool
-            .segments
-            .get(id)
-            .ok_or_else(|| invalid("missing history segment"))?;
-        if found != seg_ref || keys.get(id) != Some(&timer_keys(&segment.evidence)) {
+        let (found, segment) = &pool.segments[id];
+        let keys = snapshot.archived_timer_keys.remove(id);
+        if found != seg_ref || keys.as_ref() != Some(&timer_keys(&segment.evidence)) {
             return Err(invalid("history segment does not match its reference"));
         }
         claim_archived_timers(&mut present, &segment.evidence)?;
         restore_evidence(&mut snapshot, &segment.evidence)?;
     }
-    snapshot.history_sealed_before_ms = 0;
-    snapshot.version = SNAPSHOT_VERSION;
+    move_cutoff_back(&mut snapshot);
     validate::validate_snapshot(&snapshot)?;
+    Ok(snapshot)
+}
+
+fn move_cutoff_back(snapshot: &mut EventLogSnapshot) {
+    let sealed_until_ms = snapshot.history_segments.values();
+    let sealed_until_ms = sealed_until_ms.map(|item| item.max_ended_at_ms + 1).max();
+    snapshot.history_sealed_before_ms = sealed_until_ms.unwrap_or(0);
+    snapshot.version = snapshot_version_for(snapshot);
+}
+
+/// Keeps only the segments in `still_sealed`, with the cutoff that restoring the others gives.
+///
+/// The restored sessions are not put back, so only the tasks and renames of a replay are right.
+pub(super) fn without_restored_segments(
+    mut snapshot: EventLogSnapshot,
+    still_sealed: &[HistorySegmentRef],
+) -> Result<EventLogSnapshot, CoreError> {
+    for seg_ref in still_sealed {
+        if snapshot.history_segments.get(&seg_ref.segment_id) != Some(seg_ref) {
+            return Err(invalid("historySegments do not match the snapshot"));
+        }
+    }
+    let sealed: BTreeSet<&str> = still_sealed.iter().map(|r| r.segment_id.as_str()).collect();
+    if sealed.len() == snapshot.history_segments.len() {
+        return Ok(snapshot);
+    }
+    snapshot
+        .history_segments
+        .retain(|id, _| sealed.contains(id.as_str()));
+    snapshot
+        .archived_timer_keys
+        .retain(|id, _| sealed.contains(id.as_str()));
+    move_cutoff_back(&mut snapshot);
     Ok(snapshot)
 }
 
@@ -136,31 +184,36 @@ pub(super) fn requires_archived_history(state: &EventLogSnapshot, event: &Event)
     if state.history_segments.is_empty() {
         return false;
     }
-    let (timer_id, parent, starts) = match &event.action {
-        EventAction::TaskStartFocus { timer_id, .. } => (timer_id.as_str(), None, true),
+    (is_start(&event.action) && event.at_ms < state.history_sealed_before_ms)
+        || named_timers(&event.action).any(|id| segments_with_timer(state, id).next().is_some())
+}
+
+/// The timer that an event acts on, and the timer that a break follows.
+pub(super) fn named_timers(action: &EventAction) -> impl Iterator<Item = &str> {
+    let (timer_id, parent) = match action {
+        EventAction::TaskStartFocus { timer_id, .. } => (Some(timer_id.as_str()), None),
         EventAction::TimerStart {
             timer_id,
             after_timer_id,
             ..
-        } => (timer_id.as_str(), after_timer_id.as_deref(), true),
-        action => match dependent_timer(action) {
-            Some(timer_id) => (timer_id, None, false),
-            None => return false,
-        },
+        } => (Some(timer_id.as_str()), after_timer_id.as_deref()),
+        action => (dependent_timer(action), None),
     };
-    (starts && event.at_ms < state.history_sealed_before_ms)
-        || is_archived(state, timer_id)
-        || parent.is_some_and(|id| is_archived(state, id))
+    timer_id.into_iter().chain(parent)
 }
 
 // A key can match an unrelated timer. The event then waits for segments it did not need, and the
 // reduction with segments still gives the correct result.
-fn is_archived(state: &EventLogSnapshot, timer_id: &str) -> bool {
+pub(super) fn segments_with_timer(
+    state: &EventLogSnapshot,
+    timer_id: &str,
+) -> impl Iterator<Item = String> {
     let wanted = timer_key(timer_id);
     state
         .archived_timer_keys
-        .values()
-        .any(|sorted| contains_key(sorted, &wanted))
+        .iter()
+        .filter(move |(_, sorted)| contains_key(sorted, &wanted))
+        .map(|(id, _)| id.clone())
 }
 
 fn contains_key(sorted: &str, wanted: &str) -> bool {

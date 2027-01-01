@@ -32,6 +32,9 @@ struct ProjectSegmentsInput {
     /// Events the snapshot does not cover yet. A pending rename also renames sealed rows.
     #[serde(default)]
     events: Vec<Event>,
+    /// The segments that the reduction left sealed. Without them, every segment counts as sealed.
+    #[serde(default)]
+    history_segments: Option<Vec<HistorySegmentRef>>,
 }
 
 #[derive(Serialize)]
@@ -167,7 +170,11 @@ pub(crate) fn project_segments_v1_json(raw: &str) -> Result<String, CoreError> {
     }
     let verified = verify_segments(&input.segments, input.expected_refs.as_deref())?;
     let events = validate::validate_and_dedup_events(input.events)?;
-    let current = state_with_events(input.snapshot.as_ref(), events);
+    let current = state_with_events(
+        input.snapshot.as_ref(),
+        events,
+        input.history_segments.as_deref(),
+    )?;
     let history = project_archived_history(
         &input.segments,
         &verified,
@@ -181,13 +188,20 @@ pub(crate) fn project_segments_v1_json(raw: &str) -> Result<String, CoreError> {
 }
 
 /// Holds the same renames and tasks that a reduction of this snapshot and these events has.
-fn state_with_events(snapshot: Option<&EventLogSnapshot>, events: Vec<Event>) -> EventLogSnapshot {
-    let base = snapshot.cloned().unwrap_or_default();
+fn state_with_events(
+    snapshot: Option<&EventLogSnapshot>,
+    events: Vec<Event>,
+    still_sealed: Option<&[HistorySegmentRef]>,
+) -> Result<EventLogSnapshot, CoreError> {
+    let mut base = snapshot.cloned().unwrap_or_default();
+    if let Some(still_sealed) = still_sealed {
+        base = archive::without_restored_segments(base, still_sealed)?;
+    }
     if events.is_empty() {
-        return base;
+        return Ok(base);
     }
     let now_ms = base.compacted_at_ms;
-    replay(base, events, now_ms).state
+    Ok(replay(base, events, now_ms).state)
 }
 
 fn verify_segments(
