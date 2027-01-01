@@ -15,7 +15,7 @@ use super::model::{
     SnapshotAutoStart, SnapshotCompletion, SnapshotDuration, SnapshotPlan, SnapshotSelectedTask,
     SnapshotSession, SnapshotTask, VersionKey, elapsed_limit_ms,
 };
-use super::reducer::{StartArgs, new_started_session};
+use super::reducer::{StartArgs, claim_version, new_started_session};
 use super::validate;
 
 // "!" sorts before every device ID that clients create, so a real edit wins
@@ -128,7 +128,7 @@ fn seed_sessions(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(
     }
     activate_after_instant_ends(&mut snapshot.sessions);
     let Some(timer) = shown else {
-        hide_latest_session(snapshot);
+        hide_latest_sessions(snapshot);
         return Ok(());
     };
     let mut session = match snapshot.sessions.remove(&timer.id) {
@@ -144,7 +144,7 @@ fn seed_sessions(snapshot: &mut EventLogSnapshot, state: &SeedState) -> Result<(
     }
     end_in_background(&mut snapshot.sessions, &session);
     snapshot.current_timer_id = Some(session.timer_id.clone());
-    snapshot.current_timer_version = session.last_version.clone();
+    snapshot.current_timer_version = claim_version(&session);
     snapshot.sessions.insert(session.timer_id.clone(), session);
     Ok(())
 }
@@ -346,14 +346,14 @@ fn apply_last_intent(session: &mut SnapshotSession, intent: &Intent) -> Result<(
     Ok(())
 }
 
-/// Sync v1 lets a device end an older timer after the current one took over. In
-/// the log the later change would take over, so that end is marked as one from
-/// the background. The current timer's own last change keeps its time, because a
+/// History rows do not say when a timer was resumed, so an ended timer can look
+/// newer than the one that took over from it. Such a timer is marked as one from
+/// the background. The mark keeps the current timer's own last change, because a
 /// peer can have a later one.
 fn end_in_background(ended: &mut BTreeMap<String, SnapshotSession>, current: &SnapshotSession) {
-    let since = &current.last_version;
+    let (claim, since) = (claim_version(current), &current.last_version);
     for other in ended.values_mut() {
-        if other.status != "superseded" && other.last_version >= *since {
+        if other.status != "superseded" && claim_version(other) >= claim {
             other.background_ends = [(other.last_version.clone(), since.clone())].into();
         }
     }
@@ -368,19 +368,19 @@ fn observe(session: &mut SnapshotSession, version: VersionKey, kind: &str) {
     session.last_version = version;
 }
 
-/// The state shows no timer, so its latest one was cleared. Only that session
-/// is marked: a log-wide mark would also hide a peer's older running timer.
+/// The state shows no timer, so its latest one was cleared. Timers that ended
+/// after the latest one started can have been the cleared one too. Only these
+/// are marked: a log-wide mark would also hide a peer's older running timer.
 /// The mark is not before the end: a timer that ran out ended after its last
 /// change, and a peer can still have a resume from between them.
-fn hide_latest_session(snapshot: &mut EventLogSnapshot) {
-    let latest = snapshot
-        .sessions
-        .values_mut()
+fn hide_latest_sessions(snapshot: &mut EventLogSnapshot) {
+    let sessions = snapshot.sessions.values_mut();
+    let mut shown: Vec<_> = sessions
         .filter(|session| session.status != "superseded")
-        .max_by(|left, right| {
-            (&left.last_version, &left.timer_id).cmp(&(&right.last_version, &right.timer_id))
-        });
-    if let Some(session) = latest {
+        .collect();
+    let latest = shown.iter().map(|session| claim_version(session)).max();
+    shown.retain(|session| latest.as_ref() <= Some(&session.last_version));
+    for session in shown {
         let ended_ms = session.ended_at_ms.unwrap_or(0);
         let at_end = seed_version(ended_ms, SEED_DEVICE, &session.timer_id);
         session.cleared_at = Some(session.last_version.clone().max(at_end));

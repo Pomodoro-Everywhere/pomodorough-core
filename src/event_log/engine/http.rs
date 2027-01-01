@@ -6,6 +6,7 @@ use crate::{CoreError, check_input_len};
 
 use super::super::model::{Event, EventLogSnapshot, MAX_SAFE_INTEGER};
 use super::super::{merge_snapshots_checked, projection_fingerprint, validate};
+use super::automatic_break::effective_start_ms;
 use super::confirmed_compaction::compact_confirmed_prefix;
 use super::model::{
     ApplySyncOutcome, ApplySyncResponseInput, ApplySyncResponseOutput, BuildSyncRequestInput,
@@ -20,7 +21,8 @@ pub(crate) fn record_action_v1_json(raw: &str) -> Result<String, CoreError> {
     check_input_len(raw)?;
     let mut input: RecordActionInput = serde_json::from_str(raw)?;
     validate::validate_timestamp_ms(input.now_ms, "nowMs")?;
-    let at_ms = input.now_ms.max(input.state.max_at_ms + 1).max(1);
+    let recorded_at_ms = input.now_ms.max(input.state.max_at_ms + 1).max(1);
+    let at_ms = effective_start_ms(&input.state, &input.action, recorded_at_ms)?;
     let event = Event {
         id: input.event_id,
         device_id: input.state.device_id.clone(),
@@ -31,7 +33,7 @@ pub(crate) fn record_action_v1_json(raw: &str) -> Result<String, CoreError> {
     };
     validate::validate_event(&event)?;
     input.state.next_origin_seq += 1;
-    input.state.max_at_ms = at_ms;
+    input.state.max_at_ms = input.state.max_at_ms.max(at_ms);
     input
         .state
         .pending_events
@@ -510,7 +512,7 @@ pub(crate) fn restore_rejected_v1_json(raw: &str) -> Result<String, CoreError> {
     };
     validate::validate_event(&restored)?;
     input.state.next_origin_seq += 1;
-    input.state.max_at_ms = at_ms;
+    input.state.max_at_ms = input.state.max_at_ms.max(at_ms);
     input
         .state
         .pending_events

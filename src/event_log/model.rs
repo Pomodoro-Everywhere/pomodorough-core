@@ -493,21 +493,25 @@ impl SnapshotSession {
             }
             return;
         }
-        let delta = if running {
-            stopped_at_ms.saturating_sub(anchor.at_ms)
-        } else {
-            0
-        };
-        self.elapsed_at_anchor_ms = elapsed
-            .saturating_add(delta)
-            .clamp(0, self.elapsed_limit_ms());
+        let limit = self.elapsed_limit_ms();
+        let mut ended_at_ms = self.last_version.at_ms;
+        let mut delta = 0;
+        if running {
+            // A finish often arrives long after the plan ran out. The session
+            // ended when its time stopped, not when the finish was recorded.
+            let remaining = limit.saturating_sub(elapsed).max(0);
+            ended_at_ms = stopped_at_ms.min(anchor.at_ms.saturating_add(remaining));
+            delta = stopped_at_ms.saturating_sub(anchor.at_ms);
+        }
+        self.elapsed_at_anchor_ms = elapsed.saturating_add(delta).clamp(0, limit);
         self.last_activation_version = anchor;
         if self.uses_inferred_elapsed() {
-            self.elapsed_at_anchor_ms = self
-                .inferred_elapsed_ms
-                .unwrap()
-                .min(self.elapsed_limit_ms());
+            // A pause of unknown time moved the end, so only the finish dates it.
+            ended_at_ms = self.last_version.at_ms;
+            self.elapsed_at_anchor_ms = self.inferred_elapsed_ms.unwrap().min(limit);
         }
+        self.anchor_at_ms = ended_at_ms;
+        self.ended_at_ms = Some(ended_at_ms);
     }
 
     pub(crate) fn elapsed_limit_ms(&self) -> i64 {

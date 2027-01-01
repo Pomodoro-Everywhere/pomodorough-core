@@ -1,5 +1,6 @@
 use crate::CoreError;
 
+mod automatic_break;
 mod confirmed_compaction;
 mod http;
 mod model;
