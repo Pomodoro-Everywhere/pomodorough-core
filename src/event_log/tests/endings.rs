@@ -233,7 +233,7 @@ fn recorded_break_starts_when_its_focus_ran_out() {
             (ended + 120_000, break_after("focus", "short_break")),
         ],
     );
-    assert_eq!(break_at(&engine), ended);
+    assert_eq!(break_at(&engine), ended + 1);
     // The next edit still has to come after everything recorded so far.
     assert_eq!(engine["maxAtMs"], ended + 120_000);
 
@@ -241,10 +241,10 @@ fn recorded_break_starts_when_its_focus_ran_out() {
     let state = views(&events_of(&engine), now_ms);
     assert_eq!(state["canonicalTimer"]["id"], "break");
     assert_eq!(state["canonicalTimer"]["status"], "running");
-    assert_eq!(state["canonicalTimer"]["startedAt"], iso(ended));
+    assert_eq!(state["canonicalTimer"]["startedAt"], iso(ended + 1));
 
     let over = reduce(None, &events_of(&engine), REOPENED_MS);
-    assert_eq!(history(&over, "break")["endedAt"], iso(ended + 300_000));
+    assert_eq!(history(&over, "break")["endedAt"], iso(ended + 300_001));
 }
 
 #[test]
@@ -304,6 +304,32 @@ fn recorded_break_after_another_break_keeps_its_own_time() {
 }
 
 #[test]
+fn recorded_break_follows_the_control_that_used_up_the_plan() {
+    let resumed = BASE_MS + 60_000;
+    let mut resume = control("resume", "dev-a", 3, resumed, "focus", PLAN_MS);
+    // An ID that sorts after the one of the break.
+    resume["id"] = json!("z-resume");
+    let synced = json!({
+        "start-focus": start("start-focus", "dev-a", 1, BASE_MS, "focus"),
+        "pause-focus": control("pause", "dev-a", 2, BASE_MS + 30_000, "focus", 30_000),
+        "z-resume": resume,
+    });
+    let reopened = resumed + 120_000;
+    let engine = record(
+        &json!({"deviceId": "dev-a", "nextOriginSeq": 4, "maxAtMs": resumed, "syncedEvents": synced}),
+        &[
+            (reopened, finish_action("focus")),
+            (reopened, break_after("focus", "short_break")),
+        ],
+    );
+    let mut events = events_of(&engine);
+    events.extend(synced.as_object().unwrap().values().cloned());
+    let state = views(&events, reopened + 1_000);
+    assert_eq!(history(&state, "focus")["endedAt"], iso(resumed));
+    assert_eq!(state["canonicalTimer"]["id"], "break");
+}
+
+#[test]
 fn recorded_break_finds_its_focus_in_a_compacted_log() {
     let ended = BASE_MS + PLAN_MS;
     let reopened = ended + 120_000;
@@ -316,7 +342,7 @@ fn recorded_break_finds_its_focus_in_a_compacted_log() {
         &json!({"deviceId": "dev-a", "nextOriginSeq": 3, "maxAtMs": reopened, "snapshot": snapshot}),
         &[(reopened, break_after("focus", "short_break"))],
     );
-    assert_eq!(break_at(&engine), ended);
+    assert_eq!(break_at(&engine), ended + 1);
 
     let breaks = events_of(&engine);
     let state = reduce(Some(&snapshot), &breaks, reopened);

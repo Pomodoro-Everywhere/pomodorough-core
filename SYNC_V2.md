@@ -75,8 +75,9 @@ A paused session, or one with an inferred elapsed time, ends at the finish.
 A finish or cancel ends only its own session. It never supersedes another timer
 and never makes its session the current one. Starts, pauses and resumes do.
 
-`eventLog.engine.recordAction.v1` dates a break with `afterTimerId` at the end
-of its focus when the focus ran its whole plan before the finish was recorded.
+`eventLog.engine.recordAction.v1` dates a break with `afterTimerId` one
+millisecond after the end of its focus when the focus ran its whole plan before
+the finish was recorded.
 That event can be older than `maxAtMs`, which never goes back. Other actions
 keep the recorded time. Clients must record through this operation to get it.
 
