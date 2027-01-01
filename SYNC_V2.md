@@ -151,8 +151,8 @@ Iroh uses the exact same `Event` and `EventLogSnapshot` types:
 
 ## 6. Core Dispatch Operations
 
-- `eventLog.reduce.v1`: `{ snapshot?, segments?, events, nowMs } -> ReducedState`
-- `eventLog.compact.v1`: `{ snapshot?, segments?, events, compactedUpToSeq, nowMs, sealHistoryBeforeMs? } -> { snapshot, uncompactedEventIds?, emittedSegments? }` advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events. Keep every returned uncompacted event. Accepted dependent starts and their controls stay in `dependentEvents` inside the checkpoint. Reduction replays them against the parent so a late pause can invalidate an automatic break.
+- `eventLog.reduce.v1`: `{ snapshot?, segments?, events, nowMs } -> ReducedState` (with `historyRequiredSegmentIds?`, see section 7)
+- `eventLog.compact.v1`: `{ snapshot?, segments?, events, compactedUpToSeq, nowMs, sealHistoryBeforeMs? } -> { snapshot, uncompactedEventIds?, emittedSegments?, historyRequiredSegmentIds? }` advances each device's compacted `vectorClock` only across a contiguous prefix of known, dependency-resolved events. Keep every returned uncompacted event. Accepted dependent starts and their controls stay in `dependentEvents` inside the checkpoint. Reduction replays them against the parent so a late pause can invalidate an automatic break.
 - New checkpoints use an 8 MiB minus 1 KiB output budget so two fit one 16 MiB peer merge request. Upgrade larger version-1 checkpoints by compacting with an empty event array first. Inputs already above the new budget keep the 12 MiB output allowance. If the pair exceeds the 16 MiB request limit or the join exceeds its output budget, keep both inputs and recover from the authoritative log before discarding either.
 - Allocate a fresh `timerId` for every start. Controls address that ID alone. For imported histories that reused an ID, event order assigns each control to the preceding start. An offline finish cannot identify an older start across ID reuse.
   Compaction and merge read checkpoint versions 1 and 2 and write version 2.
@@ -184,8 +184,11 @@ Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed sessions tha
 **Late events**
 
 - An event can reach sealed history when it starts a timer before the cutoff, or when it names a sealed timer. Without `segments`, `eventLog.reduce.v1` reports it with the reason `requires archived history`, lists it in `historyRequiredEventIds` and omits the fingerprint. `eventLog.compact.v1` leaves it uncompacted. Neither operation advances its device clock. A sealed checkpoint also keeps `compactedUpToSeq` below the `seq` of every event that it leaves uncompacted. The first sealing can therefore lower it.
-- To resolve it, call again with `segments` set to exactly the segments that `historySegments` references. Core restores the sealed sessions, applies the event as in an unsealed log and seals the result again. Unchanged segments keep their IDs. Only new segments are in `emittedSegments`. After a successful write, segments that the new snapshot does not reference can be deleted.
-- A missing, extra, duplicate or changed segment is an error, as is a timer that is both sealed and retained.
+- Both operations then return `historyRequiredSegmentIds`. To resolve the event, call again with `segments` set to exactly those segments, and repeat until the field is absent. Each answer names every segment to supply, including the ones already supplied, and is larger than the last, so the loop ends. Core restores these sessions, applies the event as in an unsealed log and, when it compacts, seals the result again. Unchanged segments keep their IDs. Only new segments are in `emittedSegments`. After a successful write, segments that the new snapshot does not reference can be deleted.
+- The required segments are always the newest ones: an event for last month needs last month, not every year. Restoring them gives the checkpoint that an earlier cutoff would have made. Supplying more segments, or all of them, is also correct. Supplied segments that need others are ignored, and `historyRequiredSegmentIds` names them all. An extra, duplicate or changed segment is an error.
+- After a partial restore, `historySegments` in the reduced state lists only the segments that are still sealed. Project those with `eventLog.projectSegments.v1`, in as many calls as their size needs, and add the rows of `history`.
+- If the required segments do not fit in one request, keep the last valid result. The event stays uncompacted.
+- A timer that is both sealed and retained is an error.
 - A timer hash can match an unrelated timer. The event then waits for segments that it did not need. The result is still correct.
 - An event that an unsealed log cannot compact, such as a retarget of a finished timer, stays uncompacted here too. The timer it names returns to the snapshot.
 
@@ -202,6 +205,6 @@ Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed sessions tha
 
 **Limits**
 
-- All referenced segments must fit in one 16 MiB request. Restoring only the months that an event needs is not supported yet.
+- The segments that an event needs must fit in one 16 MiB request. An event for the oldest month needs all of them. `eventLog.mergeSnapshots.v1` always needs every segment that either side references.
 - `eventLog.engine.*` operations do not accept `segments`. A caller must store segments and handle `historyRequiredEventIds` before it enables sealing. No caller passes `sealHistoryBeforeMs` yet.
 - Each compaction that seals new sessions adds a segment. Small segments of one month are not combined.

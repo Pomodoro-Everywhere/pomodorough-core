@@ -665,6 +665,9 @@ pub(crate) struct ReduceOutput {
     /// Events held back until the caller reduces again with the sealed segments.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) history_required_event_ids: Vec<String>,
+    /// Exactly the segments to supply, including the ones supplied this time.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) history_required_segment_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -677,7 +680,7 @@ pub(crate) struct ReduceInput {
     #[serde(default)]
     pub(crate) events: Vec<Event>,
     pub(crate) now_ms: i64,
-    /// Every segment the snapshot references. Needed only when a late event reaches sealed history.
+    /// The segments that `historyRequiredSegmentIds` of the last call named, or all of them.
     #[serde(default)]
     pub(crate) segments: Option<Vec<HistorySegment>>,
 }
@@ -693,7 +696,7 @@ pub(crate) struct CompactInput {
     pub(crate) now_ms: i64,
     #[serde(default)]
     pub(crate) seal_history_before_ms: Option<i64>,
-    /// Every segment the snapshot references. Needed only when a late event reaches sealed history.
+    /// The segments that `historyRequiredSegmentIds` of the last call named, or all of them.
     #[serde(default)]
     pub(crate) segments: Option<Vec<HistorySegment>>,
 }
@@ -706,6 +709,9 @@ pub(crate) struct CompactOutput {
     pub(crate) uncompacted_event_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) emitted_segments: Vec<EmittedHistorySegment>,
+    /// Exactly the segments to supply, including the ones supplied this time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) history_required_segment_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

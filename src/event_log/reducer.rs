@@ -106,7 +106,7 @@ fn restore_child_evidence(
     }
 }
 
-fn already_compacted(state: &EventLogSnapshot, event: &Event) -> bool {
+pub(super) fn already_compacted(state: &EventLogSnapshot, event: &Event) -> bool {
     state
         .vector_clock
         .get(&event.device_id)

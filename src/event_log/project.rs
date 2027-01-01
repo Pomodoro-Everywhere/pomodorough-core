@@ -59,6 +59,7 @@ pub(crate) fn project_reduced(reduced: ReducedLog) -> Result<ReduceOutput, CoreE
         max_at_ms: reduced.max_at_ms,
         outcomes: reduced.outcomes,
         history_required_event_ids,
+        history_required_segment_ids: Vec::new(),
     })
 }
 

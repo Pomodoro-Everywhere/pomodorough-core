@@ -65,7 +65,7 @@ fn seal_cutoff_ms(request: &SealRequest, held: &[Event]) -> i64 {
         .max(request.floor_ms)
 }
 
-fn is_start(action: &EventAction) -> bool {
+pub(super) fn is_start(action: &EventAction) -> bool {
     matches!(
         action,
         EventAction::TimerStart { .. } | EventAction::TaskStartFocus { .. }
@@ -365,7 +365,7 @@ fn earliest_retained_start_ms(
     }
 }
 
-fn session_earliest_start_ms(session: &SnapshotSession) -> i64 {
+pub(super) fn session_earliest_start_ms(session: &SnapshotSession) -> i64 {
     let mut earliest = session.started_at_ms;
     if let Some(first) = session.prior_starts.first() {
         earliest = earliest.min(first.at_ms);

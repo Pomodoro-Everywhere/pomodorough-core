@@ -48,6 +48,8 @@ struct Peer {
     snapshot: Value,
     segments: BTreeMap<String, Value>,
     pending: Vec<Value>,
+    /// How often a compaction restored some sealed segments but not all.
+    partial_restores: usize,
 }
 
 impl Peer {
@@ -85,6 +87,28 @@ impl Peer {
         })
     }
 
+    fn segment_bodies(&self, ids: &Value) -> Vec<Value> {
+        let ids = ids.as_array().into_iter().flatten();
+        ids.map(|id| self.segments[id.as_str().unwrap()].clone())
+            .collect()
+    }
+
+    /// Calls Core like a client: it supplies only the segments that Core names, until none is new.
+    fn call_with_required(&self, op: &str, mut input: Value) -> (Value, Value) {
+        let mut supplied = json!([]);
+        loop {
+            let output = call(op, &input).expect(op);
+            let required = &output["historyRequiredSegmentIds"];
+            if required.is_null() {
+                return (output, supplied);
+            }
+            let (before, now) = (supplied.as_array().unwrap(), required.as_array().unwrap());
+            assert!(now.len() > before.len() && before.iter().all(|id| now.contains(id)));
+            supplied = required.clone();
+            input["segments"] = json!(self.segment_bodies(&supplied));
+        }
+    }
+
     fn required_event_ids(&self, now_ms: i64) -> Vec<Value> {
         let reduced = call("eventLog.reduce.v1", &self.reduce_input(now_ms)).expect("reduce");
         let required = reduced["historyRequiredEventIds"].as_array().cloned();
@@ -102,11 +126,11 @@ impl Peer {
 
     /// Compacts like a caller: segments are supplied only when Core asked for them.
     fn compact(&mut self, now_ms: i64, cutoff_ms: Option<i64>) {
-        let mut input = self.compact_input(now_ms, cutoff_ms);
-        if !self.required_event_ids(now_ms).is_empty() {
-            input["segments"] = json!(self.referenced_segments());
-        }
-        let output = call("eventLog.compact.v1", &input).expect("compact");
+        let input = self.compact_input(now_ms, cutoff_ms);
+        let (output, supplied) = self.call_with_required("eventLog.compact.v1", input);
+        let supplied = supplied.as_array().unwrap().len();
+        let referenced = self.referenced_segments().len();
+        self.partial_restores += usize::from(0 < supplied && supplied < referenced);
         self.adopt(&output);
     }
 
@@ -129,22 +153,24 @@ impl Peer {
 
     /// Everything a user can see: the timer, and recent plus archived history.
     fn view(&self, now_ms: i64) -> Value {
-        let mut input = self.reduce_input(now_ms);
-        if !self.required_event_ids(now_ms).is_empty() {
-            input["segments"] = json!(self.referenced_segments());
-        }
-        let reduced = call("eventLog.reduce.v1", &input).expect("reduce");
+        let input = self.reduce_input(now_ms);
+        let (reduced, _) = self.call_with_required("eventLog.reduce.v1", input);
         assert!(reduced["historyRequiredEventIds"].is_null());
-        let mut rows = reduced["history"].as_array().unwrap().clone();
-        if input["segments"].is_null() {
-            rows.extend(self.archived_rows());
-        }
+        let sealed = reduced["historySegments"].as_array().into_iter().flatten();
+        // One call per segment, as a caller does when all of them are too large for one request.
+        let sealed = sealed.map(|item| self.segment_bodies(&json!([item["segmentId"]])));
+        let mut rows: Vec<Value> = sealed.flat_map(|segment| self.rows_of(segment)).collect();
+        rows.extend(reduced["history"].as_array().unwrap().clone());
         view_of(&reduced["canonicalTimer"], rows)
     }
 
     fn archived_rows(&self) -> Vec<Value> {
+        self.rows_of(self.referenced_segments())
+    }
+
+    fn rows_of(&self, segments: Vec<Value>) -> Vec<Value> {
         let input = json!({
-            "segments": self.referenced_segments(), "snapshot": self.snapshot,
+            "segments": segments, "snapshot": self.snapshot,
             "events": self.pending
         });
         let projected = call("eventLog.projectSegments.v1", &input).expect("project");
@@ -639,8 +665,8 @@ fn random_events(random: &mut Random) -> Vec<Value> {
     for index in 0..30 {
         let device = random.below(3);
         sequences[device] += 1;
-        let day = i64::try_from(random.below(6)).unwrap() * 20;
-        let mut at_ms = JAN_10_2025_MS + day * DAY_MS / 2 + random.minutes(240);
+        let day = i64::try_from(random.below(12)).unwrap() * 10;
+        let mut at_ms = JAN_10_2025_MS + day * DAY_MS + random.minutes(240);
         let action = if timers.is_empty() || random.one_in(2) {
             let timer = format!("timer-{index:02}");
             let action = match timers.is_empty() || !random.one_in(5) {
@@ -775,11 +801,12 @@ fn assert_same_result(seed: u64, sealed: &Peer, unsealed: &Peer) {
 
 #[test]
 fn random_delivery_gives_the_same_result_with_and_without_sealing() {
-    let (mut held, mut segments) = (0, 0);
+    let (mut held, mut segments, mut partial) = (0, 0, 0);
     for seed in 0..SEEDS {
         let (sealed, unsealed, held_rounds) = deliver_randomly(seed, random_events);
         held += held_rounds;
         segments += sealed.segments.len();
+        partial += sealed.partial_restores;
         for (left, right) in [(&sealed, &unsealed), (&unsealed, &sealed)] {
             let merged = merge(left, right, true).expect("merge");
             assert_same_result(seed, &merged, &unsealed);
@@ -792,6 +819,10 @@ fn random_delivery_gives_the_same_result_with_and_without_sealing() {
     assert!(
         segments > SEEDS as usize,
         "too few segments were sealed: {segments}"
+    );
+    assert!(
+        partial > SEEDS as usize / 5,
+        "too few partial restores: {partial}"
     );
 }
 
@@ -848,4 +879,262 @@ fn random_concurrent_sealed_peers_join_with_segments() {
             assert_eq!(merged.view(RANDOM_NOW_MS), expected, "seed {seed}");
         }
     }
+}
+
+const MONTH_ENDS_MS: [i64; 5] = [
+    1_738_368_000_000, // 2025-02-01
+    1_740_787_200_000, // 2025-03-01
+    1_743_465_600_000, // 2025-04-01
+    1_746_057_600_000, // 2025-05-01
+    1_748_736_000_000, // 2025-06-01
+];
+const LATE_SEEDS: u64 = 100;
+
+struct Devices {
+    random: Random,
+    sequences: [i64; 3],
+}
+
+impl Devices {
+    fn record(&mut self, at_ms: i64, action: Value) -> Value {
+        let device = self.random.below(3);
+        self.sequences[device] += 1;
+        event(
+            ['a', 'b', 'c'][device],
+            self.sequences[device],
+            at_ms,
+            action,
+        )
+    }
+
+    /// Sessions around every month end. Finishes come up to six hours late, so that other timers
+    /// start between the end of a session and its finish.
+    fn record_months(&mut self) -> Vec<Value> {
+        let mut events = Vec::new();
+        for (month, month_end_ms) in MONTH_ENDS_MS.iter().enumerate() {
+            for index in 0..4 {
+                let timer = format!("timer-{month}-{index}");
+                let start_ms = month_end_ms + self.random.minutes(480) - 240 * MINUTE_MS;
+                events.push(self.record(start_ms, start(&timer)));
+                if !self.random.one_in(4) {
+                    let control_ms = start_ms + self.random.minutes(360);
+                    let action = random_control(&mut self.random, &timer);
+                    events.push(self.record(control_ms, action));
+                }
+                if self.random.one_in(4) {
+                    let after = start_after(&format!("break-{month}-{index}"), &timer);
+                    let after_ms = start_ms + self.random.minutes(400);
+                    events.push(self.record(after_ms, after));
+                }
+            }
+        }
+        events
+    }
+
+    /// An event of a device that was offline, mostly for one of the last two months.
+    fn record_late(&mut self, index: usize) -> Value {
+        let month = match self.random.one_in(5) {
+            true => self.random.below(MONTH_ENDS_MS.len()),
+            false => MONTH_ENDS_MS.len() - 1 - self.random.below(2),
+        };
+        let timer = format!("timer-{month}-{}", self.random.below(4));
+        let at_ms = MONTH_ENDS_MS[month] + self.random.minutes(960) - 300 * MINUTE_MS;
+        let action = match self.random.below(4) {
+            0 => start(&format!("late-{index}")),
+            1 => start_after(&format!("late-{index}"), &timer),
+            2 => start(&timer),
+            _ => random_control(&mut self.random, &timer),
+        };
+        self.record(at_ms, action)
+    }
+}
+
+/// One finished focus per month, sealed, as `[id of the oldest segment, .., id of the newest]`.
+fn sealed_months() -> (Peer, Vec<Value>, Vec<String>) {
+    let mut events = Vec::new();
+    for (month, month_end_ms) in (1..).zip(MONTH_ENDS_MS) {
+        let timer = format!("timer-{month}");
+        let at_ms = month_end_ms + DAY_MS;
+        events.push(event('a', month * 2 - 1, at_ms, start(&timer)));
+        events.push(event(
+            'a',
+            month * 2,
+            at_ms + FOCUS_MS,
+            control("finish", &timer),
+        ));
+    }
+    let now_ms = MONTH_ENDS_MS[4] + 40 * DAY_MS;
+    // The current timer never leaves the snapshot.
+    events.push(event('a', 11, now_ms - DAY_MS, start("timer-current")));
+    let mut peer = Peer::default();
+    peer.receive(events.clone());
+    peer.compact(now_ms, Some(now_ms));
+    let ids: Vec<String> = peer.snapshot["historySegments"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(ids.len(), 5);
+    (peer, events, ids)
+}
+
+#[test]
+fn a_late_event_needs_only_the_segments_from_its_month_on() {
+    let now_ms = MONTH_ENDS_MS[4] + 40 * DAY_MS;
+    for month in 0..5 {
+        let (mut peer, mut events, ids) = sealed_months();
+        let at_ms = MONTH_ENDS_MS[month] + DAY_MS + MINUTE_MS;
+        let late = event('b', 1, at_ms, start("timer-late"));
+        peer.receive(vec![late.clone()]);
+        events.push(late);
+        let reduced = call("eventLog.reduce.v1", &peer.reduce_input(now_ms)).unwrap();
+        assert_eq!(reduced["historyRequiredSegmentIds"], json!(ids[month..]));
+        let compacted = call("eventLog.compact.v1", &peer.compact_input(now_ms, None)).unwrap();
+        assert_eq!(compacted["historyRequiredSegmentIds"], json!(ids[month..]));
+
+        assert_eq!(peer.view(now_ms), raw_view(&events, now_ms));
+        peer.compact(now_ms, None);
+        assert_eq!(peer.view(now_ms), raw_view(&events, now_ms));
+        let refs = peer.snapshot["historySegments"].as_object().unwrap();
+        let kept = ids.iter().filter(|id| refs.contains_key(*id)).count();
+        assert_eq!((refs.len(), kept), (5, 4), "only one month changed");
+    }
+}
+
+/// A late control names its timer's month and every later one at once.
+#[test]
+fn a_late_control_needs_the_segments_from_its_timer_on() {
+    let now_ms = MONTH_ENDS_MS[4] + 40 * DAY_MS;
+    let (mut peer, mut events, ids) = sealed_months();
+    let late = event(
+        'b',
+        1,
+        MONTH_ENDS_MS[1] + DAY_MS + MINUTE_MS,
+        observed("cancel", "timer-2", 0),
+    );
+    peer.receive(vec![late.clone()]);
+    events.push(late);
+    let reduced = call("eventLog.reduce.v1", &peer.reduce_input(now_ms)).unwrap();
+    assert_eq!(reduced["historyRequiredSegmentIds"], json!(ids[1..]));
+    assert_eq!(peer.view(now_ms), raw_view(&events, now_ms));
+}
+
+#[test]
+fn an_event_that_is_already_compacted_needs_no_segments() {
+    let now_ms = MONTH_ENDS_MS[4] + 40 * DAY_MS;
+    let (mut peer, events, _) = sealed_months();
+    peer.pending = events;
+    let reduced = call("eventLog.reduce.v1", &peer.reduce_input(now_ms)).unwrap();
+    let compacted = call("eventLog.compact.v1", &peer.compact_input(now_ms, None)).unwrap();
+    for output in [reduced, compacted] {
+        assert_eq!(output.get("historyRequiredSegmentIds"), None);
+    }
+}
+
+/// An old month cannot come back while a newer one stays sealed.
+#[test]
+fn segments_that_need_others_are_ignored_and_all_are_named() {
+    let now_ms = MONTH_ENDS_MS[4] + 40 * DAY_MS;
+    let (mut peer, _, ids) = sealed_months();
+    let late = event('b', 1, MONTH_ENDS_MS[4] + 2 * DAY_MS, start("timer-late"));
+    peer.receive(vec![late]);
+    for op in ["eventLog.reduce.v1", "eventLog.compact.v1"] {
+        let mut input = match op {
+            "eventLog.reduce.v1" => peer.reduce_input(now_ms),
+            _ => peer.compact_input(now_ms, None),
+        };
+        let without = call(op, &input).unwrap();
+        assert_eq!(without["historyRequiredSegmentIds"], json!(ids[4..]));
+        input["segments"] = json!(peer.segment_bodies(&json!([ids[1]])));
+        let mut with_old = call(op, &input).unwrap();
+        assert_eq!(with_old["historyRequiredSegmentIds"], json!(ids[1..]));
+        with_old["historyRequiredSegmentIds"] = without["historyRequiredSegmentIds"].clone();
+        assert_eq!(with_old, without, "{op}");
+    }
+}
+
+/// A session that crosses the end of a month needs the month in which it started.
+#[test]
+fn a_restored_session_brings_back_the_segments_it_overlaps() {
+    let february_ms = MONTH_ENDS_MS[0];
+    let now_ms = february_ms + 40 * DAY_MS;
+    let before = february_ms - 20 * MINUTE_MS;
+    let events = vec![
+        event('a', 1, before, start("timer-old")),
+        event('b', 1, before + MINUTE_MS, start("timer-long")),
+        event(
+            'b',
+            2,
+            before + 26 * MINUTE_MS,
+            control("finish", "timer-long"),
+        ),
+        event('a', 2, now_ms - DAY_MS, start("timer-current")),
+    ];
+    let mut peer = Peer::default();
+    peer.receive(events.clone());
+    peer.compact(now_ms, Some(now_ms));
+    let late = event(
+        'c',
+        1,
+        before + 30 * MINUTE_MS,
+        observed("cancel", "timer-long", 0),
+    );
+    peer.receive(vec![late.clone()]);
+    let reduced = call("eventLog.reduce.v1", &peer.reduce_input(now_ms)).unwrap();
+    let named = reduced["historyRequiredSegmentIds"].as_array().unwrap();
+    assert_eq!(named.len(), 1, "the timer is only in the newest segment");
+    let (_, supplied) = peer.call_with_required("eventLog.reduce.v1", peer.reduce_input(now_ms));
+    assert_eq!(supplied.as_array().unwrap().len(), 2);
+    let all = [events, vec![late]].concat();
+    assert_eq!(peer.view(now_ms), raw_view(&all, now_ms));
+}
+
+/// An event for a recent month restores only the newest segments, and nobody can tell.
+#[test]
+fn random_late_events_restore_only_the_newest_segments() {
+    let now_ms = MONTH_ENDS_MS[4] + 40 * DAY_MS;
+    let mut partial = 0;
+    for seed in 0..LATE_SEEDS {
+        let mut devices = Devices {
+            random: Random(seed ^ 0x5A5A),
+            sequences: [0; 3],
+        };
+        let mut events = devices.record_months();
+        let (mut sealed, mut unsealed) = (Peer::default(), Peer::default());
+        sealed.receive(events.clone());
+        unsealed.receive(events.clone());
+        sealed.compact(now_ms, Some(now_ms));
+        unsealed.compact(now_ms, None);
+        for index in 0..1 + devices.random.below(4) {
+            let late = devices.record_late(index);
+            events.push(late.clone());
+            sealed.receive(vec![late.clone()]);
+            unsealed.receive(vec![late]);
+            assert_eq!(
+                sealed.view(now_ms),
+                raw_view(&events, now_ms),
+                "seed {seed}"
+            );
+            if devices.random.one_in(2) {
+                sealed.compact(now_ms, Some(now_ms));
+                unsealed.compact(now_ms, None);
+            }
+            assert_eq!(
+                sealed.view(now_ms),
+                raw_view(&events, now_ms),
+                "seed {seed}"
+            );
+            assert_eq!(
+                sealed.restored_fingerprint(now_ms),
+                unsealed.restored_fingerprint(now_ms),
+                "seed {seed}"
+            );
+        }
+        partial += sealed.partial_restores;
+    }
+    assert!(
+        partial > LATE_SEEDS as usize / 5,
+        "too few partial restores: {partial}"
+    );
 }
