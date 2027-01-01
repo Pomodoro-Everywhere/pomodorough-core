@@ -94,11 +94,41 @@ pub(super) fn hydrate_supplied(
         claim_archived_timers(&mut present, &segment.evidence)?;
         restore_evidence(&mut snapshot, &segment.evidence)?;
     }
+    move_cutoff_back(&mut snapshot);
+    validate::validate_snapshot(&snapshot)?;
+    Ok(snapshot)
+}
+
+fn move_cutoff_back(snapshot: &mut EventLogSnapshot) {
     let sealed_until_ms = snapshot.history_segments.values();
     let sealed_until_ms = sealed_until_ms.map(|item| item.max_ended_at_ms + 1).max();
     snapshot.history_sealed_before_ms = sealed_until_ms.unwrap_or(0);
-    snapshot.version = snapshot_version_for(&snapshot);
-    validate::validate_snapshot(&snapshot)?;
+    snapshot.version = snapshot_version_for(snapshot);
+}
+
+/// Keeps only the segments in `still_sealed`, with the cutoff that restoring the others gives.
+///
+/// The restored sessions are not put back, so only the tasks and renames of a replay are right.
+pub(super) fn without_restored_segments(
+    mut snapshot: EventLogSnapshot,
+    still_sealed: &[HistorySegmentRef],
+) -> Result<EventLogSnapshot, CoreError> {
+    for seg_ref in still_sealed {
+        if snapshot.history_segments.get(&seg_ref.segment_id) != Some(seg_ref) {
+            return Err(invalid("historySegments do not match the snapshot"));
+        }
+    }
+    let sealed: BTreeSet<&str> = still_sealed.iter().map(|r| r.segment_id.as_str()).collect();
+    if sealed.len() == snapshot.history_segments.len() {
+        return Ok(snapshot);
+    }
+    snapshot
+        .history_segments
+        .retain(|id, _| sealed.contains(id.as_str()));
+    snapshot
+        .archived_timer_keys
+        .retain(|id, _| sealed.contains(id.as_str()));
+    move_cutoff_back(&mut snapshot);
     Ok(snapshot)
 }
 

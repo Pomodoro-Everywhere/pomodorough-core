@@ -177,7 +177,7 @@ pub(crate) fn compact_prefix_checked(
     compacted_up_to_seq: i64,
 ) -> Result<CompactOutput, CoreError> {
     let budget = checkpoint_budget(base)?;
-    compact_within_budget(base, raw_events, compacted_up_to_seq, None, budget)
+    compact_within_budget(base, raw_events, compacted_up_to_seq, None, &[], budget)
 }
 
 /// Compacts a snapshot after restoring sealed sessions from `pool`, then seals them again.
@@ -202,10 +202,14 @@ fn compact_with_segments(
                 floor_ms,
                 restored: pool.filter(|_| restored),
             });
-    let seal = request.as_ref();
-    let mut output = compact_within_budget(&base, raw_events, compacted_up_to_seq, seal, budget)?;
-    output.history_required_segment_ids = required_segment_ids;
-    Ok(output)
+    compact_within_budget(
+        &base,
+        raw_events,
+        compacted_up_to_seq,
+        request.as_ref(),
+        &required_segment_ids,
+        budget,
+    )
 }
 
 fn compact_within_budget(
@@ -213,6 +217,7 @@ fn compact_within_budget(
     raw_events: Vec<Event>,
     compacted_up_to_seq: i64,
     seal: Option<&SealRequest>,
+    required_segment_ids: &[String],
     budget: usize,
 ) -> Result<CompactOutput, CoreError> {
     let events = compaction_candidates(base, raw_events)?;
@@ -220,6 +225,7 @@ fn compact_within_budget(
     loop {
         let mut output = compact_prefix(base, events.clone(), limit, compacted_up_to_seq, seal)?;
         output.uncompacted_event_ids.sort();
+        output.history_required_segment_ids = required_segment_ids.to_vec();
         if compact_output_fits(&output, budget)? {
             return Ok(output);
         }

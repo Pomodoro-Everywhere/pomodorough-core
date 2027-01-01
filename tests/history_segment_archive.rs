@@ -159,19 +159,21 @@ impl Peer {
         let sealed = reduced["historySegments"].as_array().into_iter().flatten();
         // One call per segment, as a caller does when all of them are too large for one request.
         let sealed = sealed.map(|item| self.segment_bodies(&json!([item["segmentId"]])));
-        let mut rows: Vec<Value> = sealed.flat_map(|segment| self.rows_of(segment)).collect();
+        let rows_of = |segment| self.rows_of(segment, &reduced["historySegments"]);
+        let mut rows: Vec<Value> = sealed.flat_map(rows_of).collect();
         rows.extend(reduced["history"].as_array().unwrap().clone());
         view_of(&reduced["canonicalTimer"], rows)
     }
 
     fn archived_rows(&self) -> Vec<Value> {
-        self.rows_of(self.referenced_segments())
+        self.rows_of(self.referenced_segments(), &Value::Null)
     }
 
-    fn rows_of(&self, segments: Vec<Value>) -> Vec<Value> {
+    /// Rows of `segments`, when a reduction left the segments in `still_sealed` sealed.
+    fn rows_of(&self, segments: Vec<Value>, still_sealed: &Value) -> Vec<Value> {
         let input = json!({
             "segments": segments, "snapshot": self.snapshot,
-            "events": self.pending
+            "events": self.pending, "historySegments": still_sealed
         });
         let projected = call("eventLog.projectSegments.v1", &input).expect("project");
         projected["history"].as_array().unwrap().clone()
@@ -717,9 +719,16 @@ fn random_task_events(random: &mut Random) -> Vec<Value> {
         let timers = [format!("parent-{index}"), format!("child-{index}")];
         for (timer, start_ms) in timers.iter().zip([at_ms, at_ms + 30 * MINUTE_MS]) {
             let mut action = start(timer);
-            action["taskId"] = tasks[random.below(3)].clone();
+            let task = random.below(3);
+            action["taskId"] = tasks[task].clone();
             if timer != &timers[0] && random.one_in(2) {
                 action["afterTimerId"] = json!(timers[0]);
+            } else if random.one_in(2) {
+                // This focus also brings the task back if it was renamed.
+                action = json!({
+                    "type": "task.startFocus", "timerId": timer, "taskId": tasks[task],
+                    "title": TITLES[task], "plannedDurationMs": FOCUS_MS
+                });
             }
             events.push((start_ms, action));
             events.push((start_ms + 20 * MINUTE_MS, control("finish", timer)));
@@ -951,6 +960,10 @@ impl Devices {
 
 /// One finished focus per month, sealed, as `[id of the oldest segment, .., id of the newest]`.
 fn sealed_months() -> (Peer, Vec<Value>, Vec<String>) {
+    sealed_months_after(|_| {})
+}
+
+fn sealed_months_after(change: impl Fn(&mut Vec<Value>)) -> (Peer, Vec<Value>, Vec<String>) {
     let mut events = Vec::new();
     for (month, month_end_ms) in (1..).zip(MONTH_ENDS_MS) {
         let timer = format!("timer-{month}");
@@ -966,6 +979,7 @@ fn sealed_months() -> (Peer, Vec<Value>, Vec<String>) {
     let now_ms = MONTH_ENDS_MS[4] + 40 * DAY_MS;
     // The current timer never leaves the snapshot.
     events.push(event('a', 11, now_ms - DAY_MS, start("timer-current")));
+    change(&mut events);
     let mut peer = Peer::default();
     peer.receive(events.clone());
     peer.compact(now_ms, Some(now_ms));
@@ -1018,6 +1032,60 @@ fn a_late_control_needs_the_segments_from_its_timer_on() {
     let reduced = call("eventLog.reduce.v1", &peer.reduce_input(now_ms)).unwrap();
     assert_eq!(reduced["historyRequiredSegmentIds"], json!(ids[1..]));
     assert_eq!(peer.view(now_ms), raw_view(&events, now_ms));
+}
+
+/// The late focus brings Alpha back. The older month stays sealed, but its row must follow.
+#[test]
+fn a_late_focus_that_brings_back_a_task_also_changes_rows_that_stay_sealed() {
+    let now_ms = MONTH_ENDS_MS[4] + 40 * DAY_MS;
+    let (_, [alpha, beta]) = reused_name_events();
+    let rename = json!({
+        "type": "task.rename", "taskId": alpha, "newTaskId": beta, "title": "Beta"
+    });
+    let (mut peer, mut events, ids) = sealed_months_after(|events| {
+        // An offline device still used the old name after the rename.
+        events[2]["action"]["taskId"] = alpha.clone();
+        events.push(event('c', 1, MONTH_ENDS_MS[0], rename.clone()));
+    });
+    let sealed = |peer: &Peer| peer.segment_bodies(&json!([ids[1]]));
+    let row = &peer.rows_of(sealed(&peer), &Value::Null)[0];
+    assert_eq!(
+        (&row["timerId"], &row["taskId"]),
+        (&json!("timer-2"), &beta)
+    );
+
+    let focus = json!({
+        "type": "task.startFocus", "timerId": "timer-late", "taskId": alpha, "title": "Alpha",
+        "plannedDurationMs": FOCUS_MS
+    });
+    let late = event('b', 1, MONTH_ENDS_MS[4] + 2 * DAY_MS, focus);
+    peer.receive(vec![late.clone()]);
+    events.push(late);
+    let held = call("eventLog.reduce.v1", &peer.reduce_input(now_ms)).unwrap();
+    let rows = peer.rows_of(sealed(&peer), &held["historySegments"]);
+    assert_eq!(
+        rows[0]["taskId"], beta,
+        "the focus waits, so nothing changed"
+    );
+
+    let (reduced, _) = peer.call_with_required("eventLog.reduce.v1", peer.reduce_input(now_ms));
+    let rows = peer.rows_of(sealed(&peer), &reduced["historySegments"]);
+    assert_eq!(rows[0]["taskId"], alpha);
+    assert_eq!(peer.view(now_ms), raw_view(&events, now_ms));
+    peer.compact(now_ms, None);
+    assert_eq!(peer.view(now_ms), raw_view(&events, now_ms));
+}
+
+#[test]
+fn rows_are_refused_for_segments_that_the_snapshot_does_not_reference() {
+    let (peer, _, ids) = sealed_months();
+    let mut changed = peer.snapshot["historySegments"][&ids[0]].clone();
+    changed["sessionCount"] = json!(2);
+    let input = json!({
+        "segments": [], "snapshot": peer.snapshot, "events": [], "historySegments": [changed]
+    });
+    let refused = call("eventLog.projectSegments.v1", &input).unwrap_err();
+    assert!(refused.contains("historySegments do not match the snapshot"));
 }
 
 #[test]
