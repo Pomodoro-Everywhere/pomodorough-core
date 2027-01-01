@@ -283,8 +283,10 @@ pub(super) fn bounds(
     input: &Input,
     edge: &Value,
     source: &Value,
+    finish: &Value,
 ) -> Result<Option<Value>, CoreError> {
-    let at = completion_time(source)?;
+    let completed_at = completion_time(source)?;
+    let finished_at = time(finish)?;
     let explicit = edge.get("sourceDayStart").zip(edge.get("sourceDayEnd"));
     if edge.get("sourceDayStart").is_some() != edge.get("sourceDayEnd").is_some() {
         return Err(invalid("incomplete legacy source day"));
@@ -293,20 +295,26 @@ pub(super) fn bounds(
         let first = crate::timer::parse_time(start.as_str().unwrap())?;
         let last = crate::timer::parse_time(end.as_str().unwrap())?;
         if !(1..=26 * 60 * 60 * 1000).contains(&(last - first).num_milliseconds())
-            || at < first
-            || at >= last
+            || !crate::completion_plan::source_day_contains(
+                (first, last),
+                completed_at,
+                finished_at,
+            )
         {
             return Err(invalid("legacy source day excludes exact completion"));
         }
         return Ok(Some(json!({"sourceDayStart": start, "sourceDayEnd": end})));
     }
-    for interval in &input.calendar_intervals {
-        if at >= crate::timer::parse_time(&interval.start)?
-            && at < crate::timer::parse_time(&interval.end)?
-        {
-            return Ok(Some(
-                json!({"sourceDayStart": interval.start, "sourceDayEnd": interval.end}),
-            ));
+    // The day of the completion wins over the day of a later Finish.
+    for at in [completed_at, finished_at.max(completed_at)] {
+        for interval in &input.calendar_intervals {
+            if at >= crate::timer::parse_time(&interval.start)?
+                && at < crate::timer::parse_time(&interval.end)?
+            {
+                return Ok(Some(
+                    json!({"sourceDayStart": interval.start, "sourceDayEnd": interval.end}),
+                ));
+            }
         }
     }
     Ok(None)

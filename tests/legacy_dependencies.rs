@@ -266,7 +266,7 @@ fn raw_physical_observation_selects_platform_interval_without_rewriting_wire_tim
         .as_array_mut()
         .unwrap()
     {
-        command["physicalOccurredAt"] = json!("2026-08-30T14:00:00Z");
+        command["physicalOccurredAt"] = json!("2026-08-30T12:10:00Z");
     }
     input["calendarIntervals"] =
         json!([{"start": "2026-08-30T00:00:00Z", "end": "2026-08-31T00:00:00Z"}]);
@@ -274,13 +274,28 @@ fn raw_physical_observation_selects_platform_interval_without_rewriting_wire_tim
     assert_eq!(output["outcome"], "planned");
     assert_eq!(
         output["classifications"][0]["sourceCompletedAt"],
-        "2026-08-30T14:00:00Z"
+        "2026-08-30T12:10:00Z"
     );
     assert_eq!(
         output["timerDependencies"][0]["sourceDayStart"],
         "2026-08-30T00:00:00Z"
     );
     assert_eq!(output["workspace"]["local"], input["workspace"]["local"]);
+}
+
+#[test]
+fn day_of_a_completion_wins_over_the_day_of_its_later_finish() {
+    let day = |start: &str, end: &str| json!({"start": start, "end": end});
+    let ended = day("2026-08-30T00:00:00Z", "2026-08-31T00:00:00Z");
+    let finished = day("2026-08-31T00:00:00Z", "2026-09-01T00:00:00Z");
+    let source_day = |days: Value| {
+        let mut input = request("complete");
+        input["calendarIntervals"] = days;
+        plan(&input)["timerDependencies"][0]["sourceDayStart"].clone()
+    };
+    assert_eq!(source_day(json!([finished])), finished["start"]);
+    assert_eq!(source_day(json!([ended, finished])), ended["start"]);
+    assert_eq!(source_day(json!([finished, ended])), ended["start"]);
 }
 
 #[test]

@@ -59,8 +59,10 @@ store their command's `observedElapsedMs`, clamped to zero through the planned
 duration, so a Finish while paused records a value that a client supplied.
 Intent provenance follows the public reducer's transitions:
 
-- An explicit Finish has a `finish` intent. Its command ID and time equal the
-  history command ID and terminal time.
+- An explicit Finish has a `finish` intent. Its command ID equals the history
+  command ID and its time equals the terminal time. If the session ran out before
+  the Finish, the terminal time is that earlier deadline, and the Finish can be
+  later. A Finish is never earlier than the terminal time.
 - An explicit Cancel has a `cancel` intent with the same exact command and time.
 - Deadline completion retains its prior `start` or `resume` intent, whose time
   cannot exceed completion time. History has no terminal command ID.
@@ -78,7 +80,7 @@ Intent provenance follows the public reducer's transitions:
 
 If a provenance command remains in the complete retained queue, Core compares only
 fields that the corresponding reducer uses. Finish and Cancel compare kind, timer,
-and occurrence time. Cancel also compares observed elapsed clamped against the
+and occurrence time, where a Finish can follow the deadline as above. Cancel also compares observed elapsed clamped against the
 session's planned duration. Their task, phase, and command duration do not replace
 the session values and cannot conflict with the pair. Pause and Resume likewise
 ignore task, phase, and command duration. Start owns phase and duration, so those

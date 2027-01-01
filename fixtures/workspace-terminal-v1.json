@@ -27,7 +27,8 @@
     {"name": "native intent device metadata remains present", "timerOverrides": {"lastIntent": {"type": "finish", "commandId": "finish-existing", "occurredAt": "2026-07-20T12:00:00Z", "deviceId": "device-origin"}}, "historyOverrides": {}, "expectedTimer": "retained"},
     {"name": "early finish records elapsed", "timerOverrides": {"elapsedAtAnchorMs": 59999}, "historyOverrides": {"elapsedMs": 59999}, "expectedTimer": "retained"},
     {"name": "early finish fills elapsed on a row without it", "timerOverrides": {"elapsedAtAnchorMs": 59999}, "historyOverrides": {}, "expectedTimer": "retained"},
-    {"name": "standalone early finish synthesizes elapsed", "timerOverrides": {"elapsedAtAnchorMs": 59999}, "historyOverrides": {}, "missingHistory": true, "expectedTimer": "retained"}
+    {"name": "standalone early finish synthesizes elapsed", "timerOverrides": {"elapsedAtAnchorMs": 59999}, "historyOverrides": {}, "missingHistory": true, "expectedTimer": "retained"},
+    {"name": "finish sent after the time ran out", "timerOverrides": {"lastIntent": {"type": "finish", "commandId": "finish-existing", "occurredAt": "2026-07-20T12:00:01Z"}}, "historyOverrides": {}, "expectedTimer": "retained"}
   ],
   "conflictError": "invalid shared-core input: conflicting workspace terminal timer/history",
   "rejections": [
@@ -44,7 +45,9 @@
     {"name": "recorded elapsed differs from timer", "historyOverrides": {"elapsedMs": 59999}},
     {"name": "clear intent", "timerOverrides": {"lastIntent": {"type": "clear", "commandId": "finish-existing", "occurredAt": "2026-07-20T12:00:00Z"}}},
     {"name": "unknown intent", "timerOverrides": {"lastIntent": {"type": "forged", "commandId": "finish-existing", "occurredAt": "2026-07-20T12:00:00Z"}}},
-    {"name": "intent time", "timerOverrides": {"lastIntent": {"type": "finish", "commandId": "finish-existing", "occurredAt": "2026-07-20T12:00:01Z"}}},
+    {"name": "intent time", "timerOverrides": {"lastIntent": {"type": "finish", "commandId": "finish-existing", "occurredAt": "2026-07-20T11:59:59Z"}}},
+    {"name": "intent after an early finish", "timerOverrides": {"elapsedAtAnchorMs": 59999, "lastIntent": {"type": "finish", "commandId": "finish-existing", "occurredAt": "2026-07-20T12:00:01Z"}}, "historyOverrides": {"elapsedMs": 59999}},
+    {"name": "cancel intent after the time ran out", "timerOverrides": {"status": "cancelled", "lastIntent": {"type": "cancel", "commandId": "finish-existing", "occurredAt": "2026-07-20T12:00:01Z"}}, "historyOverrides": {"status": "cancelled"}},
     {"name": "missing intent with command", "timerOverrides": {"lastIntent": null}},
     {"name": "C02 unrelated history identity", "historyOverrides": {"timerId": "other-timer"}},
     {"name": "active overlap", "timerOverrides": {"status": "running"}},

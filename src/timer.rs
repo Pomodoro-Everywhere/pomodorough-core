@@ -26,6 +26,16 @@ pub(crate) fn elapsed_limit_ms(planned_duration_ms: i64, open_ended: bool) -> i6
     }
 }
 
+/// Whether a Finish sent at `finished_at` can have ended a session at `ended_at`.
+/// A Finish ends the session when it is sent, unless the time ran out before.
+pub(crate) fn finish_can_end_at(
+    finished_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    ran_out: bool,
+) -> bool {
+    finished_at == ended_at || (ran_out && finished_at > ended_at)
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)] // Serde passes a reference.
 fn is_false(value: &bool) -> bool {
     !value
@@ -253,6 +263,10 @@ pub(crate) struct CanonicalTimer {
 impl CanonicalTimer {
     pub(crate) fn elapsed_limit_ms(&self) -> i64 {
         elapsed_limit_ms(self.planned_duration_ms, self.open_ended)
+    }
+
+    pub(crate) fn ran_out(&self) -> bool {
+        self.elapsed_at_anchor_ms == self.elapsed_limit_ms()
     }
 }
 
@@ -692,7 +706,14 @@ impl ReductionState {
                 .insert(command.id, Outcome::ignored("timer is not active"));
             return;
         };
+        let mut ended_at = command.occurred_at;
         if command.kind == "finish" {
+            // A session that ran out before the Finish ended at its deadline,
+            // not when somebody opened the app and confirmed it.
+            auto_complete(target, &command.occurred_at);
+            if let Some(deadline) = natural_end(target) {
+                ended_at = deadline;
+            }
             // A Finish command's own observedElapsedMs is never used. A
             // running session ends at the elapsed time measured to the command
             // time, which already decides deadline completion. A paused or
@@ -707,7 +728,7 @@ impl ReductionState {
             target.elapsed_at_anchor_ms =
                 clamp(command.observed_elapsed_ms, 0, target.elapsed_limit_ms());
         }
-        transition_session(target, &command, intent, SessionTransition::Terminal);
+        transition_session(target, &command, intent, SessionTransition::Ended(ended_at));
         if !keeps_current {
             self.current_id = Some(target.timer_id.clone());
         }
@@ -877,7 +898,7 @@ fn started_session(command: Command, intent: Intent) -> Session {
 
 enum SessionTransition {
     Active,
-    Terminal,
+    Ended(DateTime<Utc>),
 }
 
 fn transition_session(
@@ -886,11 +907,13 @@ fn transition_session(
     intent: Intent,
     transition: SessionTransition,
 ) {
-    target.anchor_at = command.occurred_at;
-    let terminal = matches!(transition, SessionTransition::Terminal);
-    target.ended_at = terminal.then_some(command.occurred_at);
+    target.ended_at = match transition {
+        SessionTransition::Active => None,
+        SessionTransition::Ended(at) => Some(at),
+    };
+    target.anchor_at = target.ended_at.unwrap_or(command.occurred_at);
     target.last_command_id = command.id.clone();
-    target.terminal_command_id = terminal.then(|| command.id.clone());
+    target.terminal_command_id = target.ended_at.map(|_| command.id.clone());
     target.superseded_by_timer_id = None;
     target.last_intent = Some(intent);
 }
@@ -1059,6 +1082,13 @@ fn auto_complete(session: &mut Session, at: &DateTime<Utc>) {
     session.elapsed_at_anchor_ms = limit;
     session.anchor_at = completed_at;
     session.ended_at = Some(completed_at);
+}
+
+/// The end of a session that ran out by itself and that no command ended.
+fn natural_end(session: &Session) -> Option<DateTime<Utc>> {
+    session
+        .ended_at
+        .filter(|_| session.status == "completed" && session.terminal_command_id.is_none())
 }
 
 fn supersede(session: &mut Session, at: &DateTime<Utc>, replacement_id: &str, command_id: &str) {

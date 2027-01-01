@@ -311,9 +311,14 @@ impl GeneratedBreakContext<'_> {
     fn reconcile(mut self, outcome: &str) -> Result<GeneratedBreakOutcome, CoreError> {
         let (day_start, day_end) = self.generated_range();
         let exact_completion = exact_focus_completion_time(self.response, self.source())?;
-        if exact_completion
-            .is_some_and(|completed_at| completed_at < day_start || completed_at >= day_end)
-        {
+        let finished_at = crate::timer::parse_time(&self.source().occurred_at)?;
+        if exact_completion.is_some_and(|completed_at| {
+            !crate::completion_plan::source_day_contains(
+                (day_start, day_end),
+                completed_at,
+                finished_at,
+            )
+        }) {
             return Err(CoreError::InvalidInput(
                 "generated break source day excludes canonical completion".into(),
             ));

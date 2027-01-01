@@ -67,7 +67,7 @@ function dependencyCheckerCases() {
 
 function additionalEvidenceCases() {
   const physical = request();
-  physical.workspace.local.commands.forEach((row) => { row.physicalOccurredAt = "2026-08-30T14:00:00Z"; });
+  physical.workspace.local.commands.forEach((row) => { row.physicalOccurredAt = "2026-08-30T12:10:00Z"; });
   physical.calendarIntervals = [{ start: "2026-08-30T00:00:00Z", end: "2026-08-31T00:00:00Z" }];
   const causal = request();
   causal.workspace.base.history = [0, 1, 2].map((index) => ({ id: `later-${index}`, timerId: `later-${index}`,
@@ -85,7 +85,7 @@ function additionalEvidenceCases() {
   sibling.workspace.neverSent.commands.push("legacy-break-pause");
   return [
     branch(dependencyOperation, "dependency-physical-source", physical, "legacyDependencies", { same: preserve,
-      equals: { "classifications.0.sourceCompletedAt": "2026-08-30T14:00:00Z", "timerDependencies.0.sourceDayStart": "2026-08-30T00:00:00Z" } }),
+      equals: { "classifications.0.sourceCompletedAt": "2026-08-30T12:10:00Z", "timerDependencies.0.sourceDayStart": "2026-08-30T00:00:00Z" } }),
     branch(dependencyOperation, "dependency-causal-count", causal, "legacyDependencies", { same: preserve,
       equals: { "classifications.0.sourcePhaseAfter": "short_break" } }),
     branch(dependencyOperation, "dependency-canonical-only", canonical, "legacyDependencies", { same: preserve,

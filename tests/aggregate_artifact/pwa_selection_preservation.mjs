@@ -90,6 +90,15 @@ export function assertSelectionPreservation(cases, expected) {
   // is known, and 34 chained inputs change because they carry such a return.
   // 28 structural rejections are added for the new `startedAt` and
   // `openEnded` scalars. No error envelope of a retained case changes.
-  assert.equal(JSON.stringify(preservationMetadata(cases, expected)), JSON.stringify(fixture("pwa-selection-preservation-v8")),
-    "The complete 2179 prior inputs and envelopes must remain preserved.");
+  // v9 supersedes v8 for sessions that ended when their time ran out. The v8
+  // file stays immutable. All 2179 v8 cases keep their identity. 43 success
+  // envelopes change, only in the end of a session finished after its time ran
+  // out and in the times taken from that end. Six inputs change: four chained
+  // ones carry such a return, `dependency-physical-source` moves its changed
+  // physical time before the deadline, and `conflict-intent time` names an
+  // intent before the finish, which is still a conflict. One accepted rebase
+  // after a late finish and two intent conflicts are added. No error envelope
+  // of a retained case changes.
+  assert.equal(JSON.stringify(preservationMetadata(cases, expected)), JSON.stringify(fixture("pwa-selection-preservation-v9")),
+    "The complete 2182 prior inputs and envelopes must remain preserved.");
 }

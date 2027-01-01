@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use super::{CoreError, Request as FinishRequest, invalid};
 use crate::workspace_intent::{
-    model::{Input, ReplicationMode},
+    model::{Input, Interval, ReplicationMode},
     projection,
 };
 
@@ -107,24 +107,33 @@ pub(super) fn finish_opportunity(
     Ok(())
 }
 
-fn day<'a>(
-    request: &'a Request,
-    at: &str,
-) -> Result<&'a crate::workspace_intent::model::Interval, CoreError> {
-    let at = crate::timer::parse_time(at)?;
-    request
-        .calendar_intervals
-        .iter()
-        .find(|day| {
+/// The day of the completion. A session that ran out on an earlier day counts
+/// for the day on which the user finished it if the client sent only that day.
+pub(super) fn source_day<'a>(
+    days: &'a [Interval],
+    completed_at: &str,
+    physical_now: &str,
+) -> Result<&'a Interval, CoreError> {
+    let completed_at = crate::timer::parse_time(completed_at)?;
+    let now = crate::timer::parse_time(physical_now)?;
+    let day_of = |at| {
+        days.iter().find(|day| {
             let start = crate::timer::parse_time(&day.start).expect("calendar validated");
             let end = crate::timer::parse_time(&day.end).expect("calendar validated");
             start <= at && at < end
         })
+    };
+    day_of(completed_at)
+        .or_else(|| day_of(now).filter(|_| completed_at < now))
         .ok_or_else(|| invalid("missing completion calendar interval"))
 }
 
 fn phase(request: &Request, workspace: &Value, source: &Value) -> Result<String, CoreError> {
-    let bounds = day(request, source["completedAt"].as_str().unwrap())?;
+    let bounds = source_day(
+        &request.calendar_intervals,
+        source["completedAt"].as_str().unwrap(),
+        &request.clock.physical_now,
+    )?;
     let context = json!({"kind": "finishApplied", "source": {
         "commandId": source["commandId"].as_str().unwrap_or(source["timerId"].as_str().unwrap()),
         "timerId": source["timerId"], "phase": source["phase"], "occurredAt": source["completedAt"]},
