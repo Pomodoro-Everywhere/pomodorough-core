@@ -12,6 +12,7 @@ mod reducer;
 mod sealing;
 mod seed;
 mod segments;
+mod task_renames;
 mod timeline;
 mod validate;
 

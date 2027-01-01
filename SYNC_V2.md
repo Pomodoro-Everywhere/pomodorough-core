@@ -80,6 +80,8 @@ millisecond after the end of its focus when the focus ran its whole plan before
 the finish was recorded.
 That event can be older than `maxAtMs`, which never goes back. Other actions
 keep the recorded time. Clients must record through this operation to get it.
+If another device paused that focus and the recorder did not know it yet, the
+focus ends at the finish instead. Every device then ignores the dated break.
 
 Set `includeFingerprint: true` on `eventLog.reduce.v1` to compare confirmed
 projections. Compare only matching Core versions, epochs and complete frontiers.
@@ -131,6 +133,9 @@ Response:
 Both the server and Iroh peers compact old events into an `EventLogSnapshot`:
 
 - Every LWW register (`tasks` including tombstones, `renames`, `completions`, `plans`, `durations`, `autoStart`, `selectedTask`) retains its winning `VersionKey = (atMs, deviceId, id)`.
+- Task completions, day plans and renames stay under the task ID that they were recorded for. A projection moves each completion, plan, session and the selected task along the renames that are newer than it. The result is therefore the same in every order of arrival. A task that is created again under an old name keeps its own edits and sessions. An edit of a task that is gone, because the device did not know the rename yet, follows the newest rename.
+  - `earlier` holds the older edits of one task ID, newest first, and is absent when there are none. A snapshot keeps every rename. For completions and plans, it keeps the three newest edits and the newest edit before each known rename.
+  - A rename can arrive after three or more newer edits of the same task ID were compacted. It then finds no older edit to move.
 - Every timer session retains `startedVersion`, `lastVersion`, and terminal state.
 - `vectorClock` tracks `{ deviceId -> maxCompactedOriginSeq }` so retried pre-compaction events are recognized as duplicates even after their rows are deleted.
 - Compaction prefers `min(last_synced_seq)` across active devices (seen within 30 days) minus a retained tail, and enforces a hard cap (`maxUncompactedEvents`) so an abandoned offline device never blocks database shrinkage.
@@ -192,7 +197,7 @@ Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed sessions tha
 
 **Reading history**
 
-- `eventLog.projectSegments.v1` applies current task renames to sealed rows. Pass the same `snapshot` and `events` as to `eventLog.reduce.v1`; without `events`, a rename that is not compacted yet changes only the recent rows. It reports only the segments that it receives, so pass every referenced segment or `expectedRefs` to get the full history. It rejects a timer that two segments archive, or that a segment archives and the snapshot retains, because two copies would need a guess between them.
+- `eventLog.projectSegments.v1` applies current task renames to sealed rows. The renames and the live tasks decide the task of a row, so project the rows again when `renames` or `tasks` in the snapshot change. Pass the same `snapshot` and `events` as to `eventLog.reduce.v1`; without `events`, a rename that is not compacted yet changes only the recent rows. It reports only the segments that it receives, so pass every referenced segment or `expectedRefs` to get the full history. It rejects a timer that two segments archive, or that a segment archives and the snapshot retains, because two copies would need a guess between them.
 - The fingerprint of a sealed snapshot has the prefix `<coreVersion>-sealed-<historySealedBeforeMs>-<layout16>:`, where `<layout16>` hashes the sorted `(segmentId, sha256)` entries. Compare digests only when the complete prefix matches.
 
 **Limits**

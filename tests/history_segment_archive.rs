@@ -503,6 +503,44 @@ fn a_rename_that_waits_for_a_gap_also_renames_sealed_rows() {
     assert_eq!(peer.view(NOW_MS), raw_view(&events, NOW_MS));
 }
 
+#[test]
+fn a_sealed_row_stays_with_its_task_when_the_old_name_is_used_again() {
+    let identity =
+        |title: &str| call("task.identity.v1", &json!({ "title": title })).unwrap()["id"].clone();
+    let (alpha, beta) = (identity("Alpha"), identity("Beta"));
+    let upsert = |seq: i64, at_ms: i64| {
+        let action = json!({ "type": "task.upsert", "taskId": alpha, "title": "Alpha" });
+        event('a', seq, at_ms, action)
+    };
+    let focus = |seq: i64, at_ms: i64, timer: &str| {
+        let mut action = start(timer);
+        action["taskId"] = alpha.clone();
+        event('a', seq, at_ms, action)
+    };
+    let rename = json!({
+        "type": "task.rename", "taskId": alpha, "newTaskId": beta, "title": "Beta"
+    });
+    let events = vec![
+        upsert(1, 500),
+        focus(2, 1_000, "timer-old"),
+        event('a', 3, 601_000, control("finish", "timer-old")),
+        event('a', 4, 700_000, rename),
+        upsert(5, 800_000),
+        focus(6, 900_000, "timer-again"),
+        event('a', 7, 1_500_000, control("finish", "timer-again")),
+        event('a', 8, CUTOFF_MS + 1_000, start("timer-new")),
+    ];
+    let peer = Peer::sealed(events.clone());
+    let rows = peer.archived_rows();
+    let task = |timer: &str| {
+        let row = rows.iter().find(|row| row["timerId"] == timer);
+        row.unwrap()["taskId"].clone()
+    };
+    assert_eq!(task("timer-old"), beta);
+    assert_eq!(task("timer-again"), alpha);
+    assert_eq!(peer.view(NOW_MS), raw_view(&events, NOW_MS));
+}
+
 /// A pause and resume in the same instant leave the row alone, but later events still see them.
 #[test]
 fn a_segment_whose_row_is_unchanged_still_takes_new_evidence() {

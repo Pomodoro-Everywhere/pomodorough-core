@@ -6,6 +6,7 @@ use super::model::{
     SnapshotDuration, SnapshotPlan, SnapshotRename, SnapshotSelectedTask, SnapshotSession,
     SnapshotTask, VectorClock, VersionKey,
 };
+use super::task_renames::{add_edit, prune_edits};
 use super::timeline::{Boundaries, Replay};
 
 pub(super) const REQUIRES_ARCHIVED_HISTORY: &str = "requires archived history";
@@ -1053,8 +1054,12 @@ fn apply_task_rename(
         );
     }
     upsert_if_newer(&mut state.tasks, &new_id, title, &version);
-    record_rename_mapping(&mut state.renames, &old_id, &new_id, &version);
-    carry_renamed_task_state(state, &old_id, &new_id);
+    let rename = SnapshotRename {
+        target_task_id: new_id,
+        version,
+        earlier: Vec::new(),
+    };
+    add_edit(&mut state.renames, old_id.clone(), rename);
     EventOutcome::applied()
 }
 
@@ -1079,63 +1084,26 @@ fn upsert_if_newer(
     }
 }
 
-fn record_rename_mapping(
-    renames: &mut BTreeMap<String, SnapshotRename>,
-    old_id: &str,
-    new_id: &str,
-    version: &VersionKey,
-) {
-    if renames
-        .get(old_id)
-        .is_none_or(|existing| existing.version < *version)
-    {
-        renames.insert(
-            old_id.to_owned(),
-            SnapshotRename {
-                target_task_id: new_id.to_owned(),
-                version: version.clone(),
-            },
-        );
-    }
-}
-
-fn carry_renamed_task_state(state: &mut EventLogSnapshot, old_id: &str, new_id: &str) {
-    if let Some(old_completion) = state.completions.get(old_id).cloned() {
-        let replace = state
-            .completions
-            .get(new_id)
-            .is_none_or(|existing| existing.version < old_completion.version);
-        if replace {
-            state.completions.insert(new_id.to_owned(), old_completion);
-        }
-    }
-    if let Some(old_plan) = state.plans.get(old_id).cloned() {
-        let replace = state
-            .plans
-            .get(new_id)
-            .is_none_or(|existing| existing.version < old_plan.version);
-        if replace {
-            state.plans.insert(new_id.to_owned(), old_plan);
-        }
-    }
-}
-
 fn apply_task_complete(
     state: &mut EventLogSnapshot,
     version: VersionKey,
     task_id: String,
     done: bool,
 ) -> EventOutcome {
-    if state
+    let stale = state
         .completions
         .get(&task_id)
-        .is_some_and(|existing| existing.version >= version)
-    {
+        .is_some_and(|existing| existing.version >= version);
+    let completion = SnapshotCompletion {
+        done,
+        version,
+        earlier: Vec::new(),
+    };
+    add_edit(&mut state.completions, task_id.clone(), completion);
+    prune_edits(state, &task_id);
+    if stale {
         return EventOutcome::ignored("stale task completion");
     }
-    state
-        .completions
-        .insert(task_id, SnapshotCompletion { done, version });
     EventOutcome::applied()
 }
 
@@ -1147,22 +1115,22 @@ fn apply_task_plan(
     rank: i64,
     estimate: Option<u8>,
 ) -> EventOutcome {
-    if state
+    let stale = state
         .plans
         .get(&task_id)
-        .is_some_and(|existing| existing.version >= version)
-    {
+        .is_some_and(|existing| existing.version >= version);
+    let plan = SnapshotPlan {
+        day,
+        rank,
+        estimate,
+        version,
+        earlier: Vec::new(),
+    };
+    add_edit(&mut state.plans, task_id.clone(), plan);
+    prune_edits(state, &task_id);
+    if stale {
         return EventOutcome::ignored("stale task plan");
     }
-    state.plans.insert(
-        task_id,
-        SnapshotPlan {
-            day,
-            rank,
-            estimate,
-            version,
-        },
-    );
     EventOutcome::applied()
 }
 
@@ -1473,17 +1441,25 @@ fn reconcile_archived_sessions(session: &mut SnapshotSession, boundaries: &Bound
     for prior in session.replaced_sessions.iter_mut().rev() {
         restore_archived_pause(prior, boundaries);
         let activation = effective_activation_version(prior);
-        if let Some((key, id)) = boundaries
+        let displaced = boundaries
             .next_from_other(&activation, &prior.timer_id)
-            .filter(|(key, _)| *key < end)
+            .filter(|(key, _)| *key < end);
+        // Another device may know an earlier replacement than the stored one.
+        if prior.status == "superseded"
+            && !prior.displaced_legacy_pause()
+            && displaced.is_some_and(|(key, _)| *key < prior.last_version)
         {
-            restore_natural_completion_if_earlier(prior, key.at_ms);
-            if prior.is_active() {
-                auto_complete_session(prior, key.at_ms);
-                if prior.is_active() {
-                    supersede_session(prior, key, id);
-                }
-            }
+            restore_displaced(prior);
+        }
+        // The restart ends this interval, so a plan that ran out before it is
+        // complete whether or not another timer started later.
+        let until = displaced.map_or(end, |(key, _)| key).at_ms;
+        restore_natural_completion_if_earlier(prior, until);
+        if prior.is_active() {
+            auto_complete_session(prior, until);
+        }
+        if let Some((key, id)) = displaced.filter(|_| prior.is_active()) {
+            supersede_session(prior, key, id);
         }
         end = &prior.started_version;
     }
@@ -1571,19 +1547,4 @@ pub(super) fn elapsed_at_ms(session: &SnapshotSession, at_ms: i64) -> i64 {
         .elapsed_at_anchor_ms
         .saturating_add(delta)
         .clamp(0, session.elapsed_limit_ms())
-}
-
-pub(crate) fn resolve_rename_target<'a>(
-    renames: &'a BTreeMap<String, SnapshotRename>,
-    task_id: &'a str,
-) -> &'a str {
-    let mut current = task_id;
-    let mut visited = BTreeSet::new();
-    while let Some(rename) = renames.get(current) {
-        if !visited.insert(current) {
-            break;
-        }
-        current = rename.target_task_id.as_str();
-    }
-    current
 }
