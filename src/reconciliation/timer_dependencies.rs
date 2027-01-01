@@ -650,5 +650,10 @@ fn completed_focus_count(
         &source.timer_id,
         (day_start, day_end),
     )?;
-    Ok(completed.through_source.unwrap_or(completed.total + 1))
+    if let Some(through_source) = completed.through_source {
+        return Ok(through_source);
+    }
+    // A focus that ran out on an earlier day is not one of this day's focuses.
+    let earlier = exact_focus_completion_time(response, source)?.is_some_and(|at| at < day_start);
+    Ok(completed.total + usize::from(!earlier))
 }

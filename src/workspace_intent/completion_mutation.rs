@@ -734,7 +734,7 @@ fn completion_phase<'a>(
     let day = lifecycle::source_day(
         &request.calendar_intervals,
         source["completedAt"].as_str().unwrap(),
-        &request.clock.physical_now,
+        command["occurredAt"].as_str().unwrap(),
     )?;
     let owner = completion_owner(request, command);
     let context = json!({"kind": "finishApplied", "source": {

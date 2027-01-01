@@ -18,8 +18,13 @@ pub(super) fn saved_finish(saved: &Value, completion: &Value) -> Result<(), Core
     // Physical observations never change sent wire time.
     let occurred = crate::timer::parse_time(saved["occurredAt"].as_str().unwrap())?;
     let completed = super::evidence::completion_time(completion)?;
-    let elapsed = completion["elapsedMs"].as_i64();
-    let ran_out = elapsed.is_some_and(|ms| Some(ms) >= saved["plannedDurationMs"].as_i64());
+    let limit = crate::timer::elapsed_limit_ms(
+        saved["plannedDurationMs"].as_i64().unwrap(),
+        completion["openEnded"] == true,
+    );
+    let ran_out = completion["elapsedMs"]
+        .as_i64()
+        .is_some_and(|ms| ms >= limit);
     if !crate::timer::finish_can_end_at(occurred, completed, ran_out) {
         return Err(invalid("conflicting saved legacy completion time"));
     }

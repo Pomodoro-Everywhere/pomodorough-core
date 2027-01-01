@@ -108,14 +108,15 @@ pub(super) fn finish_opportunity(
 }
 
 /// The day of the completion. A session that ran out on an earlier day counts
-/// for the day on which the user finished it if the client sent only that day.
+/// for the day of its Finish if the client sent only that day. Reconciliation
+/// accepts no other day.
 pub(super) fn source_day<'a>(
     days: &'a [Interval],
     completed_at: &str,
-    physical_now: &str,
+    finished_at: &str,
 ) -> Result<&'a Interval, CoreError> {
     let completed_at = crate::timer::parse_time(completed_at)?;
-    let now = crate::timer::parse_time(physical_now)?;
+    let finished_at = crate::timer::parse_time(finished_at)?;
     let day_of = |at| {
         days.iter().find(|day| {
             let start = crate::timer::parse_time(&day.start).expect("calendar validated");
@@ -124,16 +125,32 @@ pub(super) fn source_day<'a>(
         })
     };
     day_of(completed_at)
-        .or_else(|| day_of(now).filter(|_| completed_at < now))
+        .or_else(|| day_of(finished_at).filter(|_| completed_at < finished_at))
         .ok_or_else(|| invalid("missing completion calendar interval"))
 }
 
-fn phase(request: &Request, workspace: &Value, source: &Value) -> Result<String, CoreError> {
-    let bounds = source_day(
+/// The day of a completion that an earlier request recorded.
+fn recorded_day<'a>(request: &'a Request, source: &Value) -> Result<&'a Interval, CoreError> {
+    let workspace = &request.workspace;
+    let commands = workspace["local"]["commands"].as_array().unwrap();
+    let accepted = &workspace["base"]["canonicalTimer"]["lastIntent"];
+    let finished_at = commands
+        .iter()
+        .find(|command| command["id"] == source["commandId"])
+        .or_else(|| {
+            let ended_it = !accepted.is_null() && accepted["commandId"] == source["commandId"];
+            ended_it.then_some(accepted)
+        })
+        .map_or(&source["completedAt"], |finish| &finish["occurredAt"]);
+    source_day(
         &request.calendar_intervals,
         source["completedAt"].as_str().unwrap(),
-        &request.clock.physical_now,
-    )?;
+        finished_at.as_str().unwrap(),
+    )
+}
+
+fn phase(request: &Request, workspace: &Value, source: &Value) -> Result<String, CoreError> {
+    let bounds = recorded_day(request, source)?;
     let context = json!({"kind": "finishApplied", "source": {
         "commandId": source["commandId"].as_str().unwrap_or(source["timerId"].as_str().unwrap()),
         "timerId": source["timerId"], "phase": source["phase"], "occurredAt": source["completedAt"]},

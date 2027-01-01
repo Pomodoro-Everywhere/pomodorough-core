@@ -55,6 +55,10 @@ fn call(input: &Value) -> Result<Value, String> {
 }
 
 fn prior_focuses(input: &mut Value, count: usize) {
+    prior_focuses_at(input, count, "2026-07-20T11:00:00Z");
+}
+
+fn prior_focuses_at(input: &mut Value, count: usize, completed_at: &str) {
     for index in 0..count {
         input["workspace"]["base"]["history"]
             .as_array_mut()
@@ -63,7 +67,7 @@ fn prior_focuses(input: &mut Value, count: usize) {
                 "id": format!("past-{index}"), "timerId": format!("past-timer-{index}"),
                 "commandId": format!("past-finish-{index}"), "phase": "focus",
                 "status": "completed", "plannedDurationMs": 60000,
-                "completedAt": "2026-07-20T11:00:00Z"
+                "completedAt": completed_at
             }));
     }
 }
@@ -962,6 +966,17 @@ fn a_focus_that_ran_out_yesterday_can_be_finished_today_and_starts_its_break() {
     }
 }
 
+#[test]
+fn a_finish_acknowledgement_keeps_the_break_of_a_focus_that_ran_out_yesterday() {
+    for (focuses_today, phase) in [(2, "short_break"), (3, "short_break"), (4, "long_break")] {
+        let mut input = next_morning("androidCoordinator", true);
+        prior_focuses_at(&mut input, focuses_today, "2026-07-21T07:00:00Z");
+        let result = call(&input).unwrap();
+        assert_eq!(result["commands"][1]["phase"], phase, "{focuses_today}");
+        assert_break_survives_finish_acknowledgement(&input, &result);
+    }
+}
+
 fn assert_break_survives_finish_acknowledgement(input: &Value, result: &Value) {
     let finish = &result["commands"][0];
     let start = &result["commands"][1];
@@ -972,10 +987,17 @@ fn assert_break_survives_finish_acknowledgement(input: &Value, result: &Value) {
         &pomodorough_core::dispatch_json("timer.reduce.v1", &reduce_input.to_string()).unwrap(),
     )
     .unwrap();
+    let mut history = server["history"].as_array().unwrap().clone();
+    history.extend(
+        input["workspace"]["base"]["history"]
+            .as_array()
+            .unwrap()
+            .clone(),
+    );
     let response = central_response(
         json!([{"commandId": finish["id"], "outcome": "applied"}]),
         Value::Null,
-        server["history"].clone(),
+        json!(history),
     );
     let mut sent = input["workspace"]["local"].clone();
     sent["commands"] = json!([finish]);
@@ -987,5 +1009,6 @@ fn assert_break_survives_finish_acknowledgement(input: &Value, result: &Value) {
         json!([start["id"]]),
     );
     assert_eq!(reduced["pending"][0]["id"], start["id"]);
+    assert_eq!(reduced["pending"][0]["phase"], start["phase"]);
     assert_eq!(reduced["droppedTimerOperationIds"], json!([]));
 }

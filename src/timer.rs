@@ -711,8 +711,8 @@ impl ReductionState {
             // A session that ran out before the Finish ended at its deadline,
             // not when somebody opened the app and confirmed it.
             auto_complete(target, &command.occurred_at);
-            if let Some(deadline) = natural_end(target) {
-                ended_at = deadline;
+            if let Some(ran_out_at) = ran_out_before(target, &command.occurred_at) {
+                ended_at = ran_out_at;
             }
             // A Finish command's own observedElapsedMs is never used. A
             // running session ends at the elapsed time measured to the command
@@ -1084,11 +1084,14 @@ fn auto_complete(session: &mut Session, at: &DateTime<Utc>) {
     session.ended_at = Some(completed_at);
 }
 
-/// The end of a session that ran out by itself and that no command ended.
-fn natural_end(session: &Session) -> Option<DateTime<Utc>> {
-    session
-        .ended_at
-        .filter(|_| session.status == "completed" && session.terminal_command_id.is_none())
+/// The end of a session that ran its whole time and ended by `finished_at`.
+/// A device with a slow clock can send a Finish that is earlier than that end.
+fn ran_out_before(session: &Session, finished_at: &DateTime<Utc>) -> Option<DateTime<Utc>> {
+    session.ended_at.filter(|ended_at| {
+        session.status == "completed"
+            && session.elapsed_at_anchor_ms == session.elapsed_limit_ms()
+            && ended_at <= finished_at
+    })
 }
 
 fn supersede(session: &mut Session, at: &DateTime<Utc>, replacement_id: &str, command_id: &str) {

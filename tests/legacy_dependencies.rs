@@ -260,6 +260,22 @@ fn original_numeric_extensions_and_saved_body_survive_single_pass_envelope() {
 }
 
 #[test]
+fn an_open_focus_runs_out_at_its_limit_and_not_at_its_plan() {
+    const FOUR_HOURS_MS: i64 = 4 * 60 * 60 * 1000;
+    for (elapsed_ms, recovered) in [(1_500_000, false), (FOUR_HOURS_MS, true)] {
+        let mut input = request("canonical-source-applied");
+        let row = &mut input["workspace"]["base"]["history"][0];
+        row["openEnded"] = json!(true);
+        row["elapsedMs"] = json!(elapsed_ms);
+        for field in ["completedAt", "endedAt"] {
+            row[field] = json!("2026-08-31T11:55:00Z");
+        }
+        let result = dispatch_json(OPERATION, &input.to_string());
+        assert_eq!(result.is_ok(), recovered, "{elapsed_ms}: {result:?}");
+    }
+}
+
+#[test]
 fn raw_physical_observation_selects_platform_interval_without_rewriting_wire_time() {
     let mut input = request("complete");
     for command in input["workspace"]["local"]["commands"]

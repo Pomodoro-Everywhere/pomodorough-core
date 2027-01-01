@@ -673,6 +673,56 @@ fn timer_reduce_v1_a_finish_before_the_deadline_or_while_paused_ends_when_sent()
 }
 
 #[test]
+fn timer_reduce_v1_a_second_finish_keeps_the_time_the_session_ran_out() {
+    let first = command(
+        "command-y",
+        "device-b",
+        "timer-a",
+        "finish",
+        8,
+        800,
+        2_000_000,
+        0,
+    );
+    let result = finished_late(vec![first], 3_000_000);
+    assert_eq!(result["history"][0]["commandId"], "command-z");
+    assert_eq!(result["history"][0]["endedAt"], "2026-07-15T10:05:00Z");
+    assert_eq!(result["canonicalTimer"]["anchorAt"], "2026-07-15T10:05:00Z");
+}
+
+/// Another device already showed that the time ran out, and the clock of the
+/// device that sends the Finish is ten seconds slow.
+#[test]
+fn timer_reduce_v1_a_finish_sent_before_the_end_it_follows_gives_a_state_core_accepts() {
+    let other_timer = command(
+        "command-p",
+        "device-b",
+        "timer-b",
+        "pause",
+        5,
+        500,
+        301_000,
+        0,
+    );
+    let result = finished_late(vec![other_timer], 290_000);
+    assert_outcome(&result, "command-z", "applied", "");
+    assert_eq!(result["history"][0]["endedAt"], "2026-07-15T10:04:50Z");
+    assert_eq!(result["canonicalTimer"]["anchorAt"], "2026-07-15T10:04:50Z");
+
+    let stored = json!({
+        "commands": [],
+        "canonicalTimer": result["canonicalTimer"],
+        "history": result["history"],
+        "now": "2026-07-15T10:06:40Z"
+    });
+    let again: Value =
+        serde_json::from_str(&dispatch_json("timer.reduce.v1", &stored.to_string()).unwrap())
+            .unwrap();
+    assert_eq!(again["canonicalTimer"], result["canonicalTimer"]);
+    assert_eq!(again["history"], result["history"]);
+}
+
+#[test]
 fn timer_reduce_v1_latest_start_and_resume_supersede_active_timer() {
     let result = reduce(
         vec![
