@@ -134,6 +134,7 @@ Both the server and Iroh peers compact old events into an `EventLogSnapshot`:
 
 - Every LWW register (`tasks` including tombstones, `renames`, `completions`, `plans`, `durations`, `autoStart`, `selectedTask`) retains its winning `VersionKey = (atMs, deviceId, id)`.
 - Task completions, day plans and renames stay under the task ID that they were recorded for. A projection moves each completion, plan, session and the selected task along the renames that are newer than it. The result is therefore the same in every order of arrival. A task that is created again under an old name keeps its own edits and sessions. An edit of a task that is gone, because the device did not know the rename yet, follows the newest rename.
+  - Two devices can rename one task to different titles before they see each other. Both titles stay as tasks. What was recorded before the first rename goes to the first title, and what was recorded between the two renames goes to the second. The "Displaced names" section of `TASK_RENAME.md` does not apply to the event log.
   - `earlier` holds the older edits of one task ID, newest first, and is absent when there are none. A snapshot keeps every rename. For completions and plans, it keeps the three newest edits and the newest edit before each known rename.
   - A rename can arrive after three or more newer edits of the same task ID were compacted. It then finds no older edit to move.
 - Every timer session retains `startedVersion`, `lastVersion`, and terminal state.
