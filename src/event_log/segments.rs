@@ -336,6 +336,7 @@ fn validate_archived_session(session: &ArchivedSession, month: &str) -> Result<(
     if !(0..=limit).contains(&session.elapsed_ms) {
         return Err(CoreError::InvalidInput("invalid archived elapsedMs".into()));
     }
+    validate_archived_task_version(session)?;
     validate::validate_timestamp_ms(session.started_at_ms, "archived startedAtMs")?;
     validate::validate_timestamp_ms(session.ended_at_ms, "archived endedAtMs")?;
     if utc_month_from_ms(session.ended_at_ms)? != month {
@@ -344,6 +345,20 @@ fn validate_archived_session(session: &ArchivedSession, month: &str) -> Result<(
         ));
     }
     Ok(())
+}
+
+fn validate_archived_task_version(session: &ArchivedSession) -> Result<(), CoreError> {
+    let Some(version) = &session.task_version else {
+        return Ok(());
+    };
+    if session.task_id.is_none() {
+        return Err(CoreError::InvalidInput(
+            "archived taskVersion needs a taskId".into(),
+        ));
+    }
+    validate::validate_id(&version.id, "archived taskVersion id")?;
+    validate::validate_id(&version.device_id, "archived taskVersion deviceId")?;
+    validate::validate_timestamp_ms(version.at_ms, "archived taskVersion atMs")
 }
 
 fn project_archived_history(
@@ -379,17 +394,27 @@ fn project_archived_history(
 
 /// When the session got its task, so that only later renames move it.
 fn assigned_version(session: &ArchivedSession, evidence: &SegmentEvidence) -> VersionKey {
+    session
+        .task_version
+        .clone()
+        .or_else(|| evidence_task_version(&session.timer_id, evidence))
+        .unwrap_or_default()
+}
+
+/// The task version in the stored states of a timer. Dependent events are not enough to tell,
+/// because the timer that decides about them can be in another segment.
+pub(super) fn evidence_task_version(
+    timer_id: &str,
+    evidence: &SegmentEvidence,
+) -> Option<VersionKey> {
     let recovered = || {
         let children = evidence.recovered_children.values();
         children
-            .filter(|child| child.timer_id == session.timer_id)
+            .filter(|child| child.timer_id == timer_id)
             .max_by_key(|child| &child.started_version)
     };
-    evidence
-        .sessions
-        .get(&session.timer_id)
-        .or_else(recovered)
-        .map_or_else(VersionKey::default, effective_task_version)
+    let stored = evidence.sessions.get(timer_id).or_else(recovered);
+    stored.map(effective_task_version)
 }
 
 fn history_item_from_archived(

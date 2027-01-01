@@ -503,8 +503,8 @@ fn a_rename_that_waits_for_a_gap_also_renames_sealed_rows() {
     assert_eq!(peer.view(NOW_MS), raw_view(&events, NOW_MS));
 }
 
-#[test]
-fn a_sealed_row_stays_with_its_task_when_the_old_name_is_used_again() {
+/// An event log in which Alpha became Beta before somebody used the name Alpha again.
+fn reused_name_events() -> (Vec<Value>, [Value; 2]) {
     let identity =
         |title: &str| call("task.identity.v1", &json!({ "title": title })).unwrap()["id"].clone();
     let (alpha, beta) = (identity("Alpha"), identity("Beta"));
@@ -512,24 +512,30 @@ fn a_sealed_row_stays_with_its_task_when_the_old_name_is_used_again() {
         let action = json!({ "type": "task.upsert", "taskId": alpha, "title": "Alpha" });
         event('a', seq, at_ms, action)
     };
-    let focus = |seq: i64, at_ms: i64, timer: &str| {
+    let focus = |timer: &str| {
         let mut action = start(timer);
         action["taskId"] = alpha.clone();
-        event('a', seq, at_ms, action)
+        action
     };
     let rename = json!({
         "type": "task.rename", "taskId": alpha, "newTaskId": beta, "title": "Beta"
     });
     let events = vec![
         upsert(1, 500),
-        focus(2, 1_000, "timer-old"),
+        event('a', 2, 1_000, focus("timer-old")),
         event('a', 3, 601_000, control("finish", "timer-old")),
         event('a', 4, 700_000, rename),
         upsert(5, 800_000),
-        focus(6, 900_000, "timer-again"),
+        event('a', 6, 900_000, focus("timer-again")),
         event('a', 7, 1_500_000, control("finish", "timer-again")),
         event('a', 8, CUTOFF_MS + 1_000, start("timer-new")),
     ];
+    (events, [alpha, beta])
+}
+
+fn assert_reused_name_stays_apart(change: impl Fn(&mut Vec<Value>, &Value)) {
+    let (mut events, [alpha, beta]) = reused_name_events();
+    change(&mut events, &alpha);
     let peer = Peer::sealed(events.clone());
     let rows = peer.archived_rows();
     let task = |timer: &str| {
@@ -539,6 +545,34 @@ fn a_sealed_row_stays_with_its_task_when_the_old_name_is_used_again() {
     assert_eq!(task("timer-old"), beta);
     assert_eq!(task("timer-again"), alpha);
     assert_eq!(peer.view(NOW_MS), raw_view(&events, NOW_MS));
+}
+
+#[test]
+fn a_sealed_row_stays_with_its_task_when_the_old_name_is_used_again() {
+    assert_reused_name_stays_apart(|_, _| {});
+}
+
+/// The checkpoint keeps a focus that depends on another timer as events only.
+#[test]
+fn a_sealed_dependent_row_stays_with_its_task_when_the_old_name_is_used_again() {
+    assert_reused_name_stays_apart(|events, _| {
+        events[5]["action"]["afterTimerId"] = json!("timer-old");
+    });
+}
+
+/// The focus starts before the rename, and gets its task only after Alpha is back.
+#[test]
+fn a_sealed_dependent_row_keeps_a_task_that_it_got_later() {
+    assert_reused_name_stays_apart(|events, alpha| {
+        let action = &mut events[5]["action"];
+        action["afterTimerId"] = json!("timer-old");
+        action["taskId"] = Value::Null;
+        events[5]["atMs"] = json!(650_000);
+        let assign = json!({
+            "type": "timer.retarget", "timerId": "timer-again", "taskId": alpha
+        });
+        events.push(event('a', 9, 900_000, assign));
+    });
 }
 
 /// A pause and resume in the same instant leave the row alone, but later events still see them.
@@ -631,10 +665,56 @@ fn random_events(random: &mut Random) -> Vec<Value> {
     events
 }
 
+const TITLES: [&str; 3] = ["Alpha", "Beta", "Gamma"];
+
+/// The names are few, so a task often takes a name that another task had before.
+fn random_task_edit(random: &mut Random, tasks: &[Value; 3], timer: &str) -> Value {
+    let from = random.below(3);
+    let to = (from + 1 + random.below(2)) % 3;
+    match random.below(4) {
+        0 => json!({ "type": "task.upsert", "taskId": tasks[from], "title": TITLES[from] }),
+        1 => json!({ "type": "timer.retarget", "timerId": timer, "taskId": tasks[from] }),
+        _ => json!({
+            "type": "task.rename", "taskId": tasks[from], "newTaskId": tasks[to],
+            "title": TITLES[to]
+        }),
+    }
+}
+
+/// Finished sessions, some of them started by another one, with a task edit near each.
+fn random_task_events(random: &mut Random) -> Vec<Value> {
+    let tasks = TITLES
+        .map(|title| call("task.identity.v1", &json!({ "title": title })).unwrap()["id"].clone());
+    let mut events = Vec::new();
+    for index in 0..10_i64 {
+        let at_ms = JAN_10_2025_MS + index * 10 * DAY_MS;
+        let timers = [format!("parent-{index}"), format!("child-{index}")];
+        for (timer, start_ms) in timers.iter().zip([at_ms, at_ms + 30 * MINUTE_MS]) {
+            let mut action = start(timer);
+            action["taskId"] = tasks[random.below(3)].clone();
+            if timer != &timers[0] && random.one_in(2) {
+                action["afterTimerId"] = json!(timers[0]);
+            }
+            events.push((start_ms, action));
+            events.push((start_ms + 20 * MINUTE_MS, control("finish", timer)));
+        }
+        let edited = &timers[random.below(2)];
+        let edit = random_task_edit(random, &tasks, edited);
+        events.push((at_ms + random.minutes(60), edit));
+    }
+    let numbered = (1..).zip(events);
+    numbered
+        .map(|(seq, (at_ms, action))| event('a', seq, at_ms, action))
+        .collect()
+}
+
 /// Delivers events late and out of order, sealing at random times on one peer only.
-fn deliver_randomly(seed: u64) -> (Peer, Peer, usize) {
+fn deliver_randomly(
+    seed: u64,
+    events_from: impl Fn(&mut Random) -> Vec<Value>,
+) -> (Peer, Peer, usize) {
     let mut random = Random(seed);
-    let mut waiting = random_events(&mut random);
+    let mut waiting = events_from(&mut random);
     let mut delivered = Vec::new();
     let (mut sealed, mut unsealed) = (Peer::default(), Peer::default());
     let mut held = 0;
@@ -697,7 +777,7 @@ fn assert_same_result(seed: u64, sealed: &Peer, unsealed: &Peer) {
 fn random_delivery_gives_the_same_result_with_and_without_sealing() {
     let (mut held, mut segments) = (0, 0);
     for seed in 0..SEEDS {
-        let (sealed, unsealed, held_rounds) = deliver_randomly(seed);
+        let (sealed, unsealed, held_rounds) = deliver_randomly(seed, random_events);
         held += held_rounds;
         segments += sealed.segments.len();
         for (left, right) in [(&sealed, &unsealed), (&unsealed, &sealed)] {
@@ -712,6 +792,26 @@ fn random_delivery_gives_the_same_result_with_and_without_sealing() {
     assert!(
         segments > SEEDS as usize,
         "too few segments were sealed: {segments}"
+    );
+}
+
+#[test]
+fn random_task_edits_give_the_same_result_with_and_without_sealing() {
+    let mut recorded = 0;
+    for seed in 0..SEEDS {
+        let (sealed, unsealed, _) = deliver_randomly(seed, random_task_events);
+        assert_same_result(seed, &sealed, &unsealed);
+        for segment in sealed.referenced_segments() {
+            let rows = segment["sessions"].as_array().unwrap();
+            recorded += rows
+                .iter()
+                .filter(|row| row["taskVersion"] != Value::Null)
+                .count();
+        }
+    }
+    assert!(
+        recorded > SEEDS as usize,
+        "too few rows needed their task version: {recorded}"
     );
 }
 

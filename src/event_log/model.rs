@@ -737,6 +737,9 @@ pub(crate) struct ArchivedSession {
     pub(crate) elapsed_ms: i64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) open_ended: bool,
+    /// When the session got its task, if the evidence alone does not show it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) task_version: Option<VersionKey>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

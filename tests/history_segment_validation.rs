@@ -184,6 +184,40 @@ fn a_cutoff_that_does_not_cover_its_segments_is_refused() {
 }
 
 #[test]
+fn a_malformed_task_version_is_refused() {
+    let (_, segment) = sealed("timer-old");
+    let project = |task: Value, version: Value| {
+        let mut changed = segment.clone();
+        changed["sessions"][0]["taskId"] = task;
+        changed["sessions"][0]["taskVersion"] = version;
+        call(
+            "eventLog.projectSegments.v1",
+            &json!({ "segments": [changed] }),
+        )
+    };
+    let valid = json!({ "atMs": 1_000, "deviceId": "device-a", "id": "event-0001" });
+    assert!(project(json!("task-a"), valid.clone()).is_ok());
+    let error = project(Value::Null, valid.clone()).unwrap_err();
+    assert!(
+        error.contains("archived taskVersion needs a taskId"),
+        "{error}"
+    );
+    for (field, value) in [
+        ("atMs", json!(-1)),
+        ("deviceId", json!("")),
+        ("id", json!("")),
+    ] {
+        let mut version = valid.clone();
+        version[field] = value;
+        let error = project(json!("task-a"), version).unwrap_err();
+        assert!(
+            error.contains(&format!("archived taskVersion {field}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn malformed_timer_keys_are_refused() {
     let (snapshot, segment) = sealed("timer-old");
     let id = only_segment_id(&snapshot);

@@ -178,7 +178,7 @@ Passing `sealHistoryBeforeMs` to `eventLog.compact.v1` moves closed sessions tha
 **What a snapshot keeps**
 
 - `historySegments` holds one small reference per segment. `archivedTimerKeys` holds sorted 8-digit hashes of the timers in each segment, and `timerKeysSha256` in the reference binds that list. `historySealedBeforeMs` holds the cutoff, which never moves backwards and must be later than every sealed session's end. Core refuses a snapshot that breaks either rule, with or without `segments`. A sealed snapshot has `version: 3`. Other snapshots keep `version: 2` and their exact bytes.
-- A segment holds its history rows and the evidence needed to restore every sealed session: the session states, dependent events and recovered children.
+- A segment holds its history rows and the evidence needed to restore every sealed session: the session states, dependent events and recovered children. A row also carries `taskVersion`, the event that gave the session its task, when the stored session states do not show it. Later renames move only tasks that were assigned before them.
 - A session stays in the snapshot while it is current, while a held event names it, or while it overlaps a session that stays. A parent and its dependent breaks are sealed together. A held start also lowers the cutoff to its own time.
 
 **Late events**
